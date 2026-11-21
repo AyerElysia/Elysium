@@ -26,12 +26,16 @@ from plugins.life_engine.service.event_builder import (
     EventType,
     LifeEngineEvent,
 )
-from plugins.life_engine.service.event_bus import RAW_EVENT_LOG_FILE
+from plugins.life_engine.service.event_bus import RAW_EVENT_LOG_FILE, LifeEvent
+from plugins.life_engine.service.heartbeat_inbox import (
+    HEARTBEAT_RAW_CONSUMER_ID,
+    HeartbeatRawPage,
+    heartbeat_delivery_identity,
+)
 from plugins.life_engine.service.perception_gateway import (
     PerceptionDeliveryReceipt,
     PerceptionDeliveryUnverified,
 )
-from plugins.life_engine.service.world_projection import PerceptionCursorConflict
 from src.core.config.core_config import CoreConfig
 from src.kernel.llm import ROLE, ToolRegistry
 from src.kernel.llm.context_delivery import EffectiveContextReceipt
@@ -141,40 +145,49 @@ async def test_proactive_delivery_proof_hook_binds_transport_to_authority(
         hooks._outbound_delivery_proof_hook = saved
 
 
-def _heartbeat_result(
-    text: str,
-    world_perception: Any,
-    wake_context: str,
-) -> HeartbeatModelResult:
-    delivery_id, _ = LifeEngineService._subconscious_delivery_identity(
-        wake_context
-    )
-    subconscious_receipt = (
+def _heartbeat_result(text: str, wake_context: str) -> HeartbeatModelResult:
+    delivery_id, _ = heartbeat_delivery_identity(wake_context)
+    encoded = wake_context.encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    receipt = (
         EffectiveContextReceipt(
             delivery_id=delivery_id,
             exact_present=True,
-            expected_utf8_bytes=len(wake_context.encode("utf-8")),
-            expected_sha256=hashlib.sha256(wake_context.encode("utf-8")).hexdigest(),
-            effective_utf8_bytes=len(wake_context.encode("utf-8")),
-            effective_sha256=hashlib.sha256(wake_context.encode("utf-8")).hexdigest(),
+            expected_utf8_bytes=len(encoded),
+            expected_sha256=digest,
+            effective_utf8_bytes=len(encoded),
+            effective_sha256=digest,
         )
         if delivery_id
         else None
     )
-    perception_receipt = None
-    if world_perception is not None:
-        perception_receipt = PerceptionDeliveryReceipt(
-            delivery_id=world_perception.delivery_id,
-            projection_sha256=world_perception.projection_sha256,
-            delivered_bytes=world_perception.delivered_bytes,
-            exact=True,
-            transport_request_id="test-heartbeat",
+    return HeartbeatModelResult(text=text, perception_receipt=None, raw_receipt=receipt)
+
+
+async def _append_session_message(
+    service: LifeEngineService, occurrence_id: str, content: str
+) -> LifeEvent:
+    return await service._get_life_event_store().append(
+        LifeEvent(
+            event_id=occurrence_id,
+            occurrence_id=occurrence_id,
+            sequence=0,
+            timestamp="2026-09-05T00:00:00+00:00",
+            source="fixture:qq",
+            channel="chat",
+            event_type="chat.message.received",
+            content=content,
+            stream_id="stream-1",
+            source_instance_id="chat_global",
         )
-    return HeartbeatModelResult(
-        text=text,
-        perception_receipt=perception_receipt,
-        subconscious_receipt=subconscious_receipt,
     )
+
+
+async def _heartbeat_raw_position(service: LifeEngineService) -> int:
+    cursor = await service._get_life_event_store().consumer_cursor(
+        HEARTBEAT_RAW_CONSUMER_ID
+    )
+    return cursor.position
 
 
 class _FakeMemoryIndexService:
@@ -598,7 +611,7 @@ async def test_heartbeat_system_prompt_keeps_memory_verbatim(tmp_path: Path) -> 
     assert "A1" in prompt
     assert "F1" in prompt
     assert "给编辑者看的说明" in prompt
-    assert "author_self_continuity_checkpoint" in prompt
+    assert "<heartbeat_raw_events>" in prompt
 
 
 async def test_heartbeat_system_prompt_strips_retired_tool_names(tmp_path: Path) -> None:
@@ -1472,164 +1485,100 @@ async def test_web_search_accepts_empty_time_range_as_unset(
     assert "time_range" not in captured["payload"]
 
 
-async def test_heartbeat_success_consumes_delta_without_replay(
+async def test_heartbeat_success_consumes_raw_input_without_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """成功心跳只消费本轮 delta，下一轮不应重放旧事件。"""
     service = _make_service(tmp_path)
-    event = service._event_builder.build_direct_message_event(
-        "只应该被心跳看到一次",
-        stream_id="stream-1",
-        platform="qq",
-        chat_type="private",
-        sender_name="Ayer",
-    )
-    await service._queue_pending_event(event)
-
+    event = await _append_session_message(service, "chat:once", "只应该被心跳看到一次")
     contexts: list[str] = []
 
-    async def _fake_model(
-        wake_context: str,
-        *,
-        heartbeat_run_id: str | None = None,
-        world_perception: Any = None,
-        heartbeat_deadline: float | None = None,
-    ) -> HeartbeatModelResult:
+    async def model(wake_context: str, **kwargs: Any) -> HeartbeatModelResult:
         contexts.append(wake_context)
-        assert heartbeat_run_id
-        return _heartbeat_result("已处理", world_perception, wake_context)
+        assert kwargs["heartbeat_run_id"]
+        return _heartbeat_result("已处理", wake_context)
 
-    monkeypatch.setattr(service, "_run_heartbeat_model", _fake_model)
+    monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    first_reply, first_prepared = await service._run_heartbeat_round(
+    first_reply, first = await service._run_heartbeat_round(
         collect_background_agents=False,
     )
-    second_reply, second_prepared = await service._run_heartbeat_round(
+    assert first_reply == "已处理"
+    assert first.committed and first.selected_event_ids == [event.occurrence_id]
+    assert await _heartbeat_raw_position(service) == first.through_position
+    assert first.through_position >= event.sequence
+
+    second_reply, second = await service._run_heartbeat_round(
         collect_background_agents=False,
     )
 
-    assert first_reply == second_reply == "已处理"
+    assert second_reply == "已处理"
     assert "只应该被心跳看到一次" in contexts[0]
-    assert "只应该被心跳看到一次" not in contexts[1]
-    assert "<transient_world_perception>" not in contexts[0]
-    assert "<transient_world_perception>" not in contexts[1]
-    assert not contexts[1].strip()
-    assert first_prepared.acknowledged_event_ids == [event.event_id]
-    assert second_prepared.selected_event_ids == []
-    assert event.heartbeat_context_consumed is True
-    assert service._state.heartbeat_context_cursor >= event.sequence
+    assert contexts[1] == ""
+    assert second.selected_event_ids == []
 
 
-async def test_heartbeat_perception_cursor_conflict_keeps_model_output(
+async def test_heartbeat_commits_raw_input_and_reply_without_world_projection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """多写者感知游标被其他实例推进时，心跳模型输出必须保留。
-
-    双实例各自维护 heartbeat_count，并行心跳共享 life_engine_subconscious
-    感知游标必然交错；commit_perception 抛 PerceptionCursorConflict 只说明
-    本实例的感知交付已过时，不应被误判为心跳失败——模型独白照常写入事件
-    时间线、delta 照常消费、heartbeat operation 正常提交，而不是丢输出 +
-    标 failed + 下轮重放同一 sequence 导致重复模型调用。
-    """
     service = _make_service(tmp_path)
-    event = service._event_builder.build_direct_message_event(
-        "竞争发生时这条 delta 仍应被消费",
-        stream_id="stream-1",
-    )
-    await service._queue_pending_event(event)
+    event = await _append_session_message(service, "chat:no-world", "没有世界感知也应推进")
+    prepare_world = AsyncMock(side_effect=AssertionError("unexpected World preparation"))
+    commit_world = AsyncMock(side_effect=AssertionError("unexpected World commit"))
+    monkeypatch.setattr(service, "prepare_perception", prepare_world)
+    monkeypatch.setattr(service, "commit_perception", commit_world)
 
-    async def _conflicted_commit(
-        prepared: Any,
-        receipt: Any = None,
-    ) -> tuple[int, int]:
-        raise PerceptionCursorConflict(
-            "stale perception cursor for 'life_engine_subconscious': "
-            "expected (1, 1), actual (2, 2)"
-        )
+    async def model(wake_context: str, **kwargs: Any) -> HeartbeatModelResult:
+        assert wake_context and kwargs["heartbeat_run_id"]
+        assert kwargs.get("world_perception") is None
+        assert "<transient_world_perception>" not in wake_context
+        return _heartbeat_result("已处理", wake_context)
 
-    monkeypatch.setattr(service, "commit_perception", _conflicted_commit)
+    monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    async def _fake_model(
-        wake_context: str,
-        *,
-        heartbeat_run_id: str | None = None,
-        world_perception: Any = None,
-        heartbeat_deadline: float | None = None,
-    ) -> HeartbeatModelResult:
-        return _heartbeat_result(
-            "竞争时保留的独白",
-            world_perception,
-            wake_context,
-        )
+    reply, prepared = await service._run_heartbeat_round(collect_background_agents=False)
 
-    monkeypatch.setattr(service, "_run_heartbeat_model", _fake_model)
-
-    reply, prepared = await service._run_heartbeat_round(
-        collect_background_agents=False,
-    )
-
-    assert reply == "竞争时保留的独白"
-    assert service._state.last_model_error is None
-    # 模型独白以 heartbeat 事件进入时间线，未被竞争丢弃
+    assert reply == "已处理"
+    assert prepared.committed and prepared.selected_event_ids == [event.occurrence_id]
+    assert await _heartbeat_raw_position(service) == prepared.through_position
+    assert await _heartbeat_raw_position(service) >= event.sequence
     assert any(
-        item.content == "竞争时保留的独白"
-        and item.event_type == EventType.HEARTBEAT
+        item.content == reply and item.event_type == EventType.HEARTBEAT
         for item in service._event_history
     )
-    # 本轮 delta 被正常消费，游标推进
-    assert prepared.acknowledged_event_ids == [event.event_id]
-    assert event.heartbeat_context_consumed is True
-    assert service._state.heartbeat_context_cursor >= event.sequence
+    prepare_world.assert_not_awaited()
+    commit_world.assert_not_awaited()
 
 
-async def test_heartbeat_failure_keeps_delta_for_retry(
+async def test_heartbeat_failure_preserves_raw_input_for_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """模型失败时不推进游标，下一次重试仍能看到原始 delta。"""
     service = _make_service(tmp_path)
-    event = service._event_builder.build_direct_message_event(
-        "模型失败后必须重试这条",
-        stream_id="stream-1",
-    )
-    await service._queue_pending_event(event)
+    event = await _append_session_message(service, "chat:retry", "模型失败后必须重试这条")
+    before = await _heartbeat_raw_position(service)
+    contexts: list[str] = []
 
-    attempts = 0
-    retry_contexts: list[str] = []
-
-    async def _fake_model(
-        wake_context: str,
-        *,
-        heartbeat_run_id: str | None = None,
-        world_perception: Any = None,
-        heartbeat_deadline: float | None = None,
-    ) -> HeartbeatModelResult:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
+    async def model(wake_context: str, **_kwargs: Any) -> HeartbeatModelResult:
+        contexts.append(wake_context)
+        if len(contexts) == 1:
             raise RuntimeError("model unavailable")
-        retry_contexts.append(wake_context)
-        return _heartbeat_result("重试成功", world_perception, wake_context)
+        return _heartbeat_result("重试成功", wake_context)
 
-    monkeypatch.setattr(service, "_run_heartbeat_model", _fake_model)
+    monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
     with pytest.raises(RuntimeError, match="model unavailable"):
         await service._run_heartbeat_round(collect_background_agents=False)
+    assert await _heartbeat_raw_position(service) == before
 
-    assert service._state.heartbeat_context_cursor == 0
-    assert event.heartbeat_context_consumed is False
-    assert any(item.event_id == event.event_id for item in service._event_history)
-
-    reply, prepared = await service._run_heartbeat_round(
-        collect_background_agents=False,
-    )
+    reply, prepared = await service._run_heartbeat_round(collect_background_agents=False)
 
     assert reply == "重试成功"
-    assert "模型失败后必须重试这条" in retry_contexts[0]
-    assert prepared.acknowledged_event_ids == [event.event_id]
-    assert service._state.heartbeat_context_cursor >= event.sequence
+    assert contexts[0] == contexts[1]
+    assert "模型失败后必须重试这条" in contexts[1]
+    assert prepared.committed and prepared.selected_event_ids == [event.occurrence_id]
+    assert await _heartbeat_raw_position(service) == prepared.through_position
 
 
 async def test_opportunity_seen_before_checkpoint_failure_can_retry_new_attempt(
@@ -1637,14 +1586,22 @@ async def test_opportunity_seen_before_checkpoint_failure_can_retry_new_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = _make_service(tmp_path)
-    event = service._event_builder.build_direct_message_event(
-        '{"opportunity_id":"test:retry","meaning":"availability_only"}',
-        stream_id="stream-1",
+    event = await service._get_life_event_store().append(
+        LifeEvent(
+            event_id="opportunity:test:retry",
+            occurrence_id="opportunity:test:retry",
+            sequence=0,
+            timestamp="2026-09-05T00:00:00+00:00",
+            source="opportunity_runtime",
+            channel="life",
+            event_type="opportunity.available",
+            content='{"opportunity_id":"test:retry","meaning":"availability_only"}',
+            source_instance_id="infrastructure:opportunity-scheduler",
+        )
     )
-    event.content_type = "opportunity.available"
-    await service._queue_pending_event(event)
+    before = await _heartbeat_raw_position(service)
     prepared = await service._prepare_heartbeat_context()
-    assert event.event_id in prepared.selected_event_ids
+    assert prepared.selected_event_ids == [event.occurrence_id]
     seen = AsyncMock(return_value=1)
     service._opportunity_runtime = SimpleNamespace(record_seen=seen)
     original_lock = service._get_lock
@@ -1657,206 +1614,134 @@ async def test_opportunity_seen_before_checkpoint_failure_can_retry_new_attempt(
             return False
 
     monkeypatch.setattr(service, "_get_lock", lambda: FailedCheckpointLock())
-    first = _heartbeat_result("", None, prepared.content)
+    proof = _heartbeat_result("", prepared.content).raw_receipt
     with pytest.raises(RuntimeError, match="checkpoint unavailable after seen"):
         await service._commit_heartbeat_context(
-            prepared, "", "run:1", first.perception_receipt,
-            first.subconscious_receipt, final_request_id="request:1",
-            final_attempt_id="attempt:1", final_completed_at="2026-09-05T00:00:01+00:00",
+            prepared,
+            "",
+            "run:1",
+            proof,
+            final_request_id="request:1",
+            final_attempt_id="attempt:1",
+            final_completed_at="2026-09-05T00:00:01+00:00",
         )
     assert seen.await_count == 1
-    assert not event.heartbeat_context_consumed
-    assert service._state.heartbeat_context_cursor == 0
-    assert service._has_pending_opportunity_context()
+    assert not prepared.committed
+    assert await _heartbeat_raw_position(service) == before
+    assert await service._heartbeat_inbox().has_pending()
+
     monkeypatch.setattr(service, "_get_lock", original_lock)
-    second = _heartbeat_result("", None, prepared.content)
     await service._commit_heartbeat_context(
-        prepared, "", "run:2", second.perception_receipt,
-        second.subconscious_receipt, final_request_id="request:2",
-        final_attempt_id="attempt:2", final_completed_at="2026-09-05T00:00:02+00:00",
+        prepared,
+        "",
+        "run:2",
+        proof,
+        final_request_id="request:2",
+        final_attempt_id="attempt:2",
+        final_completed_at="2026-09-05T00:00:02+00:00",
     )
-    assert seen.await_count == 2
     assert [call.kwargs["final_attempt_id"] for call in seen.await_args_list] == [
-        "attempt:1", "attempt:2",
+        "attempt:1",
+        "attempt:2",
     ]
-    assert event.heartbeat_context_consumed
-    assert service._state.heartbeat_context_cursor >= event.sequence
-
-
-async def test_heartbeat_without_world_perception_consumes_delta(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """潜意识窗口不再注入世界感知；缺 World receipt 不得挡住本拍消费。"""
-    service = _make_service(tmp_path)
-    event = service._event_builder.build_direct_message_event(
-        "没有世界感知也应推进",
-        stream_id="stream-1",
-    )
-    await service._queue_pending_event(event)
-
-    async def _model_without_world(
-        wake_context: str,
-        *,
-        heartbeat_run_id: str | None = None,
-        world_perception: Any = None,
-        heartbeat_deadline: float | None = None,
-    ) -> HeartbeatModelResult:
-        assert wake_context and heartbeat_run_id
-        assert world_perception is None
-        return _heartbeat_result("已处理", None, wake_context)
-
-    monkeypatch.setattr(service, "_run_heartbeat_model", _model_without_world)
-
-    reply, prepared = await service._run_heartbeat_round(
-        collect_background_agents=False,
-    )
-
-    assert reply == "已处理"
-    assert prepared.acknowledged_event_ids == [event.event_id]
-    assert event.heartbeat_context_consumed is True
-    assert service._state.heartbeat_context_cursor >= event.sequence
+    assert prepared.committed
+    assert await _heartbeat_raw_position(service) == prepared.through_position
+    assert not await service._heartbeat_inbox().has_pending()
 
 
 @pytest.mark.parametrize("forged_matching_hashes", [False, True])
-async def test_heartbeat_without_exact_subconscious_receipt_keeps_delta_pending(
+async def test_heartbeat_without_exact_raw_receipt_keeps_input_pending(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     forged_matching_hashes: bool,
 ) -> None:
     service = _make_service(tmp_path)
-    event = service._event_builder.build_direct_message_event(
-        "World 已送达也不能替代整份潜意识投递证明",
-        stream_id="stream-1",
-    )
-    await service._queue_pending_event(event)
+    event = await _append_session_message(service, "chat:proof", "原始消息必须精确交付")
+    before = await _heartbeat_raw_position(service)
 
-    async def _missing_subconscious_receipt(
-        wake_context: str,
-        *,
-        heartbeat_run_id: str | None = None,
-        world_perception: Any = None,
-        heartbeat_deadline: float | None = None,
-    ) -> HeartbeatModelResult:
-        assert wake_context and heartbeat_run_id
-        assert world_perception is None
-        return HeartbeatModelResult(
-            text="看似成功",
-            perception_receipt=None,
-            subconscious_receipt=(EffectiveContextReceipt(
-                delivery_id=LifeEngineService._subconscious_delivery_identity(wake_context)[0],
+    async def model(wake_context: str, **_kwargs: Any) -> HeartbeatModelResult:
+        assert wake_context
+        receipt = None
+        if forged_matching_hashes:
+            receipt = EffectiveContextReceipt(
+                delivery_id=heartbeat_delivery_identity(wake_context)[0],
                 exact_present=True,
-                expected_utf8_bytes=1, effective_utf8_bytes=1,
-                expected_sha256="a" * 64, effective_sha256="a" * 64,
-            ) if forged_matching_hashes else None),
+                expected_utf8_bytes=1,
+                effective_utf8_bytes=1,
+                expected_sha256="a" * 64,
+                effective_sha256="a" * 64,
+            )
+        return HeartbeatModelResult(
+            text="看似成功", perception_receipt=None, raw_receipt=receipt
         )
 
-    monkeypatch.setattr(
-        service,
-        "_run_heartbeat_model",
-        _missing_subconscious_receipt,
-    )
+    monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    with pytest.raises(
-        PerceptionDeliveryUnverified,
-        match="exact subconscious activity delivery proof",
-    ):
+    with pytest.raises(PerceptionDeliveryUnverified, match="exact raw event delivery proof"):
         await service._run_heartbeat_round(collect_background_agents=False)
 
-    assert service._state.heartbeat_context_cursor == 0
-    assert event.heartbeat_context_consumed is False
-    assert any(item.event_id == event.event_id for item in service._event_history)
+    assert await _heartbeat_raw_position(service) == before
+    page = await service._heartbeat_inbox().prepare()
+    assert page.selected_event_ids == [event.occurrence_id]
 
 
-async def test_heartbeat_compression_unresolved_does_not_consume_delta(
+async def test_heartbeat_compression_unresolved_does_not_consume_raw_input(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """压缩回合未完成时不得把本拍新经历当成已消费。"""
     service = _make_service(tmp_path)
-    event = service._event_builder.build_direct_message_event(
-        "压缩未完成必须留下",
-        stream_id="stream-1",
-    )
-    await service._queue_pending_event(event)
+    event = await _append_session_message(service, "chat:compression", "压缩未完成必须留下")
+    before = await _heartbeat_raw_position(service)
 
-    async def _unresolved_model(
-        wake_context: str,
-        *,
-        heartbeat_run_id: str | None = None,
-        world_perception: Any = None,
-        heartbeat_deadline: float | None = None,
-    ) -> HeartbeatModelResult:
-        result = _heartbeat_result("还没检查点", None, wake_context)
+    async def model(wake_context: str, **_kwargs: Any) -> HeartbeatModelResult:
         return HeartbeatModelResult(
-            text=result.text,
+            text="还没检查点",
             perception_receipt=None,
-            subconscious_receipt=result.subconscious_receipt,
+            raw_receipt=_heartbeat_result("", wake_context).raw_receipt,
             compression_unresolved=True,
         )
 
-    monkeypatch.setattr(service, "_run_heartbeat_model", _unresolved_model)
+    monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    reply, prepared = await service._run_heartbeat_round(
-        collect_background_agents=False,
-    )
+    reply, prepared = await service._run_heartbeat_round(collect_background_agents=False)
 
     assert reply == "还没检查点"
-    assert prepared.selected_event_ids == [event.event_id]
-    assert event.heartbeat_context_consumed is False
-    assert service._state.heartbeat_context_cursor == 0
-    assert getattr(prepared, "consumption_receipt", None) is None
+    assert prepared.selected_event_ids == [event.occurrence_id]
+    assert not prepared.committed
+    assert await _heartbeat_raw_position(service) == before
 
 
 async def test_heartbeat_arrival_during_model_is_deferred_to_next_round(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """模型执行期间到达的新事件应留给下一轮，而不是被当前提交跳过。"""
     service = _make_service(tmp_path)
-    initial_event = service._event_builder.build_direct_message_event(
-        "模型开始前的事件",
-        stream_id="stream-1",
-    )
-    arriving_event = service._event_builder.build_direct_message_event(
-        "模型执行期间到达的事件",
-        stream_id="stream-1",
-    )
-    await service._queue_pending_event(initial_event)
-
-    calls = 0
+    initial = await _append_session_message(service, "chat:initial", "模型开始前的事件")
+    arriving_content = "模型执行期间到达的事件"
+    arriving: list[LifeEvent] = []
     contexts: list[str] = []
 
-    async def _fake_model(
-        wake_context: str,
-        *,
-        heartbeat_run_id: str | None = None,
-        world_perception: Any = None,
-        heartbeat_deadline: float | None = None,
-    ) -> HeartbeatModelResult:
-        nonlocal calls
-        calls += 1
+    async def model(wake_context: str, **_kwargs: Any) -> HeartbeatModelResult:
         contexts.append(wake_context)
-        if calls == 1:
-            await service._queue_pending_event(arriving_event)
-        return _heartbeat_result(
-            f"reply-{calls}",
-            world_perception,
-            wake_context,
-        )
+        if not arriving:
+            arriving.append(
+                await _append_session_message(service, "chat:arriving", arriving_content)
+            )
+        return _heartbeat_result(f"reply-{len(contexts)}", wake_context)
 
-    monkeypatch.setattr(service, "_run_heartbeat_model", _fake_model)
+    monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    await service._run_heartbeat_round(collect_background_agents=False)
+    _, first = await service._run_heartbeat_round(collect_background_agents=False)
 
-    assert "模型执行期间到达的事件" not in contexts[0]
-    assert any(item.event_id == arriving_event.event_id for item in service._pending_events)
-    assert arriving_event.heartbeat_context_consumed is False
+    assert arriving_content not in contexts[0]
+    assert first.committed and first.selected_event_ids == [initial.occurrence_id]
+    assert await _heartbeat_raw_position(service) < arriving[0].sequence
 
-    await service._run_heartbeat_round(collect_background_agents=False)
+    _, second = await service._run_heartbeat_round(collect_background_agents=False)
 
-    assert "模型执行期间到达的事件" in contexts[1]
-    assert service._state.heartbeat_context_cursor >= arriving_event.sequence
+    assert arriving_content in contexts[1]
+    assert second.committed and second.selected_event_ids == [arriving[0].occurrence_id]
+    assert await _heartbeat_raw_position(service) >= arriving[0].sequence
 
 
 async def test_automatic_and_manual_heartbeats_are_serialized(
@@ -1880,7 +1765,7 @@ async def test_automatic_and_manual_heartbeats_are_serialized(
         max_active_calls = max(max_active_calls, active_calls)
         try:
             await asyncio.sleep(0.02)
-            return _heartbeat_result("串行完成", world_perception, wake_context)
+            return _heartbeat_result("串行完成", wake_context)
         finally:
             active_calls -= 1
 
@@ -1938,43 +1823,33 @@ async def test_legacy_heartbeat_summary_migrates_to_subconscious_state(
     assert service._event_history == []
 
 
-async def test_consumed_heartbeat_events_remain_consumed_after_restart(
+async def test_heartbeat_raw_checkpoint_survives_restart(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """成功提交后的消费标记和游标应可从运行时上下文恢复。"""
     service = _make_service(tmp_path)
-    event = service._event_builder.build_direct_message_event(
-        "重启后不能重新注入",
-        stream_id="stream-1",
-    )
-    await service._queue_pending_event(event)
+    event = await _append_session_message(service, "chat:restart", "重启后不能重新注入")
 
-    async def _fake_model(
-        wake_context: str,
-        *,
-        heartbeat_run_id: str | None = None,
-        world_perception: Any = None,
-        heartbeat_deadline: float | None = None,
-    ) -> HeartbeatModelResult:
-        return _heartbeat_result("已确认", world_perception, wake_context)
+    async def model(wake_context: str, **_kwargs: Any) -> HeartbeatModelResult:
+        return _heartbeat_result("已确认", wake_context)
 
-    monkeypatch.setattr(service, "_run_heartbeat_model", _fake_model)
-    await service._run_heartbeat_round(collect_background_agents=False)
-    await service._save_runtime_context()
+    monkeypatch.setattr(service, "_run_heartbeat_model", model)
+    _, first = await service._run_heartbeat_round(collect_background_agents=False)
+    assert first.committed
+    committed_position = await _heartbeat_raw_position(service)
+    assert committed_position == first.through_position
 
     restored = _make_service(tmp_path)
     await restored._load_runtime_context()
-    restored_event = next(
-        item for item in restored._event_history if item.event_id == event.event_id
-    )
     prepared = await restored._prepare_heartbeat_context()
 
-    assert restored._state.heartbeat_context_cursor >= event.sequence
-    assert restored_event.heartbeat_context_consumed is True
-    assert "重启后不能重新注入" not in prepared.content
+    assert await _heartbeat_raw_position(restored) == committed_position
+    assert committed_position >= event.sequence
+    assert prepared.selected_event_ids == []
     assert prepared.content == ""
-    assert prepared.world_perception is None
+    assert await restored._get_life_event_store().get_by_occurrence_id(
+        event.occurrence_id
+    ) == event
 
 
 @pytest.mark.parametrize("memory_index_enabled", [True, False])
@@ -2493,12 +2368,12 @@ async def test_heartbeat_loop_degrades_transient_mysql_disconnect_before_escalat
     service._stop_event = asyncio.Event()
     calls = {"n": 0}
 
-    async def fake_round(**_: object) -> tuple[str, SimpleNamespace]:
+    async def fake_round(**_: object) -> tuple[str, HeartbeatRawPage]:
         calls["n"] += 1
         if calls["n"] <= _HEARTBEAT_TRANSIENT_ERROR_ESCALATION_COUNT:
             raise _mysql_2013()
         service._state.running = False
-        return "reply", SimpleNamespace(content="ok")
+        return "reply", HeartbeatRawPage(content="ok", committed=True)
 
     records = {"error": [], "warning": [], "debug": []}
 
@@ -2553,12 +2428,12 @@ async def test_heartbeat_loop_transient_mysql_disconnect_recovers_without_error(
     service._stop_event = asyncio.Event()
     calls = {"n": 0}
 
-    async def fake_round(**_: object) -> tuple[str, SimpleNamespace]:
+    async def fake_round(**_: object) -> tuple[str, HeartbeatRawPage]:
         calls["n"] += 1
         if calls["n"] <= 2:
             raise _mysql_2013()
         service._state.running = False
-        return "reply", SimpleNamespace(content="ok")
+        return "reply", HeartbeatRawPage(content="ok", committed=True)
 
     records = {"error": [], "warning": [], "debug": []}
 

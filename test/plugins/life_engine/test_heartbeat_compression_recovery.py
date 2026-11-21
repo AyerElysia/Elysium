@@ -18,7 +18,6 @@ import plugins.life_engine.service.core as service_module
 from plugins.life_engine.core.context_stewardship import (
     COMPRESSION_REQUIRED_CLOSE,
     COMPRESSION_REQUIRED_OPEN,
-    HEARTBEAT_ARCHIVE_NAMESPACE,
     HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT,
     HEARTBEAT_RUNTIME_KEY,
     LifeAuthorSelfContinuityCheckpointAction,
@@ -26,8 +25,6 @@ from plugins.life_engine.core.context_stewardship import (
     ensure_compression_required_appended,
     get_pending_subject_checkpoint,
     has_compression_required_payload,
-    payloads_require_compression,
-    read_context_group_archive,
     reset_pending_subject_checkpoint,
     strip_compression_maintenance_transport,
     unregister_live_context,
@@ -37,7 +34,6 @@ from plugins.life_engine.service.heartbeat_rolling import (
     copy_rolling_payloads,
     estimate_payload_chars,
     load_heartbeat_rolling,
-    rolling_payloads_only,
     save_heartbeat_rolling,
     snapshot_dict,
 )
@@ -235,7 +231,7 @@ def test_maintenance_cleanup_keeps_real_user_bytes_and_requires_a_control(
     assert "synthetic maintenance narrative" not in str(snapshot_dict(cleaned))
 
 
-async def test_narrative_receives_feedback_then_real_subject_checkpoint_installs(
+async def test_legacy_controls_and_current_wake_stay_out_of_rolling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _ScriptedRequest(authors_checkpoint=True)
@@ -276,90 +272,13 @@ async def test_narrative_receives_feedback_then_real_subject_checkpoint_installs
     )
     assert not current_checkpoint_data(restored)
     assert not has_compression_required_payload(restored)
-    assert _WAKE in str(snapshot_dict(restored))
+    assert _WAKE not in str(snapshot_dict(restored))
     assert _NARRATIVE in str(snapshot_dict(restored))
     assert _FEEDBACK not in str(snapshot_dict(restored))
     assert path.read_bytes() != before
     assert get_pending_subject_checkpoint(
         "chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY,
     ) is None
-
-
-async def test_partial_checkpoint_does_not_acknowledge_remaining_pressure_or_rollback(
-    tmp_path, monkeypatch,
-):
-    continuity = _CONTINUITY + (" synthetic retained detail" * 100)
-    request = _ScriptedRequest(
-        authors_checkpoint=True, continuity_text=continuity,
-    )
-    service, _, path, before = await _prepared(tmp_path, monkeypatch, request)
-    service._cfg().settings.max_rounds_per_heartbeat = 4
-    service._cfg().settings.max_consecutive_tool_stalls_per_heartbeat = 2
-    trigger = 512
-    monkeypatch.setattr(service, "_heartbeat_compaction_trigger_chars", lambda: trigger)
-    original_apply = service._apply_heartbeat_subject_checkpoint
-    installed_baselines = []
-    stop_events = []
-
-    async def tracked_apply(response):
-        installed = await original_apply(response)
-        if installed:
-            installed_baselines.append(
-                copy_rolling_payloads(rolling_payloads_only(response.payloads))
-            )
-        return installed
-
-    monkeypatch.setattr(service, "_apply_heartbeat_subject_checkpoint", tracked_apply)
-    monkeypatch.setattr(
-        service_module, "log_heartbeat_event", lambda **event: stop_events.append(event),
-    )
-    result = await service._run_heartbeat_model(
-        _WAKE, heartbeat_run_id="synthetic-partial-checkpoint-maintenance",
-    )
-
-    assert installed_baselines == []
-    assert len(request.sent_rounds) == 1
-    assert result.compression_unresolved is False
-    assert result.text == _NARRATIVE
-    assert stop_events == []
-    restored = await load_heartbeat_rolling(
-        service=service, workspace_path=str(tmp_path),
-    )
-    assert not has_compression_required_payload(restored)
-    assert not current_checkpoint_data(restored)
-    assert _WAKE in str(snapshot_dict(restored))
-    assert _NARRATIVE in str(snapshot_dict(restored))
-    assert path.read_bytes() != before
-
-
-@pytest.mark.parametrize(
-    ("max_rounds", "stall_limit", "expected_calls", "reason"),
-    [(2, 5, 2, "max_model_turns"), (5, 2, 2, "consecutive_tool_stalls")],
-)
-async def test_narrative_only_maintenance_is_bounded_and_preserves_exact_old_bytes(
-    tmp_path, monkeypatch, max_rounds, stall_limit, expected_calls, reason,
-):
-    request = _ScriptedRequest()
-    service, baseline, path, before = await _prepared(tmp_path, monkeypatch, request)
-    service._cfg().settings.max_rounds_per_heartbeat = max_rounds
-    service._cfg().settings.max_consecutive_tool_stalls_per_heartbeat = stall_limit
-    stop_events = []
-    monkeypatch.setattr(
-        service_module, "log_heartbeat_event", lambda **event: stop_events.append(event),
-    )
-
-    result = await service._run_heartbeat_model(
-        _WAKE, heartbeat_run_id="synthetic-bounded-maintenance",
-    )
-
-    assert len(request.sent_rounds) == 1
-    assert result.compression_unresolved is False
-    assert result.text == _NARRATIVE
-    assert _WAKE in str(snapshot_dict(result.rolling_payloads))
-    assert _NARRATIVE in str(snapshot_dict(result.rolling_payloads))
-    assert not has_compression_required_payload(result.rolling_payloads)
-    assert not current_checkpoint_data(result.rolling_payloads)
-    assert stop_events == []
 
 
 async def test_normal_quiet_turn_ends_immediately_without_compression_feedback(
@@ -378,53 +297,8 @@ async def test_normal_quiet_turn_ends_immediately_without_compression_feedback(
     assert result.compression_unresolved is False
     assert result.text == _NARRATIVE
     assert request.feedback_added is False
-    assert snapshot_dict(result.rolling_payloads) == snapshot_dict(baseline)
-
-
-async def test_compression_followup_cancellation_propagates_without_changing_old_bytes(
-    tmp_path, monkeypatch,
-):
-    cancellation = asyncio.CancelledError("synthetic compression cancellation")
-    request = _ScriptedRequest(followup_error=cancellation)
-    service, _, path, before = await _prepared(tmp_path, monkeypatch, request)
-
-    result = await service._run_heartbeat_model(
-        _WAKE, heartbeat_run_id="synthetic-cancelled-maintenance",
-    )
-
-    assert cancellation is not None
-    assert len(request.sent_rounds) == 1
-    assert request.feedback_added is False
-    assert result.text == _NARRATIVE
-
-
-async def test_compression_followup_uses_exhausted_shared_deadline_without_sending(
-    tmp_path, monkeypatch,
-):
-    request = _ScriptedRequest()
-    service, _, path, before = await _prepared(tmp_path, monkeypatch, request)
-    original_remaining = service_module._heartbeat_remaining_seconds
-    stop_events = []
-
-    def remaining(deadline, **kwargs):
-        if request.feedback_added:
-            return -1.0
-        return original_remaining(deadline, **kwargs)
-
-    monkeypatch.setattr(service_module, "_heartbeat_remaining_seconds", remaining)
-    monkeypatch.setattr(
-        service_module, "log_heartbeat_event", lambda **event: stop_events.append(event),
-    )
-    result = await service._run_heartbeat_model(
-        _WAKE, heartbeat_run_id="synthetic-expired-maintenance",
-        heartbeat_deadline=asyncio.get_running_loop().time() + 60.0,
-    )
-
-    assert len(request.sent_rounds) == 1
-    assert request.feedback_added is False
-    assert result.compression_unresolved is False
-    assert result.text == _NARRATIVE
-    assert stop_events == []
+    assert result.rolling_payloads == ()
+    assert path.read_bytes() == before
 
 
 async def test_already_expired_deadline_raises_before_any_model_send(

@@ -1,4 +1,4 @@
-"""Deterministic subconscious context domain tests."""
+"""Shared recent-activity views and legacy summary value contracts."""
 
 from __future__ import annotations
 
@@ -49,12 +49,6 @@ def _event(
         tool_args={} if event_type == EventType.TOOL_CALL else None,
         tool_success=tool_success,
     )
-
-
-def _summary_from_history(events: list[LifeEngineEvent]) -> SubconsciousSummary:
-    summary_events = [event for event in events if event.event_type == EventType.SUMMARY]
-    assert len(summary_events) == 1
-    return SubconsciousSummary.from_json(summary_events[0].content)
 
 
 def test_builder_uses_one_sequence_per_event_and_links_tool_result() -> None:
@@ -193,203 +187,6 @@ def test_groups_heartbeat_run_explicit_tools_legacy_pair_and_open_call() -> None
     assert groups[2].protected is True
 
 
-def test_prepare_keeps_causal_group_whole_when_result_is_new_delta() -> None:
-    manager = SubconsciousContextManager(max_chars=1000, recent_group_count=0)
-    events = [
-        _event(
-            1,
-            event_type=EventType.TOOL_CALL,
-            tool_name="inspect",
-            call_id="call-1",
-        ),
-        _event(
-            2,
-            event_type=EventType.TOOL_RESULT,
-            tool_name="inspect",
-            tool_success=True,
-            call_id="call-1",
-            parent_event_id="event-1",
-        ),
-    ]
-
-    prepared = manager.prepare(events, cursor=1)
-
-    assert prepared.snapshot_high_water == 2
-    assert prepared.selected_event_ids == ["event-1", "event-2"]
-    assert "#1 TOOL_CALL" in prepared.content
-    assert "#2 TOOL_RESULT" in prepared.content
-    assert prepared.target_reached is True
-
-
-def test_prepare_with_no_delta_is_empty_and_does_not_replay_summary() -> None:
-    manager = SubconsciousContextManager(max_chars=500)
-    summary = SubconsciousSummary(
-        covered_from_sequence=1,
-        covered_through_sequence=1,
-        entries=[
-            SummaryEntry(
-                kind="direct_message",
-                text="old fact",
-                event_ids=["event-1"],
-                sequences=[1],
-            )
-        ],
-        stats={"total_events": 1},
-    )
-
-    prepared = manager.prepare([_event(1)], cursor=1, existing_summary=summary)
-
-    assert prepared.content == ""
-    assert prepared.before_chars == 0
-    assert prepared.after_chars == 0
-    assert prepared.selected_event_ids == []
-    assert prepared.summary_event_ids == []
-    assert prepared.snapshot_high_water == 1
-
-
-def test_continuous_compaction_keeps_one_summary_old_and_new_facts_and_dedups() -> None:
-    manager = SubconsciousContextManager(recent_group_count=0)
-    first_history = manager.compact_history(
-        [
-            _event(
-                1,
-                content="旧事实",
-                content_type="direct_message",
-            ),
-            _event(2, event_type=EventType.HEARTBEAT, content="ordinary heartbeat"),
-            _event(
-                3,
-                event_type=EventType.TOOL_RESULT,
-                content="success",
-                tool_name="inspect",
-                tool_success=True,
-            ),
-        ],
-        cursor=3,
-        keep_recent_groups=0,
-    )
-    first_summary = _summary_from_history(first_history)
-    assert [entry.text for entry in first_summary.entries] == ["旧事实"]
-
-    second_history = manager.compact_history(
-        [
-            *first_history,
-            _event(
-                4,
-                content="  旧事实  ",
-                content_type="dfc_message",
-            ),
-            _event(
-                5,
-                content="新事实",
-                content_type="proactive_opportunity",
-            ),
-            _event(
-                6,
-                event_type=EventType.AGENT_RESULT,
-                content="agent conclusion",
-                tool_name="agent:research",
-                tool_success=True,
-            ),
-        ],
-        cursor=6,
-        keep_recent_groups=0,
-    )
-    second_summary = _summary_from_history(second_history)
-
-    assert len([e for e in second_history if e.event_type == EventType.SUMMARY]) == 1
-    assert [entry.text for entry in second_summary.entries] == [
-        "旧事实",
-        "新事实",
-        "agent conclusion",
-    ]
-    duplicate = second_summary.entries[0]
-    assert duplicate.event_ids == ["event-1", "event-4"]
-    assert duplicate.sequences == [1, 4]
-    assert second_summary.covered_from_sequence == 1
-    assert second_summary.covered_through_sequence == 6
-    assert second_summary.stats["heartbeat_count"] == 1
-    assert second_summary.stats["tool_success_count"] == 1
-
-
-def test_compact_history_sorts_and_keeps_recent_open_and_unconfirmed_groups() -> None:
-    manager = SubconsciousContextManager(recent_group_count=1)
-    history = manager.compact_history(
-        [
-            _event(4, content="unconfirmed", content_type="direct_message"),
-            _event(3, event_type=EventType.TOOL_CALL, tool_name="open"),
-            _event(1, content="fold me", content_type="direct_message"),
-            _event(2, event_type=EventType.HEARTBEAT),
-        ],
-        cursor=3,
-    )
-
-    summary = _summary_from_history(history)
-    raw_events = [event for event in history if event.event_type != EventType.SUMMARY]
-    assert [event.sequence for event in raw_events] == [2, 3, 4]
-    assert [entry.text for entry in summary.entries] == ["fold me"]
-    groups = manager.group_events(raw_events)
-    open_group = next(group for group in groups if group.from_sequence == 3)
-    assert open_group.protected is True
-
-
-def test_prepare_strict_budget_uses_high_value_truncation() -> None:
-    manager = SubconsciousContextManager(max_chars=120, recent_group_count=0)
-    prepared = manager.prepare(
-        [
-            _event(
-                1,
-                content="CRITICAL-" + "x" * 2000,
-                content_type="direct_message",
-            )
-        ],
-        cursor=0,
-    )
-
-    assert len(prepared.content) <= 120
-    assert prepared.after_chars == len(prepared.content)
-    assert prepared.before_chars > prepared.after_chars
-    assert prepared.target_reached is False
-    assert "CRITICAL" in prepared.content
-    assert prepared.selected_event_ids == ["event-1"]
-    assert prepared.acknowledged_event_ids == []
-
-
-def test_consumed_events_are_not_replayed_and_do_not_advance_delta() -> None:
-    manager = SubconsciousContextManager(max_chars=500)
-    consumed = _event(1, content="already handled")
-    consumed.heartbeat_context_consumed = True
-
-    prepared = manager.prepare([consumed], cursor=0)
-
-    assert prepared.content == ""
-    assert prepared.selected_event_ids == []
-    assert prepared.acknowledged_event_ids == []
-
-
-def test_acknowledges_only_complete_delta_groups() -> None:
-    manager = SubconsciousContextManager(max_chars=500, recent_group_count=0)
-    call = _event(
-        1,
-        event_type=EventType.TOOL_CALL,
-        tool_name="inspect",
-        call_id="call-1",
-    )
-    result = _event(
-        2,
-        event_type=EventType.TOOL_RESULT,
-        tool_name="inspect",
-        tool_success=True,
-        call_id="call-1",
-        parent_event_id="event-1",
-    )
-
-    prepared = manager.prepare([call, result], cursor=0)
-
-    assert prepared.selected_event_ids == ["event-1", "event-2"]
-    assert prepared.acknowledged_event_ids == ["event-1", "event-2"]
-
-
 def test_recent_projection_shares_thoughts_and_tools_without_private_messages() -> None:
     manager = SubconsciousContextManager(recent_group_count=2)
     private_message = _event(1, content="PRIVATE_TRANSCRIPT")
@@ -498,7 +295,9 @@ def test_conscious_expression_activity_keeps_complete_arguments_and_outcome() ->
         delivery_proof_status="durable",
     )
 
-    projected = SubconsciousContextManager().prepare([call, result], cursor=0)
+    projected = SubconsciousContextManager().project_recent(
+        [call, result], group_limit=1, max_bytes=16000,
+    )
     raw_call = json.loads(call.raw_content or "{}")
     raw_result = json.loads(result.raw_content or "{}")
 
@@ -507,7 +306,7 @@ def test_conscious_expression_activity_keeps_complete_arguments_and_outcome() ->
     assert raw_result["result"] == {"status": "delivered"}
     assert raw_result["technical_outcome"] == "delivered"
     assert raw_result["delivery_message_id"] == "provider-message-1"
-    assert set(projected.acknowledged_event_ids) == {
+    assert set(projected.event_ids) == {
         "activity-1:chosen",
         "activity-1:result",
     }

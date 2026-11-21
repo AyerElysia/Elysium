@@ -1,24 +1,21 @@
-"""Independent append-only rolling context for the subconscious heartbeat.
-
-Chatter's rolling snapshot, archive namespace and live runtime are never
-read or written here.  New life-domain events are projected as visible
-text; protocol envelopes stay in the authoritative Life Event ledger.
-"""
+"""Durable, bounded history of the heartbeat's own turns."""
 
 from __future__ import annotations
 
-from ..core.trajectory import LifeTrajectory
-
 import asyncio
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from src.kernel.llm import ROLE, LLMPayload, ReasoningText, Text, ToolCall, ToolResult
 from src.kernel.storage import canonical_json_sha256
 
-from ..core.context_stewardship import write_synced_context_file
+from ..core.context_stewardship import (
+    CHECKPOINT_OPEN,
+    checkpoint_data,
+    write_synced_context_file,
+)
 from .event_builder import EventType, LifeEngineEvent
 from .historical_redelivery import format_historical_redelivery
 
@@ -42,28 +39,6 @@ def format_visible_event(event: LifeEngineEvent) -> str:
     """Render a declared projection, labelling explicit historical redelivery."""
 
     return format_historical_redelivery(event, _format_visible_event_body(event))
-
-
-def format_sourced_heartbeat_event(event: LifeEngineEvent) -> str:
-    """Render one heartbeat event with the ledger identity the subject can trust.
-
-    Historical redelivery already carries its own label. Fresh events name the
-    time, the platform source, and the ledger id so a bare last line is not an
-    unsourced tail.
-    """
-
-    visible = format_visible_event(event)
-    if not visible.strip():
-        return ""
-    if event.redelivery_operation_id is not None:
-        return visible
-    occurred = str(event.timestamp or "").strip() or "unknown"
-    source = str(event.source_detail or event.source or "life_engine").strip()
-    ledger = str(event.occurrence_id or event.event_id or "").strip() or "none"
-    return (
-        f"[occurred_at={occurred} | source={source} | ledger_source={ledger}]\n"
-        f"{visible}"
-    )
 
 
 def _format_visible_event_body(event: LifeEngineEvent) -> str:
@@ -104,17 +79,6 @@ def _format_visible_event_body(event: LifeEngineEvent) -> str:
         body = content or _visible_from_raw(event.raw_content)
         return f"{name}: {body}" if body else name
     return content
-
-
-def format_new_events_text(events: Sequence[LifeEngineEvent]) -> str:
-    """Join newly selected events in sequence as one rolling USER body."""
-
-    lines: list[str] = []
-    for event in events:
-        text = format_visible_event(event)
-        if text:
-            lines.append(text)
-    return "\n".join(lines)
 
 
 def rolling_payloads_only(payloads: Sequence[LLMPayload]) -> list[LLMPayload]:
@@ -465,16 +429,6 @@ def _deserialize_part(part: Any) -> object | None:
     return None
 
 
-def iter_selected_events(
-    events: Iterable[LifeEngineEvent],
-    selected_ids: Sequence[str],
-) -> list[LifeEngineEvent]:
-    wanted = {str(item) for item in selected_ids if str(item)}
-    if not wanted:
-        return []
-    return [event for event in events if str(event.event_id) in wanted]
-
-
 def legalize_heartbeat_history(payloads: Sequence[LLMPayload]) -> list[LLMPayload]:
     """Drop assistant tool calls whose results were not stored.
 
@@ -518,51 +472,62 @@ def legalize_heartbeat_history(payloads: Sequence[LLMPayload]) -> list[LLMPayloa
             part for part in list(payload.content or [])
             if not isinstance(part, ToolCall)
         ]
-        if not prose:
-            prose = [Text("（早期工具调用没有留下回执，已从心跳上下文移除）")]
-        legal.append(LLMPayload(ROLE.ASSISTANT, prose))
+        if prose:
+            legal.append(LLMPayload(ROLE.ASSISTANT, prose))
         index = cursor
     return legal
 
 
-def without_checkpoint_controls(payloads: Sequence[LLMPayload]) -> list[LLMPayload]:
-    """Drop retired compression-list frames from a heartbeat history."""
+def heartbeat_turn_history(
+    payloads: Sequence[LLMPayload], *, wake_text: str = "",
+) -> list[LLMPayload]:
+    """Keep recent heartbeat turns with neutral user openers.
 
-    cleaned: list[LLMPayload] = []
-    for payload in payloads:
-        if not isinstance(payload, LLMPayload):
+    Old wake inputs are discarded with their turns. The actual current input can
+    open a new turn, but is represented by a neutral frame after delivery.
+    A durable self-authored checkpoint can outlive a turn.
+    """
+    groups: list[list[LLMPayload]] = []
+    group = None
+    checkpoint = None
+    for payload in trajectory_history_payloads(payloads):
+        if payload.role == ROLE.USER:
+            texts = {part.text for part in payload.content if isinstance(part, Text)}
+            accepted = HEARTBEAT_QUIET_TURN_TEXT in texts or (wake_text and wake_text in texts)
+            group = None
+            if accepted:
+                group = [LLMPayload(ROLE.USER, Text(HEARTBEAT_QUIET_TURN_TEXT))]
+                groups.append(group)
             continue
-        content = []
-        for part in list(payload.content or []):
-            text = str(getattr(part, "text", "") or "")
-            if text.startswith("<context_compression_required") or text.startswith(
-                "<context_checkpoint_feedback"
-            ):
-                continue
-            content.append(part)
-        if content:
-            cleaned.append(LLMPayload(payload.role, content))
-    return cleaned
+        if payload.role == ROLE.ASSISTANT and checkpoint_data(payload) is not None:
+            for part in payload.content:
+                if not isinstance(part, Text) or not part.text.startswith(CHECKPOINT_OPEN):
+                    continue
+                candidate = LLMPayload(ROLE.ASSISTANT, part)
+                if checkpoint_data(candidate) is not None:
+                    checkpoint = candidate
+        if group is not None:
+            group.append(payload)
 
+    budget = 24_000
+    selected: list[list[LLMPayload]] = []
+    for group in reversed(groups[-4:]):
+        if len(group) <= 1:
+            continue
+        legal = legalize_heartbeat_history(group)
+        size = len(json.dumps(serialize_rolling_payloads(legal), ensure_ascii=False).encode())
+        if size > budget:
+            break
+        selected.append(legal)
+        budget -= size
 
-async def load_heartbeat_trajectory(
-    *,
-    service: Any | None,
-    workspace_path: str,
-) -> LifeTrajectory:
-    """Load subconscious heartbeat rolling history as a structured LifeTrajectory."""
-    payloads = await load_heartbeat_rolling(service=service, workspace_path=workspace_path)
-    return LifeTrajectory.from_payloads(
-        legalize_heartbeat_history(without_checkpoint_controls(payloads)),
-        domain="subconscious",
-    )
-
-
-async def save_heartbeat_trajectory(
-    trajectory: LifeTrajectory,
-    *,
-    service: Any | None,
-    workspace_path: str,
-) -> None:
-    """Persist subconscious heartbeat LifeTrajectory."""
-    await save_heartbeat_rolling(trajectory.to_payloads(), service=service, workspace_path=workspace_path)
+    history = [payload for group in reversed(selected) for payload in group]
+    if checkpoint is not None:
+        current = checkpoint_data(checkpoint)
+        if not any(checkpoint_data(payload) == current for payload in history):
+            history = [
+                LLMPayload(ROLE.USER, Text(HEARTBEAT_QUIET_TURN_TEXT)),
+                checkpoint,
+                *history,
+            ]
+    return history

@@ -23,12 +23,12 @@ from plugins.life_engine.core.context_stewardship import (
 )
 from plugins.life_engine.service.core import LifeEngineService
 from plugins.life_engine.service.event_builder import EventType, LifeEngineEvent
+from plugins.life_engine.service.event_bus import LifeEvent
 from plugins.life_engine.service.heartbeat_rolling import (
     HEARTBEAT_QUIET_TURN_TEXT,
     copy_rolling_payloads,
     ensure_heartbeat_user_turn,
     estimate_payload_chars,
-    format_new_events_text,
     format_visible_event,
     load_heartbeat_rolling,
     save_heartbeat_rolling,
@@ -75,6 +75,21 @@ def _message_event(content: str, *, event_id: str = "evt-1") -> LifeEngineEvent:
     )
 
 
+async def _append_raw_inbound(service: LifeEngineService, content: str) -> None:
+    await service._get_life_event_store().append(LifeEvent(
+        event_id="synthetic-raw-inbound",
+        occurrence_id="synthetic-raw-inbound",
+        sequence=0,
+        timestamp="2026-11-21T00:00:00+00:00",
+        source="synthetic-adapter",
+        source_instance_id="chat_global",
+        channel="chat",
+        event_type="chat.message.received",
+        stream_id="stream-1",
+        content=content,
+    ))
+
+
 _SUFFIX_MARKERS = (
     "<transient_world_perception>",
     "<opportunity_page>",
@@ -101,22 +116,6 @@ def test_visible_event_text_does_not_dump_protocol_json() -> None:
     assert "life.conscious_activity" not in text
 
 
-def test_format_new_events_joins_only_visible_bodies() -> None:
-    events = [
-        _message_event("你好", event_id="m1"),
-        LifeEngineEvent(
-            event_id="sum-1",
-            event_type=EventType.SUMMARY,
-            timestamp="2026-09-04T00:00:00+08:00",
-            sequence=3,
-            source="life_engine",
-            source_detail="test",
-            content="基础设施摘要不得进窗口",
-        ),
-    ]
-    rendered = format_new_events_text(events)
-    assert "你好" in rendered
-    assert "基础设施摘要不得进窗口" not in rendered
 
 
 async def test_heartbeat_rolling_round_trip_keeps_exact_user_bytes(
@@ -145,21 +144,14 @@ async def test_heartbeat_prepare_has_no_suffix_and_empty_when_quiet(
     service = _make_service(tmp_path)
     quiet = await service._prepare_heartbeat_context()
     assert quiet.content == ""
-    assert quiet.world_perception is None
+    assert quiet.selected_event_ids == []
     for marker in _SUFFIX_MARKERS:
         assert marker not in quiet.content
 
-    event = service._event_builder.build_direct_message_event(
-        "只应出现在本拍 USER",
-        stream_id="stream-1",
-        platform="qq",
-        chat_type="private",
-        sender_name="Ayer",
-    )
-    await service._queue_pending_event(event)
+    await _append_raw_inbound(service, "只应出现在本拍 USER")
     prepared = await service._prepare_heartbeat_context()
     assert "只应出现在本拍 USER" in prepared.content
-    assert "<subconscious_activity_projection" in prepared.content
+    assert "<heartbeat_raw_events" in prepared.content
     for marker in _SUFFIX_MARKERS:
         assert marker not in prepared.content
 
@@ -235,18 +227,18 @@ async def test_heartbeat_request_is_prefix_tools_rolling_without_suffix(
     monkeypatch.setattr(service, "record_tool_call", lambda *_a, **_k: None)
     monkeypatch.setattr(service, "record_tool_result", lambda *_a, **_k: None)
 
-    baseline = [LLMPayload(ROLE.USER, [Text("旧滚动")])]
+    baseline = [
+        LLMPayload(ROLE.USER, Text(HEARTBEAT_QUIET_TURN_TEXT)),
+        LLMPayload(ROLE.ASSISTANT, Text("此前心跳独白")),
+        LLMPayload(ROLE.USER, Text("旧滚动原文")),
+        LLMPayload(ROLE.ASSISTANT, Text("旧混合输出")),
+    ]
     await save_heartbeat_rolling(
         baseline,
         service=service,
         workspace_path=str(tmp_path),
     )
-    event = service._event_builder.build_direct_message_event(
-        "新经历",
-        stream_id="stream-1",
-        sender_name="Ayer",
-    )
-    await service._queue_pending_event(event)
+    await _append_raw_inbound(service, "新经历")
     prepared = await service._prepare_heartbeat_context()
     result = await service._run_heartbeat_model(
         prepared.content,
@@ -261,7 +253,7 @@ async def test_heartbeat_request_is_prefix_tools_rolling_without_suffix(
     assert roles[1] == ROLE.TOOL.value
     rolling = payloads[2:]
     assert any(
-        isinstance(part, Text) and "旧滚动" in part.text
+        isinstance(part, Text) and "此前心跳独白" in part.text
         for payload in rolling
         for part in payload.content
         if hasattr(payload, "content")
@@ -279,8 +271,12 @@ async def test_heartbeat_request_is_prefix_tools_rolling_without_suffix(
         workspace_path=str(tmp_path),
     )
     restored_text = str(snapshot_dict(restored))
-    assert "旧滚动" in restored_text
-    assert "新经历" in restored_text
+    assert "此前心跳独白" in restored_text
+    assert "旧滚动原文" not in restored_text
+    assert "旧混合输出" not in restored_text
+    assert "新经历" not in restored_text
+    assert "<heartbeat_raw_events" not in restored_text
+    assert "新经历" in joined
     assert "<mechanical_context_omission>" not in restored_text
     assert result.compression_unresolved is False
 
@@ -559,7 +555,8 @@ async def test_quiet_assistant_leading_snapshot_can_append_assistant(
         if getattr(payload, "role", None) not in {ROLE.SYSTEM, ROLE.TOOL}
     ]
     assert convo_roles[0] == ROLE.USER.value
-    assert ROLE.ASSISTANT.value in convo_roles
+    assert convo_roles == [ROLE.USER.value]
+    assert "旧独白" not in str(request.sent_payloads)
     after = snapshot_dict(
         await load_heartbeat_rolling(
             service=service,
@@ -747,7 +744,7 @@ class _RecoveryTrimHeartbeatRequest(_KernelLikeHeartbeatRequest):
         return await super().send(stream=stream)
 
 
-async def test_heartbeat_hard_window_sends_recovery_projection_without_dropping_snapshot(
+async def test_legacy_wake_history_is_omitted_before_trim_without_rewriting_quiet_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -775,7 +772,8 @@ async def test_heartbeat_hard_window_sends_recovery_projection_without_dropping_
 
     assert request.trimmed_payloads
     assert "old-user-0" not in str(request.trimmed_payloads)
-    assert has_compression_required_payload(request.trimmed_payloads)
+    assert not has_compression_required_payload(request.trimmed_payloads)
+    assert HEARTBEAT_QUIET_TURN_TEXT in str(request.trimmed_payloads)
     restored = await load_heartbeat_rolling(
         service=service,
         workspace_path=str(tmp_path),
@@ -950,8 +948,11 @@ async def test_example_two_oversize_heartbeats_use_kernel_send_without_looping(
         workspace_path=str(tmp_path),
     )
     restored_text = str(snapshot_dict(restored))
-    assert "old-user-0" in restored_text
-    assert "本拍新经历不能在压缩未完成时写入" in restored_text
+    assert "old-user-0" not in restored_text
+    assert "old-asst-0" not in restored_text
+    assert "本拍新经历不能在压缩未完成时写入" not in restored_text
+    assert "example-heartbeat-reply" in restored_text
+    assert HEARTBEAT_QUIET_TURN_TEXT in restored_text
     assert "<mechanical_context_omission>" not in restored_text
     captured = capsys.readouterr()
     assert "旧 fail-closed hook" in captured.out

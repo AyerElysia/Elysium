@@ -26,7 +26,6 @@ from .state_manager import (
 from .attention import AttentionRouter, AttentionWindow
 from .subconscious_context import (
     EventGroup,
-    PreparedHeartbeatContext,
     SubconsciousContextManager,
     SubconsciousSummary,
     SummaryEntry,
@@ -69,7 +68,6 @@ __all__ = [
     "SummaryEntry",
     "SubconsciousSummary",
     "EventGroup",
-    "PreparedHeartbeatContext",
     "SubconsciousContextManager",
     # 状态管理
     "StatePersistence",

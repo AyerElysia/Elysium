@@ -26,9 +26,9 @@ from src.kernel.llm.context_delivery import (
     build_effective_context_receipts,
 )
 
-_DELIVERY_ID = "synthetic-followup-projection"
-_MARKER = f'<subconscious_activity_projection delivery_id="{_DELIVERY_ID}">'
-_WAKE = f"{_MARKER}\n" + "synthetic exact experience " * 800 + "\n</subconscious_activity_projection>"
+_DELIVERY_ID = "heartbeat-raw:1:" + "a" * 24
+_MARKER = f'<heartbeat_raw_events delivery_id="{_DELIVERY_ID}">'
+_WAKE = f"{_MARKER}\n" + "synthetic exact experience " * 800 + "\n</heartbeat_raw_events>"
 
 
 def _characters(payloads):
@@ -116,7 +116,7 @@ def test_feedback_user_turn_can_make_exact_wake_an_omitted_old_group():
     assert receipt.effective_sha256 is None
     assert snapshot_dict(followup) == before
     response = SimpleNamespace(effective_context_receipt=lambda _identity: receipt)
-    assert LifeEngineService._heartbeat_subconscious_receipt(
+    assert LifeEngineService._heartbeat_raw_receipt(
         response, _DELIVERY_ID,
     ) is None
 
@@ -153,6 +153,6 @@ def test_large_tool_result_can_trim_exact_wake_inside_last_indivisible_group():
     )
     assert snapshot_dict(followup) == before
     response = SimpleNamespace(effective_context_receipt=lambda _identity: receipt)
-    assert LifeEngineService._heartbeat_subconscious_receipt(
+    assert LifeEngineService._heartbeat_raw_receipt(
         response, _DELIVERY_ID,
     ) is None

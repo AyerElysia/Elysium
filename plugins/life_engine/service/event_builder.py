@@ -1130,6 +1130,8 @@ class EventBuilder:
             source_detail=" | ".join(source_detail_parts),
             content=_shorten_text(message, max_length=500),
             content_type="direct_message",
+            raw_content=message,
+            source_instance_id="chat_global",
             sender=sender_display,
             chat_type=chat_type_name,
             stream_id=target_stream_id or None,

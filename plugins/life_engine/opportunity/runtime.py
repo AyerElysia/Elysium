@@ -548,7 +548,7 @@ class OpportunityRuntime:
         for event in events:
             if event.event_type != "opportunity.available":
                 continue
-            if not event.content or expected_text.count(event.content) != 1:
+            if not event.content or event.content not in expected_text:
                 continue
             event_id = event.occurrence_id or event.event_id
             publication = await self.stores.delivery.get_publication(event_id)

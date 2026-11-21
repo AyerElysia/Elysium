@@ -90,7 +90,7 @@ def _request(budget, *, models=None):
 
 def _register(holder):
     holder.register_context_delivery(_DELIVERY_ID, _WAKE, marker=_MARKER)
-    LifeEngineService._protect_heartbeat_exact_projection(holder, _WAKE)
+    LifeEngineService._protect_heartbeat_raw_delivery(holder, _WAKE)
 
 
 def test_heartbeat_protection_rebuilds_only_current_user_controls_and_wake():
@@ -99,7 +99,7 @@ def test_heartbeat_protection_rebuilds_only_current_user_controls_and_wake():
         part for payload in holder.payloads for part in payload.content
         if is_compression_required_part(part)
     )
-    LifeEngineService._protect_heartbeat_exact_projection(holder, _WAKE)
+    LifeEngineService._protect_heartbeat_raw_delivery(holder, _WAKE)
     assert holder.context_manager.protected_exact_texts == {_WAKE, control.text}
     assert holder.context_manager.reprojectable_exact_texts == {control.text}
     assert _WAKE not in repr(holder.context_manager)
@@ -108,7 +108,7 @@ def test_heartbeat_protection_rebuilds_only_current_user_controls_and_wake():
         LLMPayload(ROLE.USER, Text(_WAKE)),
         LLMPayload(ROLE.ASSISTANT, Text(control.text)),
     ]
-    LifeEngineService._protect_heartbeat_exact_projection(holder, _WAKE)
+    LifeEngineService._protect_heartbeat_raw_delivery(holder, _WAKE)
     assert holder.context_manager.protected_exact_texts == {_WAKE}
     assert holder.context_manager.reprojectable_exact_texts == frozenset()
     assert LLMContextManager().protected_exact_texts == frozenset()
@@ -130,7 +130,7 @@ def test_old_control_can_reproject_without_pinning_its_large_historical_group():
     ]
     holder = SimpleNamespace(context_manager=_manager(), payloads=payloads)
     before = snapshot_dict(payloads)
-    LifeEngineService._protect_heartbeat_exact_projection(holder, _WAKE)
+    LifeEngineService._protect_heartbeat_raw_delivery(holder, _WAKE)
     budget = _characters([initial[0], LLMPayload(ROLE.USER, [Text(_WAKE), control])]) + 20
 
     effective = holder.context_manager.maybe_trim(
@@ -265,11 +265,12 @@ async def test_initial_protected_overflow_returns_unresolved_without_model_or_fa
 
     assert request.sent_rounds == []
     assert result.compression_unresolved is True
-    assert result.subconscious_receipt is None
+    assert result.raw_receipt is None
     assert result.text == ""
     assert path.exists()
     assert _WAKE not in str(snapshot_dict(result.rolling_payloads))
-    assert snapshot_dict(baseline) == snapshot_dict(list(result.rolling_payloads))
+    assert result.rolling_payloads == ()
+    assert "synthetic exact experience" not in path.read_text()
 
 
 async def test_followup_protected_overflow_clears_old_receipt_and_preserves_pending(tmp_path, monkeypatch):
@@ -286,7 +287,7 @@ async def test_followup_protected_overflow_clears_old_receipt_and_preserves_pend
     assert len(request.sent_rounds) == 1
     assert result.compression_unresolved is False
     assert "synthetic ordinary narrative" in result.text
-    assert "synthetic exact experience" in str(snapshot_dict(list(result.rolling_payloads)))
+    assert "synthetic exact experience" not in str(snapshot_dict(list(result.rolling_payloads)))
 
 
 async def test_utility_fallback_gets_its_own_exact_projection_protection(tmp_path, monkeypatch):
@@ -311,4 +312,4 @@ async def test_utility_fallback_gets_its_own_exact_projection_protection(tmp_pat
     assert primary.context_manager is not fallback.context_manager
     assert len(fallback.sent_rounds) == 1
     assert result.compression_unresolved is False
-    assert result.subconscious_receipt is not None
+    assert result.raw_receipt is not None

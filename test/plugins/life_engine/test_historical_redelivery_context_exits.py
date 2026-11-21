@@ -11,7 +11,6 @@ import hashlib
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -28,7 +27,6 @@ from plugins.life_engine.service.historical_redelivery import (
 )
 from plugins.life_engine.service.state_manager import event_to_dict
 from plugins.life_engine.service.subconscious_context import SubconsciousContextManager
-from src.kernel.llm.context_delivery import EffectiveContextReceipt
 
 
 def _event(sequence=1, *, historical=True, **changes):
@@ -251,141 +249,6 @@ def test_salient_prefix_omission_keeps_newer_historical_wrapper_complete():
 @asynccontextmanager
 async def _isolated_gate(_reason):
     yield
-
-
-@pytest.fixture
-def delivery_service(tmp_path, monkeypatch, request):
-    events = []
-    for group_id, size in enumerate(getattr(request, "param", (20, 9, 29))):
-        for _member in range(size):
-            events.append(
-                _event(
-                    len(events) + 1,
-                    heartbeat_run_id=f"synthetic-historical-group-{group_id}",
-                    content="synthetic visible source " + "v" * 6000,
-                    raw_content="synthetic raw source " + "r" * 9000,
-                )
-            )
-    service = _bare_service(events)
-    config = SimpleNamespace(
-        settings=SimpleNamespace(workspace_path=str(tmp_path), log_heartbeat=False),
-        model=SimpleNamespace(task_name="synthetic-historical-delivery"),
-    )
-    service._cfg = lambda: config
-    service._state_dirty = False
-    service._multi_writer_bridge = None
-    service._opportunity_runtime = None
-    service._proactive_actor_gate = SimpleNamespace(hold=_isolated_gate)
-    service._consciousness_registry = SimpleNamespace(reconcile_expired=Mock())
-    service.save_consciousness_registry_async = AsyncMock()
-    service.catch_up_subconscious_ingest = AsyncMock()
-    service.drain_pending_events = AsyncMock(return_value=[])
-    service._expression_unseen_note = Mock(return_value="")
-    service._publish_raw_events = AsyncMock()
-    service._record_model_reply = AsyncMock()
-
-    async def save(**_kwargs):
-        service._state_dirty = False
-
-    service._save_runtime_context = AsyncMock(side_effect=save)
-    monkeypatch.setattr(service_module, "logger", Mock())
-    monkeypatch.setattr(service_module, "log_wake_context_injected", Mock())
-    return service
-
-
-async def _assert_whole_group_delivery_cycles(
-    service,
-    *,
-    group_sizes,
-    max_beats,
-    exact_beats=None,
-):
-    original_events = list(service._event_history)
-    source_before = [event_to_dict(event) for event in original_events]
-    groups = service._subconscious_context.group_events(original_events)
-    assert [len(group.events) for group in groups] == list(group_sizes)
-    assert all(group.closed for group in groups)
-    assert all(
-        len("\n".join(format_visible_event(e) for e in group.events)) <= 16000
-        for group in groups
-    )
-    consumed_ids = set()
-    beats = 0
-
-    while len(consumed_ids) < len(original_events):
-        prepared = await service._prepare_heartbeat_context()
-        selected = set(prepared.selected_event_ids)
-        acknowledged = set(prepared.acknowledged_event_ids)
-        assert selected == acknowledged
-        assert selected
-        assert not selected & consumed_ids
-        for group in groups:
-            identities = set(group.event_ids)
-            assert selected & identities in (set(), identities)
-        proof = EffectiveContextReceipt(
-            delivery_id=prepared.delivery_id,
-            exact_present=True,
-            expected_utf8_bytes=prepared.delivery_bytes,
-            expected_sha256=prepared.delivery_sha256,
-            effective_utf8_bytes=prepared.delivery_bytes,
-            effective_sha256=prepared.delivery_sha256,
-        )
-        receipt = await service._commit_heartbeat_context(
-            prepared,
-            "",
-            f"synthetic-redelivery-beat-{beats}",
-            None,
-            proof,
-        )
-        assert set(receipt.event_ids) == acknowledged
-        consumed_ids.update(acknowledged)
-        beats += 1
-        assert beats <= max_beats
-
-    if exact_beats is not None:
-        assert beats == exact_beats
-    assert service._state.heartbeat_context_cursor == sum(group_sizes)
-    assert all(event.heartbeat_context_consumed for event in original_events)
-    for original, event in zip(source_before, original_events, strict=True):
-        restored = event_to_dict(event)
-        restored["heartbeat_context_consumed"] = original["heartbeat_context_consumed"]
-        assert restored == original
-    final = await service._prepare_heartbeat_context()
-    assert final.selected_event_ids == final.acknowledged_event_ids == []
-    assert final.content == ""
-    service._publish_raw_events.assert_not_awaited()
-
-
-async def test_large_historical_groups_advance_only_whole_groups_over_successive_beats(
-    delivery_service,
-):
-    await _assert_whole_group_delivery_cycles(
-        delivery_service,
-        group_sizes=(20, 9, 29),
-        max_beats=3,
-        exact_beats=2,
-    )
-
-
-_SYNTHETIC_112_GROUP_SIZES = (20, 9, 29, *(3,) * 8, *(2,) * 15)
-
-
-@pytest.mark.parametrize(
-    "delivery_service",
-    [_SYNTHETIC_112_GROUP_SIZES],
-    indirect=True,
-    ids=["112-events-26-groups"],
-)
-async def test_112_historical_events_in_26_groups_commit_without_partial_delivery(
-    delivery_service,
-):
-    assert len(_SYNTHETIC_112_GROUP_SIZES) == 26
-    assert sum(_SYNTHETIC_112_GROUP_SIZES) == 112
-    await _assert_whole_group_delivery_cycles(
-        delivery_service,
-        group_sizes=_SYNTHETIC_112_GROUP_SIZES,
-        max_beats=6,
-    )
 
 
 @pytest.mark.parametrize("kind", [EventType.TOOL_CALL, EventType.TOOL_RESULT])

@@ -305,9 +305,8 @@ async def test_enabled_switch_without_schema_fails_closed_and_names_prepare_scri
         await service._initialize_opportunity_runtime()
 
 
-async def test_startup_wakes_unconsumed_opportunity_even_if_first_seen_was_saved(
-    monkeypatch,
-):
+@pytest.mark.parametrize("pending", [True, False])
+async def test_startup_wakes_from_durable_heartbeat_inbox(monkeypatch, pending):
     from plugins.life_engine.service import opportunity_runtime as module
 
     runtime = SimpleNamespace(
@@ -320,19 +319,14 @@ async def test_startup_wakes_unconsumed_opportunity_even_if_first_seen_was_saved
     service = LifeEngineService.__new__(LifeEngineService)
     service._opportunity_cutover_marker = object()
     service._opportunity_wake_event = asyncio.Event()
-    service._event_history = [
-        SimpleNamespace(
-            content_type="opportunity.available",
-            heartbeat_context_consumed=False,
-        )
-    ]
-    service._pending_events = []
+    inbox = SimpleNamespace(has_pending=AsyncMock(return_value=pending))
+    service._heartbeat_inbox = lambda: inbox
+
     await service._initialize_opportunity_runtime()
-    assert service._opportunity_wake_event.is_set()
+
+    assert service._opportunity_wake_event.is_set() is pending
     runtime.restore.assert_awaited_once()
-    service._opportunity_wake_event.clear()
-    service._event_history[0].heartbeat_context_consumed = True
-    assert not service._has_pending_opportunity_context()
+    inbox.has_pending.assert_awaited_once()
 
 
 def test_delivery_retry_is_bounded_and_does_not_create_or_complete_work():
@@ -364,7 +358,8 @@ async def test_managed_heartbeat_retry_counts_each_round_once():
     service._self_pause_skip_logged = False
     service._in_sleep_window_now = lambda: (False, "")
     service._self_pause_status = lambda: (False, None, "", "")
-    service._has_pending_opportunity_context = lambda: True
+    inbox = SimpleNamespace(has_pending=AsyncMock(return_value=True))
+    service._heartbeat_inbox = lambda: inbox
     retries, delays = [], []
 
     def retry(failure_count):
@@ -379,7 +374,7 @@ async def test_managed_heartbeat_retry_counts_each_round_once():
     async def run_round(**_kwargs):
         if len(retries) == 2:
             service._state.running = False
-        return "", SimpleNamespace(content="")
+        return "", SimpleNamespace(content="", committed=False)
 
     service._request_opportunity_delivery_retry = retry
     service._run_heartbeat_round = run_round
