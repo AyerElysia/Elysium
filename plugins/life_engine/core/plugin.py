@@ -90,6 +90,8 @@ class LifeEnginePlugin(BasePlugin):
     def get_components(self) -> list[type]:
         """返回插件提供的组件。"""
         from ..monitor.router import MessageTimelineRouter
+        from ..opportunity.appointment_tool import LifeEngineAppointmentTool
+        from ..tools.care_pool_tools import LifeEngineCarePoolTool
 
         components: list[type] = [
             LifeEngineService,
@@ -112,6 +114,8 @@ class LifeEnginePlugin(BasePlugin):
             *LEARN_TOOLS,
             *PROACTIVE_TOOLS,
             *OPPORTUNITY_TOOLS,
+            LifeEngineAppointmentTool,
+            LifeEngineCarePoolTool,
             *MISSION_TOOLS,
         ]
 

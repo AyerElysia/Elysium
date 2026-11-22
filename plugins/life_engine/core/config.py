@@ -747,6 +747,40 @@ class LifeEngineConfig(BaseConfig):
             default=5.0, ge=1.0, le=60.0,
             description="仅扫描工程到期事实的间隔，不是认知LLM执行频率。",
         )
+        silence_revisit_enabled: bool = Field(
+            default=False,
+            description="按统一主意识 chat_global 的聊天活动启动全域静默回看。",
+        )
+        silence_revisit_minutes: int = Field(
+            default=30,
+            ge=15,
+            le=720,
+            description="从主意识最近收到的真实消息起，首次回望的等待分钟数。",
+        )
+        revisit_delay_min_minutes: int = Field(
+            default=1, ge=1,
+            description="爱莉在一次回望中设置 delay 的最少分钟数。",
+        )
+        revisit_delay_max_minutes: int = Field(
+            default=1440, ge=1,
+            description="爱莉在一次回望中设置 delay 的最多分钟数。",
+        )
+        appointment_timezone: str = Field(
+            default="Asia/Shanghai",
+            description="未另选时区的预约使用的 IANA 时区。",
+        )
+        care_pool_capacity: int = Field(
+            default=5, ge=1, le=64,
+            description="两个会话共享的当前在意点池容量。",
+        )
+        care_quiet_min_minutes: int = Field(
+            default=30, ge=1,
+            description="随机在意点涌现区间的最短全域安静分钟数。",
+        )
+        care_quiet_max_minutes: int = Field(
+            default=60, ge=1,
+            description="随机在意点涌现区间的最长全域安静分钟数。",
+        )
 
     @config_section("learning")
     class LearningSection(SectionBase):

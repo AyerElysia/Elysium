@@ -20,11 +20,12 @@ import threading
 import time
 import unicodedata
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Annotated, Any, AsyncGenerator, Awaitable, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, AsyncGenerator, TypeVar
 
 from src.app.plugin_system.base import (
     BaseAction,
@@ -186,6 +187,8 @@ _INITIATIVE_OUTREACH_SENDER_ID = "life_engine_initiative"
 _INTERNAL_WAKE_SENDER_IDS = frozenset(
     {INNER_RETURN_SENDER_ID, _INITIATIVE_OUTREACH_SENDER_ID}
 )
+_PERSONAL_OPPORTUNITY_PREFIX = '<personal_opportunity id="'
+_QQ_DELIVERY_REVIEW_PREFIX = '<qq_delivery_review outcome="'
 _INTERNAL_WAKE_ENVELOPE_OMITTED = "[internal_wake_envelope_omitted]"
 _INTERNAL_WAKE_SENDER_RE = re.compile(
     r"^【[^】]+】(?:<[^>]*>\s*)?\[(?:"
@@ -209,6 +212,7 @@ _GLOBAL_RUNTIME_BUSY_RETRY_SECONDS = 1.0
 # hook is supposed to make the next send a bounded maintenance projection;
 # this wait is the safety net if send still cannot start.
 _SUBJECT_WINDOW_OVERFLOW_RETRY_SECONDS = 8.0
+_SUBJECT_MAINTENANCE_MAX_ROUNDS = 4
 # 挂起前未读背板的连续推进上限：超过后转交下一事件恢复，避免消息洪流
 # 时长期占用全局 runtime。达到上限后消息仍在未读队列，不会被丢弃。
 _UNREAD_BACKSTOP_MAX_CONTINUES = 5
@@ -373,6 +377,13 @@ class _Phase(str, Enum):
     FOLLOW_UP = "follow_up"
 
 
+@dataclass(slots=True)
+class _QQDeliveryReview:
+    audience_ref: str
+    alternative_surfaces: frozenset[str]
+    queried: bool = False
+
+
 @dataclass
 class _WorkflowRuntime:
     """enhanced 模式运行时状态。"""
@@ -386,6 +397,10 @@ class _WorkflowRuntime:
     tool_failure_counts: dict[str, int] = field(default_factory=dict)
     follow_up_rounds: int = 0
     pending_transient_context_text: str = ""
+    maintenance_rounds: int = 0
+    seen_personal_opportunities: set[str] = field(default_factory=set)
+    revisit_reply_followup: bool = False
+    qq_delivery_review: _QQDeliveryReview | None = None
     pending_life_context_high_water: int = 0
     # 接收一批未读前的 payload 快照，用于初次模型请求失败时完整回滚。
     unread_payloads_before_turn: list[LLMPayload] | None = None
@@ -802,7 +817,12 @@ class LifeSendTextAction(BaseAction):
                         f"第{index + 1}条消息在平台调用前被拦截，未对外发送",
                         technical_outcome="suppressed",
                     )
-                return False, f"第{index + 1}条消息发送失败"
+                failure = f"第{index + 1}条消息发送失败"
+                if delivery_status == "failed" and getattr(self.chat_stream, "platform", "") == "qq":
+                    return False, ActionResultDetail(
+                        failure, technical_outcome="delivery_failed",
+                    )
+                return False, failure
             if delivery_status == "suppressed":
                 return False, ActionResultDetail(
                     f"第{index + 1}条消息在平台调用前被拦截，未对外发送",
@@ -1148,7 +1168,19 @@ class LifeSendFileAction(BaseAction):
 
         success = await get_message_sender().send_message(message)
         if not success:
-            return False, f"文件发送失败: {resolved.name}"
+            failure = f"文件发送失败: {resolved.name}"
+            if platform == "qq":
+                delivery_status = message.extra.get("delivery_status")
+                if delivery_status == "unknown":
+                    return False, ActionResultDetail(
+                        "文件投递状态未知；为避免重复，系统不会自动重发",
+                        technical_outcome="delivery_unknown",
+                    )
+                if delivery_status == "failed":
+                    return False, ActionResultDetail(
+                        failure, technical_outcome="delivery_failed",
+                    )
+            return False, failure
         return True, f"已发送文件: {resolved.name}"
 
 
@@ -1159,12 +1191,17 @@ class LifePassAndWaitAction(BaseAction):
     action_description = (
         "跳过本次动作，不进行任何操作，但保持对话继续，等待用户新消息。"
         "若当前不需要回复，就使用本工具等待用户的下一条消息。"
-        "调用时必须用 reason 参数说明为什么选择沉默等待。"
+        "用 reason 说明为什么选择等待。静默回望中可另填 delay（整数分钟）指定下次"
+        "唤醒，亦可先行动再设置；省略 delay 则结束本段回望。"
     )
 
     chatter_allow: list[str] = ["life_chatter"]
 
-    async def execute(self, reason: str) -> tuple[bool, str]:
+    async def execute(
+        self,
+        reason: str,
+        delay: Annotated[int | None, "仅静默回望可用，下次回望间隔（整数分钟）"] = None,
+    ) -> tuple[bool, str]:
         """跳过本轮动作并等待新消息。
 
         Args:
@@ -1173,6 +1210,8 @@ class LifePassAndWaitAction(BaseAction):
                 "上一轮已回应完整，没有新的信息差"、"当前情绪状态更想
                 安静陪伴"）。原因会原样记录，作为主体决策的留痕。
         """
+        if delay is not None:
+            return False, "回望延时必须在当前主意识回望轮次提交。"
         logger.info(
             f"life_pass_and_wait 调用，原因: {reason}"
         )
@@ -2533,6 +2572,11 @@ class LifeChatter(BaseChatter):
             for part in original_content:
                 if not isinstance(part, Text):
                     content.append(part)
+                    continue
+                if cls._personal_opportunity_part_id(part) or part.text.startswith(
+                    _QQ_DELIVERY_REVIEW_PREFIX
+                ):
+                    changed = True
                     continue
                 stripped = cls._strip_wake_envelopes_from_text(part.text)
                 if stripped == part.text:
@@ -4458,7 +4502,17 @@ class LifeChatter(BaseChatter):
             )
             or DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES
         )
-        del force, max_groups, max_bytes
+        if force:
+            response.payloads = ensure_compression_required_appended(
+                payloads,
+                estimate=self._estimate_payload_chars,
+                trigger_chars=0,
+                max_groups=max_groups,
+                max_bytes=max_bytes,
+                force=True,
+            )
+            self._register_chatter_live_context(response)
+            return
         updated = compact_request_payloads(
             [payload for payload in payloads if isinstance(payload, LLMPayload)],
             trigger_chars=trigger,
@@ -4860,6 +4914,9 @@ class LifeChatter(BaseChatter):
                 logger.debug(f"[FSM] 已释放 {released} 个原生媒体内容块")
             rt.active_stream_id = ""
             rt.active_unread_turn_key = ""
+            rt.seen_personal_opportunities.clear()
+            rt.revisit_reply_followup = False
+            rt.qq_delivery_review = None
         if rt.phase == to_phase:
             return
         logger.debug(f"[FSM] {rt.phase.value} -> {to_phase.value}: {reason}")
@@ -4973,10 +5030,18 @@ class LifeChatter(BaseChatter):
         if not delta:
             return []
 
+        delta = await self._filter_personal_opportunity_unreads(
+            delta, chat_stream, self._get_life_service(),
+        )
+        if not delta:
+            return []
         logger.info(f"loop 中检测到 {len(delta)} 条新未读，注入到下一次 LLM 请求")
 
         # 构造新消息片段（轻量，不重复 chat_history）
-        unread_lines = "\n".join(self.format_message_line(msg) for msg in delta)
+        unread_lines = "\n".join(
+            self.format_message_line(msg) for msg in delta
+            if not self._personal_opportunity_id(msg)
+        )
         delta_text = (
             "（loop 中收到的新消息——你上一轮还没看到这些）\n"
             f"<new_messages>\n{unread_lines}\n</new_messages>"
@@ -4991,12 +5056,10 @@ class LifeChatter(BaseChatter):
         # 否则（例如尾部是 ASSISTANT/SUSPEND）新建一个 USER。
         self._upsert_pending_unread_payload(
             response=rt.response,
-            formatted_content=self._compose_unread_user_content(
-                rt,
-                delta,
-                delta_text,
-                chat_stream,
-            ),
+            formatted_content=[
+                *self._compose_unread_user_content(rt, delta, delta_text, chat_stream),
+                *self._personal_opportunity_parts(delta),
+            ],
         )
 
         # 把 delta 合并到 runtime 状态：
@@ -5011,7 +5074,24 @@ class LifeChatter(BaseChatter):
 
         # 如果 delta 里有真实外部消息，且当前不是 must_reply，重新评估
         # （路由只在 WAIT_USER 跑过一次；新消息可能改变"必须回复"判定）
-        if not rt.must_reply and self._should_force_reply_for_unread_batch(delta):
+        has_real_unread = self._should_force_reply_for_unread_batch(delta)
+        if has_real_unread and rt.qq_delivery_review:
+            rt.qq_delivery_review = None
+            rt.unreads = list(delta)
+            rt.active_unread_turn_key = self._unread_turn_key(rt.unreads, chat_stream.stream_id)
+            for payload in rt.response.payloads:
+                if payload.role == ROLE.USER:
+                    payload.content = [
+                        part for part in payload.content if not (
+                            isinstance(part, Text)
+                            and part.text.startswith(_QQ_DELIVERY_REVIEW_PREFIX)
+                        )
+                    ]
+
+        if not rt.must_reply and has_real_unread:
+            if rt.revisit_reply_followup:
+                rt.sent_visible_reply = False
+                rt.revisit_reply_followup = False
             rt.must_reply = True
             logger.info("loop 中新消息含外部真实消息，重新置 must_reply=True")
 
@@ -5197,6 +5277,7 @@ class LifeChatter(BaseChatter):
         rt: _WorkflowRuntime,
         suffix_context_text: str,
         delivery: Any | None = None,
+        before_send: Callable[[Any], Awaitable[str]] | None = None,
     ) -> Any:
         replaced = await cls._replace_native_media_with_observations(rt.response)
         if replaced <= 0:
@@ -5209,7 +5290,11 @@ class LifeChatter(BaseChatter):
                 suffix_context_text,
                 delivery,
             )
-        response = await rt.response.send(stream=False)
+        tail_user_text = await before_send(rt.response) if before_send is not None else ""
+        if tail_user_text:
+            response = await rt.response.send(stream=False, tail_user_text=tail_user_text)
+        else:
+            response = await rt.response.send(stream=False)
         cls._strip_suffix_context(response)
         await response
         return response
@@ -5523,6 +5608,51 @@ class LifeChatter(BaseChatter):
             "action-generate_selfie",
         }
 
+    @classmethod
+    async def _open_qq_delivery_review(
+        cls, response: Any, *, stream_id: str, outcome: str,
+    ) -> _QQDeliveryReview:
+        """Show one internal notice scoped to the original authorized audience."""
+        from ..initiative.reachability import load_reachable_surfaces
+
+        try:
+            surfaces = await load_reachable_surfaces()
+        except Exception as error:  # noqa: BLE001 - keep the known delivery fact available
+            logger.warning(
+                "QQ 主动表达回执复核无法读取已登记表面 "
+                f"error_type={type(error).__name__}"
+            )
+            surfaces = ()
+        audience = next((
+            item.audience_ref for item in surfaces
+            if item.stream_id == stream_id and item.platform == "qq"
+        ), "")
+        alternatives = frozenset(
+            item.surface_ref for item in surfaces
+            if audience and item.audience_ref == audience and item.platform != "qq"
+        )
+
+        if outcome == "delivery_unknown":
+            status = "QQ 未返回可核实的送达回执。这次表达可能已送达，也可能没有。"
+        else:
+            status = "QQ 发送动作报告失败。请以原工具回执为准。"
+        if alternatives:
+            choice = (
+                "如果你觉得有必要，可以用 tool-nucleus_proactive_query 查询此对象的已登记表面，"
+                "再由你通过 tool-nucleus_proactive_command 的 outreach.begin 选择一个已授权的非 QQ 表面。"
+                "登记表面可能也不在线。发送内容与是否需要联系都由你决定。"
+                f"\n查询参数 {json.dumps({'resource': 'reachability', 'audience_ref': audience}, ensure_ascii=False)}"
+            )
+        else:
+            choice = "当前没有查到同一对象已授权的非 QQ 表面。"
+        cls._append_follow_up_user_instruction(
+            response,
+            f'{_QQ_DELIVERY_REVIEW_PREFIX}{outcome}">\n'
+            f"{status} 当前回执复核期间无法在 QQ 重试。你也可以选择结束。\n"
+            f"{choice}\n</qq_delivery_review>",
+        )
+        return _QQDeliveryReview(audience, alternatives)
+
     @staticmethod
     def _is_context_stewardship_call(call_name: str) -> bool:
         """Allow only exact-group reads and the subject checkpoint in recovery."""
@@ -5535,7 +5665,104 @@ class LifeChatter(BaseChatter):
             cls._message_flag(message, "is_proactive_opportunity_trigger")
             or cls._message_flag(message, "is_initiative_outreach_trigger")
             or cls._message_flag(message, "is_inner_return_trigger")
+            or cls._message_flag(message, "is_personal_opportunity_trigger")
         )
+
+    @classmethod
+    def _personal_opportunity_id(cls, message: Message) -> str:
+        if not cls._message_flag(message, "is_personal_opportunity_trigger"):
+            return ""
+        return str(message.extra.get("personal_opportunity_occurrence_id") or "").strip()
+
+    @staticmethod
+    def _personal_opportunity_part_id(part: Content) -> str:
+        if not isinstance(part, Text) or not part.text.startswith(_PERSONAL_OPPORTUNITY_PREFIX):
+            return ""
+        return part.text.removeprefix(_PERSONAL_OPPORTUNITY_PREFIX).split('">', 1)[0]
+
+    @classmethod
+    def _personal_opportunity_parts(cls, messages: list[Message]) -> list[Content]:
+        parts: list[Content] = []
+        for message in messages:
+            occurrence_id = cls._personal_opportunity_id(message)
+            if not occurrence_id:
+                continue
+            text = str(message.processed_plain_text or message.content or "")
+            parts.append(Text(
+                f'{_PERSONAL_OPPORTUNITY_PREFIX}{occurrence_id}">\n'
+                f"{text}\n</personal_opportunity>"
+            ))
+        return parts
+
+    @classmethod
+    def _drop_personal_opportunity_unreads(
+        cls, chat_stream: ChatStream, occurrence_ids: set[str],
+    ) -> None:
+        if not occurrence_ids:
+            return
+        context = chat_stream.context
+        context.unread_messages = [
+            message for message in context.unread_messages
+            if cls._personal_opportunity_id(message) not in occurrence_ids
+        ]
+
+    async def _filter_personal_opportunity_unreads(
+        self,
+        messages: list[Message],
+        chat_stream: ChatStream,
+        service: LifeEngineService | None,
+        *,
+        seen: set[str] | None = None,
+    ) -> list[Message]:
+        current = getattr(service, "personal_opportunity_current", None)
+        accepted = []
+        stale: set[str] = set()
+        for message in messages:
+            occurrence_id = self._personal_opportunity_id(message)
+            if not occurrence_id or (
+                callable(current)
+                and await current(
+                    occurrence_id,
+                    stream_id=chat_stream.stream_id,
+                    already_delivered=bool(seen and occurrence_id in seen),
+                )
+            ):
+                accepted.append(message)
+            else:
+                stale.add(occurrence_id)
+        self._drop_personal_opportunity_unreads(chat_stream, stale)
+        return accepted
+
+    @classmethod
+    def _remove_personal_opportunity_parts(
+        cls, response: Any, stale: set[str],
+    ) -> None:
+        if not stale:
+            return
+        for payload in getattr(response, "payloads", None) or []:
+            if payload.role == ROLE.USER:
+                payload.content = [
+                    part for part in payload.content
+                    if cls._personal_opportunity_part_id(part) not in stale
+                ]
+
+    @classmethod
+    def _register_personal_opportunity_deliveries(
+        cls, response: Any, pending: set[str],
+    ) -> None:
+        if not pending:
+            return
+        for payload in getattr(response, "payloads", None) or []:
+            if payload.role != ROLE.USER:
+                continue
+            for part in payload.content:
+                occurrence_id = cls._personal_opportunity_part_id(part)
+                if occurrence_id in pending:
+                    response.register_context_delivery(
+                        occurrence_id,
+                        part.text,
+                        marker=f'{_PERSONAL_OPPORTUNITY_PREFIX}{occurrence_id}">',
+                    )
 
     @classmethod
     def _initiative_outreach_occurrence_scope(
@@ -6197,6 +6424,10 @@ class LifeChatter(BaseChatter):
             if not active_stream_id:
                 rt.active_stream_id = stream_id
         max_rounds = self._get_max_rounds()
+        maintenance_limit = min(
+            max_rounds or _SUBJECT_MAINTENANCE_MAX_ROUNDS,
+            _SUBJECT_MAINTENANCE_MAX_ROUNDS,
+        )
         initial_turn = False
         payloads_before_model_request: list[LLMPayload] = []
         source_response_before_model: Any | None = None
@@ -6240,18 +6471,23 @@ class LifeChatter(BaseChatter):
 
             # ── WAIT_USER ────────────────────────────────
             if rt.phase == _Phase.WAIT_USER:
+                unread_msgs = await self._filter_personal_opportunity_unreads(
+                    unread_msgs, chat_stream, service,
+                )
                 if not unread_msgs:
                     return Wait()
 
                 rt.cross_round_seen_signatures.clear()
                 rt.tool_failure_counts.clear()
                 rt.follow_up_rounds = 0
+                rt.maintenance_rounds = 0
                 rt.unreads = unread_msgs
                 rt.sent_visible_reply = False
                 rt.active_unread_turn_key = self._unread_turn_key(unread_msgs, stream_id)
 
                 unread_lines = "\n".join(
                     self.format_message_line(msg) for msg in unread_msgs
+                    if not self._personal_opportunity_id(msg)
                 )
                 unread_media, unread_media_budget = self._extract_unread_media(
                     unread_msgs
@@ -6316,14 +6552,17 @@ class LifeChatter(BaseChatter):
                 rt.unread_history_merged_before_turn = rt.history_merged
                 self._upsert_pending_unread_payload(
                     response=rt.response,
-                    formatted_content=self._compose_unread_user_content(
-                        rt,
-                        unread_msgs,
-                        user_prompt_text,
-                        chat_stream,
-                        unread_media=unread_media,
-                        media_budget=unread_media_budget,
-                    ),
+                    formatted_content=[
+                        *self._compose_unread_user_content(
+                            rt,
+                            unread_msgs,
+                            user_prompt_text,
+                            chat_stream,
+                            unread_media=unread_media,
+                            media_budget=unread_media_budget,
+                        ),
+                        *self._personal_opportunity_parts(unread_msgs),
+                    ],
                 )
                 rt.history_merged = True
                 rt.must_reply = self._should_force_reply_for_decision(
@@ -6355,6 +6594,28 @@ class LifeChatter(BaseChatter):
                 # 可能继续发消息。如果不在请求前合并，模型回复时会不知道这些
                 # 新消息存在，造成"她不知道我又说话了"的错位。
                 await self._inject_delta_unreads_if_any(rt, chat_stream)
+                old_personal = {
+                    self._personal_opportunity_id(msg) for msg in rt.unreads
+                } - {""}
+                if old_personal:
+                    rt.unreads = await self._filter_personal_opportunity_unreads(
+                        rt.unreads, chat_stream, service,
+                        seen=rt.seen_personal_opportunities,
+                    )
+                    valid_personal = {
+                        self._personal_opportunity_id(msg) for msg in rt.unreads
+                    } - {""}
+                    stale = old_personal - valid_personal
+                    self._remove_personal_opportunity_parts(rt.response, stale)
+                    rt.unread_msgs_to_flush = [
+                        msg for msg in rt.unread_msgs_to_flush
+                        if self._personal_opportunity_id(msg) not in stale
+                    ]
+                    if not rt.unreads:
+                        self._recover_failed_model_turn(
+                            rt, payloads_before_model_request, initial_turn=initial_turn,
+                        )
+                        return Wait()
 
                 # Compact before transient suffix/media injection so rollback snapshots
                 # and the current newest group remain stable. Retired-tool stripping
@@ -6442,6 +6703,16 @@ class LifeChatter(BaseChatter):
                 source_response_before_model = rt.response
                 recovery_payloads_before_send = self._snapshot_payloads(rt.response)
                 reset_subject_context_recovery_marker(rt.response)
+
+                pending_personal = {
+                    self._personal_opportunity_id(msg) for msg in rt.unreads
+                } - {""} - rt.seen_personal_opportunities
+
+                async def prepare_personal_request(response: Any) -> str:
+                    self._register_personal_opportunity_deliveries(response, pending_personal)
+                    render_care = getattr(service, "render_care_suffix", None)
+                    return await render_care() if callable(render_care) else ""
+
                 try:
 
                     async def _send_and_collect_response() -> Any:
@@ -6450,7 +6721,13 @@ class LifeChatter(BaseChatter):
                             chat_stream,
                             rt,
                         )
-                        response = await source_response_before_model.send(stream=False)
+                        tail_user_text = await prepare_personal_request(source_response_before_model)
+                        if tail_user_text:
+                            response = await source_response_before_model.send(
+                                stream=False, tail_user_text=tail_user_text,
+                            )
+                        else:
+                            response = await source_response_before_model.send(stream=False)
                         self._strip_suffix_context(response)
                         await response
                         return response
@@ -6503,6 +6780,7 @@ class LifeChatter(BaseChatter):
                                         if initial_turn
                                         else None
                                     ),
+                                    before_send=prepare_personal_request,
                                 )
                             )
                             self._strip_suffix_context(rt.response)
@@ -6621,6 +6899,28 @@ class LifeChatter(BaseChatter):
                 compression_turn_required = has_compression_required_payload(
                     list(getattr(rt.response, "payloads", None) or [])
                 )
+
+                if pending_personal and not (recovery_projection_used or compression_turn_required):
+                    try:
+                        for occurrence_id in sorted(pending_personal):
+                            receipt = rt.response.effective_context_receipt(occurrence_id)
+                            if receipt is None or not receipt.exact_present:
+                                raise RuntimeError("ChatterPersonalOpportunityDeliveryUnverified")
+                            await service.record_personal_opportunity_seen(
+                                occurrence_id, stream_id=stream_id,
+                            )
+                            rt.seen_personal_opportunities.add(occurrence_id)
+                            self._drop_personal_opportunity_unreads(chat_stream, {occurrence_id})
+                    except asyncio.CancelledError:
+                        self._recover_failed_model_turn(
+                            rt, payloads_before_model_request, initial_turn=initial_turn,
+                        )
+                        raise
+                    except Exception as error:
+                        self._recover_failed_model_turn(
+                            rt, payloads_before_model_request, initial_turn=initial_turn,
+                        )
+                        return Failure("主意识未能确认内部机会的精确交付", error)
 
                 perception_delivery_receipt: Any | None = None
                 if (
@@ -6755,6 +7055,11 @@ class LifeChatter(BaseChatter):
                     else:
                         logger.debug("life_chatter 本轮空响应，继续 loop")
 
+                    if rt.qq_delivery_review is not None:
+                        self._transition(rt, _Phase.WAIT_USER, "QQ delivery review ended")
+                        await self._save_rolling_context_snapshot(llm_response)
+                        return Wait()
+
                     rt.follow_up_rounds += 1
                     if max_rounds > 0 and rt.follow_up_rounds >= max_rounds:
                         logger.warning(
@@ -6815,6 +7120,20 @@ class LifeChatter(BaseChatter):
                 seen_sigs: set[str] = set()
                 pending_parallel_calls: list[Any] = []
                 trigger_msg = rt.unreads[-1] if rt.unreads else None
+                personal_occurrences = {
+                    self._personal_opportunity_id(msg) for msg in rt.unreads
+                } - {""}
+                revisit_occurrence = next(
+                    (
+                        self._personal_opportunity_id(msg) for msg in rt.unreads
+                        if msg.extra.get("personal_opportunity_kind") == "revisit"
+                        and self._personal_opportunity_id(msg)
+                    ),
+                    "",
+                )
+                personal_only = bool(personal_occurrences) and all(
+                    self._personal_opportunity_id(msg) for msg in rt.unreads
+                )
                 autonomy_occurrences = self._autonomy_occurrence_scope(
                     rt.unreads,
                     stream_id,
@@ -6822,6 +7141,22 @@ class LifeChatter(BaseChatter):
                 initiative_outreach_occurrences = (
                     self._initiative_outreach_occurrence_scope(rt.unreads)
                 )
+                proactive_qq = getattr(chat_stream, "platform", "") == "qq" and (
+                    bool(initiative_outreach_occurrences)
+                    or personal_only
+                    or (
+                        bool(rt.unreads)
+                        and all(
+                            self._message_flag(msg, "is_proactive_opportunity_trigger")
+                            for msg in rt.unreads
+                        )
+                    )
+                )
+                qq_delivery_issue = ""
+                qq_review = rt.qq_delivery_review
+                qq_review_query_attempted = False
+                qq_review_query_succeeded = False
+                qq_review_outreach_attempted = False
                 claimed_autonomy_actions: set[str] = set()
                 claimed_initiative_actions: set[str] = set()
                 delivery_unknown_action = False
@@ -6855,6 +7190,7 @@ class LifeChatter(BaseChatter):
                     nonlocal delivery_unknown_action_id
                     nonlocal terminal_tool_failure, terminal_tool_failure_action_id
                     nonlocal terminal_initiative_outcome
+                    nonlocal qq_delivery_issue, qq_review_query_succeeded
                     _, success = execution_result
                     technical_outcome = str(
                         getattr(execution_result, "technical_outcome", "") or ""
@@ -6877,6 +7213,20 @@ class LifeChatter(BaseChatter):
                     )
                     executed_name = str(getattr(executed_call, "name", "") or "")
                     action_id = str(getattr(executed_call, "id", "") or "")
+                    if (
+                        proactive_qq
+                        and not qq_delivery_issue
+                        and not success
+                        and self._is_visible_reply_action(executed_name)
+                        and technical_outcome in {"delivery_failed", "delivery_unknown"}
+                    ):
+                        qq_delivery_issue = technical_outcome
+                    if (
+                        qq_review is not None
+                        and executed_name.removeprefix("tool-") == "nucleus_proactive_query"
+                        and success
+                    ):
+                        qq_review_query_succeeded = True
                     activity_outcomes[action_id] = {
                         "success": bool(success),
                         "technical_outcome": technical_outcome,
@@ -7041,6 +7391,15 @@ class LifeChatter(BaseChatter):
                             execution_result,
                         )
 
+                if revisit_occurrence and any(
+                    item.name == _PASS_AND_WAIT
+                    and isinstance(item.args, dict) and item.args.get("delay") is not None
+                    for item in call_list
+                ):
+                    # In a combined decision, carry out any selected work before
+                    # accepting the time for the next visit.
+                    call_list = sorted(call_list, key=lambda item: item.name == _PASS_AND_WAIT)
+
                 for call in call_list:
                     get_watchdog().feed_dog(self.stream_id)
 
@@ -7054,6 +7413,33 @@ class LifeChatter(BaseChatter):
                     logger.debug(
                         f"LLM 调用 {call_name}，原因: {reason}，参数: {log_args}"
                     )
+
+                    if (
+                        compression_turn_required
+                        and not self._is_context_stewardship_call(call_name)
+                    ):
+                        await flush_parallel_calls()
+                        action_id = str(getattr(call, "id", "") or "")
+                        llm_response.add_payload(
+                            LLMPayload(
+                                ROLE.TOOL_RESULT,
+                                ToolResult(
+                                    value=(
+                                        "当前是主体连续性维护回合；普通表达和其他动作"
+                                        "均未执行。请先用 tool-read_context_group 阅读需要的"
+                                        "精确旧组，或调用 "
+                                        "action-author_self_continuity_checkpoint 亲自写下检查点。"
+                                    ),
+                                    call_id=action_id,
+                                    name=call_name,
+                                ),
+                            )
+                        )
+                        activity_outcomes[action_id] = {
+                            "success": False,
+                            "technical_outcome": "context_stewardship_required",
+                        }
+                        continue
 
                     if (
                         stateful_result_before_visible_reply
@@ -7079,6 +7465,88 @@ class LifeChatter(BaseChatter):
                         )
                         continue
 
+                    if qq_review is not None and call_name != _PASS_AND_WAIT:
+                        recovery_tool = str(call_name or "").removeprefix("tool-")
+                        is_query = (
+                            recovery_tool == "nucleus_proactive_query"
+                            and bool(qq_review.alternative_surfaces)
+                            and not qq_review.queried
+                            and not qq_review_query_attempted
+                            and log_args.get("resource") == "reachability"
+                            and log_args.get("audience_ref") == qq_review.audience_ref
+                        )
+                        is_outreach = (
+                            recovery_tool == "nucleus_proactive_command"
+                            and not qq_review_outreach_attempted
+                            and log_args.get("action") == "outreach.begin"
+                            and log_args.get("audience_ref") == qq_review.audience_ref
+                            and isinstance(log_args.get("surface_ref"), str)
+                            and log_args["surface_ref"] in qq_review.alternative_surfaces
+                        )
+                        if not (is_query or is_outreach):
+                            llm_response.add_payload(LLMPayload(
+                                ROLE.TOOL_RESULT,
+                                ToolResult(
+                                    value=(
+                                        "QQ 送达回执复核时可以结束，查询当前对象已登记的表面，"
+                                        "或明确选择已授权的非 QQ 表面。这个动作未执行。"
+                                    ),
+                                    call_id=call.id, name=call_name,
+                                ),
+                            ))
+                            activity_outcomes[str(call.id)] = {
+                                "success": False,
+                                "technical_outcome": "qq_delivery_review_blocked",
+                            }
+                            continue
+                        if is_query:
+                            qq_review_query_attempted = True
+                        else:
+                            qq_review_outreach_attempted = True
+
+                    if rt.revisit_reply_followup and self._is_visible_reply_action(call_name):
+                        await flush_parallel_calls()
+                        llm_response.add_payload(LLMPayload(
+                            ROLE.TOOL_RESULT,
+                            ToolResult(
+                                value="本轮回望已经发言。可以根据实际回执设定下次回望时间。",
+                                call_id=call.id,
+                                name=call_name,
+                            ),
+                        ))
+                        activity_outcomes[str(call.id)] = {
+                            "success": False,
+                            "technical_outcome": "revisit_already_expressed",
+                        }
+                        continue
+
+                    if personal_only and self._is_visible_reply_action(call_name):
+                        await flush_parallel_calls()
+                        current = service.personal_opportunity_current
+                        still_current = False
+                        for occurrence_id in sorted(personal_occurrences):
+                            if await current(
+                                occurrence_id,
+                                stream_id=stream_id,
+                                already_delivered=occurrence_id in rt.seen_personal_opportunities,
+                            ):
+                                still_current = True
+                                break
+                        if not still_current:
+                            llm_response.add_payload(LLMPayload(
+                                ROLE.TOOL_RESULT,
+                                ToolResult(
+                                    value="本轮内部机会已失效，未发送消息。",
+                                    call_id=call.id,
+                                    name=call_name,
+                                ),
+                            ))
+                            activity_outcomes[str(call.id)] = {
+                                "success": False,
+                                "technical_outcome": "personal_opportunity_stale",
+                            }
+                            continue
+
                     if should_wait and self._is_visible_reply_action(
                         str(call_name or "")
                     ):
@@ -7098,7 +7566,7 @@ class LifeChatter(BaseChatter):
                         )
                         continue
 
-                    if delivery_unknown_action and self._is_visible_reply_action(
+                    if (delivery_unknown_action or qq_delivery_issue) and self._is_visible_reply_action(
                         str(call_name or "")
                     ):
                         await flush_parallel_calls()
@@ -7107,8 +7575,10 @@ class LifeChatter(BaseChatter):
                                 ROLE.TOOL_RESULT,
                                 ToolResult(
                                     value=(
-                                        "本轮已有消息投递状态未知；为避免重复发送，"
-                                        "已阻止后续可见动作"
+                                        "本轮已有一个发送动作确认失败或送达状态未知，"
+                                        "已暂停同一轮的后续发送。"
+                                        if qq_delivery_issue
+                                        else "本轮已有消息投递状态未知；为避免重复发送，已阻止后续可见动作"
                                     ),
                                     call_id=call.id,
                                     name=call_name,
@@ -7183,9 +7653,41 @@ class LifeChatter(BaseChatter):
                         )
                         continue
 
-                    # pass：唯一的退出信号
+                    # 模型显式选择等待。
                     if call_name == _PASS_AND_WAIT:
                         await flush_parallel_calls()
+                        delay = log_args.get("delay")
+                        pass_result = "ok"
+                        decision_error = ""
+                        if revisit_occurrence:
+                            revisit = getattr(service, "_revisit_store", None)
+                            try:
+                                if revisit is None or not await revisit.decide(
+                                    revisit_occurrence,
+                                    delay_minutes=delay,
+                                    action_id=str(call.id),
+                                    reason=reason if isinstance(reason, str)
+                                    and isinstance(call.args, dict) and "reason" in call.args else "",
+                                ):
+                                    decision_error = "这段静默回望已失效，未设定下一次回望。"
+                                elif delay is not None:
+                                    pass_result = f"已登记本轮决定，将在 {delay} 分钟后再次回望。"
+                                else:
+                                    pass_result = "本段静默回望结束，等待新的真实消息。"
+                            except ValueError as error:
+                                decision_error = str(error)
+                        elif delay is not None:
+                            decision_error = "只有当前静默回望轮次可以设定 delay。"
+                        if decision_error:
+                            llm_response.add_payload(LLMPayload(
+                                ROLE.TOOL_RESULT,
+                                ToolResult(value=decision_error, call_id=call.id, name=call_name),
+                            ))
+                            activity_outcomes[str(call.id)] = {
+                                "success": False,
+                                "technical_outcome": "revisit_decision_rejected",
+                            }
+                            continue
                         activity_outcomes[str(getattr(call, "id", "") or "")] = {
                             "success": True,
                             "technical_outcome": "passed",
@@ -7210,7 +7712,7 @@ class LifeChatter(BaseChatter):
                         llm_response.add_payload(
                             LLMPayload(
                                 ROLE.TOOL_RESULT,
-                                ToolResult(value="ok", call_id=call.id, name=call_name),
+                                ToolResult(value=pass_result, call_id=call.id, name=call_name),
                             )
                         )
                         should_wait = True
@@ -7391,6 +7893,7 @@ class LifeChatter(BaseChatter):
                         and getattr(checkpoint_result, "triggered", False)
                     )
                     if checkpoint_installed:
+                        rt.maintenance_rounds = 0
                         # Context maintenance does not spend the user's normal
                         # expression rounds.  Re-run the still-pending initial
                         # turn against the newly bounded, subject-authored
@@ -7409,8 +7912,8 @@ class LifeChatter(BaseChatter):
                         await self._save_rolling_context_snapshot(llm_response)
                         return Success("subject context checkpoint installed")
 
-                    rt.follow_up_rounds += 1
-                    if max_rounds > 0 and rt.follow_up_rounds >= max_rounds:
+                    rt.maintenance_rounds += 1
+                    if rt.maintenance_rounds >= maintenance_limit:
                         # This branch really ends the maintenance attempt, so a
                         # TOOL_RESULT tail needs a closing assistant frame.
                         # Continuing rounds deliberately keep TOOL_RESULT as
@@ -7437,6 +7940,34 @@ class LifeChatter(BaseChatter):
                     )
                     await self._save_rolling_context_snapshot(llm_response)
                     return Success("subject context maintenance continued")
+
+                if qq_review is not None:
+                    if (
+                        qq_review_query_succeeded
+                        and not qq_review.queried
+                        and not qq_review_outreach_attempted
+                        and not should_wait
+                    ):
+                        qq_review.queried = True
+                        self._transition(rt, _Phase.FOLLOW_UP, "QQ alternatives checked")
+                        await self._save_rolling_context_snapshot(llm_response)
+                        return Success("QQ delivery review query complete")
+                    if self._has_tool_result_tail(llm_response):
+                        llm_response.add_payload(
+                            LLMPayload(ROLE.ASSISTANT, Text(_SUSPEND_TEXT))
+                        )
+                    self._transition(rt, _Phase.WAIT_USER, "QQ delivery review ended")
+                    await self._save_rolling_context_snapshot(llm_response)
+                    return Wait()
+
+                if qq_delivery_issue and not should_wait:
+                    rt.must_reply = False
+                    rt.qq_delivery_review = await self._open_qq_delivery_review(
+                        llm_response, stream_id=stream_id, outcome=qq_delivery_issue,
+                    )
+                    self._transition(rt, _Phase.FOLLOW_UP, "proactive QQ delivery review")
+                    await self._save_rolling_context_snapshot(llm_response)
+                    return Success("proactive QQ delivery review")
 
                 if terminal_tool_failure:
                     if service is not None and autonomy_occurrences:
@@ -7496,6 +8027,17 @@ class LifeChatter(BaseChatter):
                     await self._maybe_compact_runtime_context(llm_response)
                     await self._save_rolling_context_snapshot(llm_response)
                     return Wait()
+
+                if revisit_occurrence and rt.sent_visible_reply and not rt.revisit_reply_followup:
+                    rt.revisit_reply_followup = True
+                    self._append_follow_up_user_instruction(
+                        llm_response,
+                        "（本轮已经执行发言动作。请按实际工具结果判断是否结束，或调用 "
+                        f"`{_PASS_AND_WAIT}` 设定 delay，在指定时间后再次回望。）",
+                    )
+                    self._transition(rt, _Phase.FOLLOW_UP, "revisit action completed")
+                    await self._save_rolling_context_snapshot(llm_response)
+                    return Success("revisit decision continued")
 
                 # 用户已经看到回复或本轮命中了最近回复锚点后，对外表达已经闭合。
                 # 继续 follow-up 会再次询问模型，容易对同一事件生成二次回复。

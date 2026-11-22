@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -512,3 +513,150 @@ async def test_life_event_snapshot_copy_is_idempotent_and_root_verified(
     assert export_report.event_count == 3
     assert export_report.root_sha256 == first.source_root_sha256
     assert not (export_directory / "EXPORT_INCOMPLETE").exists()
+
+
+def _revisit_chat(
+    identity: str,
+    when: datetime,
+    *,
+    stream_id: str = "qq-private",
+    owner: str = "chat_global",
+    kind: str = "chat.message.received",
+) -> LifeEvent:
+    return replace(
+        _event(identity, content="fixture-chat-body"),
+        event_id=f"chat_{identity}",
+        channel="chat",
+        timestamp=(when - timedelta(hours=1)).isoformat(),
+        recorded_at=when.isoformat(),
+        event_type=kind,
+        stream_id=stream_id,
+        source_instance_id=owner,
+    )
+
+
+async def test_silence_revisit_first_wake_is_global_exact_and_pass_stops(tmp_path: Path) -> None:
+    from plugins.life_engine.service.silence_revisit import SILENCE_REVISIT_EVENT, RevisitStore
+
+    now = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
+    async with _local_store(tmp_path) as (_, ledger, _, _):
+        def restart() -> RevisitStore:
+            return RevisitStore(ledger, silence_minutes=30, now=lambda: now)
+
+        assert await restart().poll() is None
+        old = _revisit_chat("older-private", now - timedelta(minutes=31))
+        inbound = _revisit_chat("newer-group", now - timedelta(minutes=29), stream_id="group")
+        await ledger.append_many([
+            old,
+            inbound,
+            _revisit_chat("own-reply", now, kind="chat.message.delivery_confirmed"),
+            _revisit_chat("other-instance", now, owner="voice_live"),
+        ])
+        await ledger.append(old)
+        assert (await ledger.latest_chat_global_inbound()).occurrence_id == inbound.occurrence_id
+        assert await restart().poll() is None
+
+        now += timedelta(minutes=1)
+        wake = await restart().poll()
+        assert wake is not None and wake.event_type == SILENCE_REVISIT_EVENT
+        assert wake.stream_id == "group" and wake.causation_id == inbound.occurrence_id
+        assert wake.reply_target is None and "fixture-chat-body" not in wake.content
+        assert (await restart().poll()).occurrence_id == wake.occurrence_id
+        assert not await restart().is_current(wake.occurrence_id, stream_id="qq-private")
+        assert not await restart().decide(
+            wake.occurrence_id, delay_minutes=None, action_id="pre-ack", reason="未见到",
+        )
+
+        assert await restart().record_seen(wake.occurrence_id, stream_id="group")
+        assert await restart().record_seen(wake.occurrence_id, stream_id="group")
+        assert await restart().decide(
+            wake.occurrence_id, delay_minutes=None, action_id="pass", reason="等新消息",
+        )
+        now += timedelta(days=2)
+        assert await restart().poll() is None
+        turns = list(await ledger.read_tail(10))
+        assert sum(event.event_type == SILENCE_REVISIT_EVENT for event in turns) == 1
+        assert sum(event.event_type == "chat.silence_revisit.seen" for event in turns) == 1
+        assert sum(event.event_type == "chat.silence_revisit.decided" for event in turns) == 1
+
+
+async def test_silence_revisit_delay_replacement_and_new_inbound(tmp_path: Path) -> None:
+    from plugins.life_engine.service.silence_revisit import RevisitStore
+
+    now = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
+    async with _local_store(tmp_path) as (_, ledger, _, _):
+        def restart() -> RevisitStore:
+            return RevisitStore(ledger, silence_minutes=30, now=lambda: now)
+
+        inbound = _revisit_chat("prior", now - timedelta(minutes=30))
+        await ledger.append(inbound)
+        first = await restart().poll()
+        assert first is not None
+        assert await restart().record_seen(first.occurrence_id, stream_id=first.stream_id)
+        now += timedelta(minutes=1)
+        with pytest.raises(ValueError, match="整数分钟"):
+            await restart().decide(
+                first.occurrence_id, delay_minutes=True, action_id="bad", reason="值无效",
+            )
+        assert await restart().decide(
+            first.occurrence_id, delay_minutes=2, action_id="delay-first", reason="先等一下",
+        )
+        now += timedelta(minutes=1)
+        assert await restart().decide(
+            first.occurrence_id, delay_minutes=5, action_id="delay-last", reason="接着考虑",
+        )
+        now += timedelta(minutes=1)
+        assert await restart().decide(
+            first.occurrence_id, delay_minutes=5, action_id="delay-last", reason="接着考虑",
+        )
+        assert await restart().poll() is None
+        now += timedelta(minutes=4)
+        second = await restart().poll()
+        assert second is not None and second.occurrence_id != first.occurrence_id
+        assert second.correlation_id == first.correlation_id
+        assert "接着考虑" in second.content
+        assert (await restart().poll()).occurrence_id == second.occurrence_id
+        assert await restart().record_seen(second.occurrence_id, stream_id=second.stream_id)
+        assert await restart().poll() is None  # deliveries without a decision never rearm
+
+        newer = _revisit_chat("next", now, stream_id="other-private")
+        await ledger.append(newer)
+        assert not await restart().is_current(second.occurrence_id, stream_id=second.stream_id)
+        assert not await restart().decide(
+            second.occurrence_id, delay_minutes=2, action_id="stale", reason="已失效",
+        )
+        assert await restart().poll() is None
+        now += timedelta(minutes=30)
+        third = await restart().poll()
+        assert third is not None and third.stream_id == "other-private"
+        assert third.correlation_id == newer.occurrence_id
+
+
+async def test_silence_revisit_publication_serializes_with_inbound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugins.life_engine.service.silence_revisit import RevisitStore
+
+    now = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
+    async with _local_store(tmp_path) as (_, ledger, _, _):
+        await ledger.append(_revisit_chat("due", now - timedelta(minutes=30)))
+        newer = _revisit_chat("new-racing", now)
+        append_one = ledger._append_one
+        reached_append = asyncio.Event()
+        release_append = asyncio.Event()
+
+        async def pause_inbound(session, event, *, database_now):
+            if event.occurrence_id == newer.occurrence_id:
+                reached_append.set()
+                await release_append.wait()
+            return await append_one(session, event, database_now=database_now)
+
+        monkeypatch.setattr(ledger, "_append_one", pause_inbound)
+        revisit = RevisitStore(ledger, silence_minutes=30, now=lambda: now)
+        async with asyncio.TaskGroup() as group:
+            writing = group.create_task(ledger.append(newer))
+            await asyncio.wait_for(reached_append.wait(), timeout=5)
+            polling = group.create_task(revisit.poll())
+            release_append.set()
+        assert writing.result().occurrence_id == newer.occurrence_id
+        assert polling.result() is None

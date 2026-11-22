@@ -23,6 +23,7 @@ class EventType(str, Enum):
 
     MESSAGE = "message"          # 外部消息
     HEARTBEAT = "heartbeat"      # 心跳回复（内部思考）
+    SYSTEM_OPPORTUNITY = "system_opportunity"  # 基础设施观察，不是消息或主体决定
     SUMMARY = "summary"          # 潜意识/上下文规范摘要
     TOOL_CALL = "tool_call"      # 工具调用
     TOOL_RESULT = "tool_result"  # 工具返回结果

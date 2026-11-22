@@ -33,7 +33,6 @@ from plugins.life_engine.service.heartbeat_rolling import (
     HEARTBEAT_ROLLING_FILENAME,
     copy_rolling_payloads,
     estimate_payload_chars,
-    load_heartbeat_rolling,
     save_heartbeat_rolling,
     snapshot_dict,
 )
@@ -231,7 +230,7 @@ def test_maintenance_cleanup_keeps_real_user_bytes_and_requires_a_control(
     assert "synthetic maintenance narrative" not in str(snapshot_dict(cleaned))
 
 
-async def test_legacy_controls_and_current_wake_stay_out_of_rolling(
+async def test_authorized_checkpoint_preserves_current_wake_and_archives_old_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _ScriptedRequest(authors_checkpoint=True)
@@ -258,24 +257,23 @@ async def test_legacy_controls_and_current_wake_stay_out_of_rolling(
         heartbeat_deadline=deadline,
     )
 
-    assert len(request.sent_rounds) == 1
-    assert request.feedback_added is False
+    assert len(request.sent_rounds) == 3
+    assert request.feedback_added is True
     assert result.compression_unresolved is False
-    assert result.text == _NARRATIVE
-    assert len(recorded_turns) == 1
+    assert result.text == _FINAL
+    assert len(recorded_turns) == 3
     assert _NARRATIVE in recorded_turns[0].raw_content
     assert all(value == deadline for _, value in stages)
-    assert [stage for stage, _ in stages].count("followup_request") == 0
+    assert [stage for stage, _ in stages].count("followup_request") == 2
 
-    restored = await load_heartbeat_rolling(
-        service=service, workspace_path=str(tmp_path),
-    )
-    assert not current_checkpoint_data(restored)
-    assert not has_compression_required_payload(restored)
-    assert _WAKE not in str(snapshot_dict(restored))
-    assert _NARRATIVE in str(snapshot_dict(restored))
-    assert _FEEDBACK not in str(snapshot_dict(restored))
-    assert path.read_bytes() != before
+    candidate = result.rolling_payloads
+    assert current_checkpoint_data(candidate)["continuity_text"] == _CONTINUITY
+    assert not has_compression_required_payload(candidate)
+    text = str(snapshot_dict(candidate))
+    assert _WAKE in text
+    assert _FINAL in text
+    assert _FEEDBACK not in text
+    assert path.read_bytes() == before  # Round commit owns publication.
     assert get_pending_subject_checkpoint(
         "chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY,
     ) is None
@@ -297,7 +295,7 @@ async def test_normal_quiet_turn_ends_immediately_without_compression_feedback(
     assert result.compression_unresolved is False
     assert result.text == _NARRATIVE
     assert request.feedback_added is False
-    assert result.rolling_payloads == ()
+    assert _NARRATIVE in str(snapshot_dict(result.rolling_payloads))
     assert path.read_bytes() == before
 
 

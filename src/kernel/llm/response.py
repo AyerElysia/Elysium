@@ -507,7 +507,8 @@ class LLMResponse:
         return self
 
     async def send(
-        self, auto_append_response: bool = True, *, stream: bool = True
+        self, auto_append_response: bool = True, *, stream: bool = True,
+        tail_user_text: str = "",
     ) -> "LLMResponse":
         """
         将当前响应作为新的请求发送，适用于需要基于当前响应继续对话的场景。
@@ -549,6 +550,7 @@ class LLMResponse:
         response = await req.send(
             auto_append_response=auto_append_response,
             stream=stream,
+            **({"tail_user_text": tail_user_text} if tail_user_text else {}),
         )
         if self._context_delivery_expectations is not None:
             self._context_delivery_expectations.clear()

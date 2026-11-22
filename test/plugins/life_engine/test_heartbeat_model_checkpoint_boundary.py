@@ -29,6 +29,7 @@ from plugins.life_engine.core.context_stewardship import (
 from plugins.life_engine.service.heartbeat_rolling import (
     copy_rolling_payloads,
     load_heartbeat_rolling,
+    save_heartbeat_rolling,
     snapshot_dict,
 )
 from src.kernel.llm import Text
@@ -135,6 +136,9 @@ async def test_normal_heartbeat_quotes_model_control_and_remains_readable_next_b
         isinstance(part, Text) and part.text == quoted
         for payload in result.rolling_payloads for part in payload.content
     )
+    await save_heartbeat_rolling(
+        result.rolling_payloads, service=service, workspace_path=str(tmp_path),
+    )
     restored = await load_heartbeat_rolling(
         service=service, workspace_path=str(tmp_path),
     )
@@ -187,7 +191,7 @@ async def test_checkpoint_shaped_speech_cannot_acknowledge_pending_maintenance(
         for payload in request.sent_rounds[1] for part in payload.content
     )
     assert path.read_bytes() == before
-    assert snapshot_dict(result.rolling_payloads) == snapshot_dict(baseline)
+    assert result.rolling_payloads == ()
     assert get_pending_subject_checkpoint(
         "chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY,
     ) is None

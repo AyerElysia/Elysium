@@ -71,6 +71,7 @@ class OpportunityRuntime:
         publish_event: Callable[[LifeEvent], Awaitable[LifeEvent]],
         wake: Callable[[], None],
         lifecycle: Callable[[str, ProviderStatus], Awaitable[None]],
+        observe_personal_opportunities: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.stores = stores
         self.catalog = catalog
@@ -79,6 +80,7 @@ class OpportunityRuntime:
         self._publish_event = publish_event
         self._wake = wake
         self._lifecycle = lifecycle
+        self._observe_personal_opportunities = observe_personal_opportunities
         self._locks: dict[str, asyncio.Lock] = {}
         self._pump_lock = asyncio.Lock()
         self._closed = False
@@ -668,6 +670,8 @@ class OpportunityRuntime:
             )
             if published or awaiting:
                 self._wake()
+            if self._observe_personal_opportunities is not None:
+                await self._observe_personal_opportunities()
             return published
 
     async def health(self) -> dict[str, Any]:

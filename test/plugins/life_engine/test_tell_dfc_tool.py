@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import inspect
-
 from plugins.life_engine.agents.registry import _UNIVERSAL_DISALLOW
 from plugins.life_engine.agents.worker import _FORBIDDEN_TOOL_NAMES
 from plugins.life_engine.core.chatter import _RETIRED_PROACTIVE_ACTIONS
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.core.plugin import LifeEnginePlugin
-from plugins.life_engine.service.core import LifeEngineService
+from plugins.life_engine.service.tool_manifests import HEARTBEAT_TOOL_NAMES
 from plugins.life_engine.tools import ALL_TOOLS, file_tools
 
 
@@ -35,5 +33,4 @@ def test_tell_dfc_name_has_no_placeholder_slot() -> None:
     assert "tool-nucleus_tell_dfc" not in _RETIRED_PROACTIVE_ACTIONS
     assert "nucleus_tell_dfc" not in _UNIVERSAL_DISALLOW
     assert "nucleus_tell_dfc" not in _FORBIDDEN_TOOL_NAMES
-    source = inspect.getsource(LifeEngineService._render_heartbeat_tool_prompt)
-    assert "nucleus_tell_dfc" not in source
+    assert "nucleus_tell_dfc" not in HEARTBEAT_TOOL_NAMES

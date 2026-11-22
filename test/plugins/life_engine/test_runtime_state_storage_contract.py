@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy.exc import OperationalError, PendingRollbackError
 
+from plugins.life_engine.service.event_bus import LifeEvent, LifeEventChannel
 from plugins.life_engine.storage.authority import (
     FileAuthorityRegistry,
     StaleAuthorityToken,
@@ -19,6 +20,9 @@ from plugins.life_engine.storage.contracts import (
     StorageBackendRuntime,
     StorageRuntimeClosed,
 )
+from plugins.life_engine.storage.event_adapters import SQLLifeEventStore
+from plugins.life_engine.storage.event_contracts import LifeEventConsumerConflict
+from plugins.life_engine.storage.event_factory import open_life_event_store
 from plugins.life_engine.storage.factory import (
     LocalBackendSettings,
     StorageFactorySettings,
@@ -28,6 +32,10 @@ from plugins.life_engine.storage.models import (
     BackendGeneration,
     BackendKind,
     GenerationStatus,
+)
+from plugins.life_engine.storage.runtime_adapters import (
+    SQLRuntimeStateStore,
+    commit_heartbeat_session_and_cursor,
 )
 from plugins.life_engine.storage.runtime_contracts import (
     RuntimeEventConflict,
@@ -95,6 +103,100 @@ async def _local_store(
             await registry.revoke(token)
         except StaleAuthorityToken:
             pass
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_session_write_rolls_back_on_stale_consumer_cursor(
+    tmp_path: Path,
+) -> None:
+    async with _local_store(tmp_path) as (runtime, states):
+        events = await open_life_event_store(runtime, initialize_schema=True)
+        assert isinstance(states, SQLRuntimeStateStore)
+        assert isinstance(events, SQLLifeEventStore)
+
+        event = await events.append(
+            LifeEvent(
+                event_id="event:heartbeat",
+                sequence=1,
+                timestamp="2026-08-04T01:02:03.123456+00:00",
+                source="contract.heartbeat",
+                channel=LifeEventChannel.LIFE.value,
+                event_type="contract.observation",
+                content="hello",
+                stream_id="stream:contract",
+                metadata={},
+                occurrence_id="occurrence:heartbeat",
+                source_instance_id="instance:contract",
+            )
+        )
+        original = await states.put_state(
+            namespace="life_heartbeat.rolling_context",
+            state_key="subconscious",
+            expected_revision=0,
+            schema_version=1,
+            payload={"payloads": []},
+        )
+        original_cursor = await events.consumer_cursor("life_engine_heartbeat_raw:v1")
+        state_write = {
+            "namespace": original.namespace,
+            "state_key": original.state_key,
+            "expected_revision": original.revision,
+            "schema_version": 2,
+            "payload": {"payloads": [{"role": "user", "content": ["hello"]}]},
+        }
+        cursor_write = {
+            "expected_position": original_cursor.position,
+            "expected_revision": original_cursor.revision,
+            "through_position": event.sequence,
+            "metadata": {"checkpoint": "exact_page_delivery"},
+        }
+
+        receipt_write = {
+            "namespace": "life.personal_opportunity.delivery",
+            "state_key": "synthetic-appointment",
+            "expected_revision": 0,
+            "schema_version": 1,
+            "payload": {"target": "heartbeat"},
+        }
+
+        with pytest.raises(LifeEventConsumerConflict):
+            await commit_heartbeat_session_and_cursor(
+                states,
+                events,
+                state_write=state_write,
+                consumer_id=original_cursor.consumer_id,
+                cursor_write={**cursor_write, "expected_revision": 1},
+                receipt_writes=(receipt_write,),
+            )
+
+        assert await states.get_state(original.namespace, original.state_key) == original
+        assert await events.consumer_cursor(original_cursor.consumer_id) == original_cursor
+
+        assert await states.get_state(
+            receipt_write["namespace"], receipt_write["state_key"]
+        ) is None
+
+        state, cursor = await commit_heartbeat_session_and_cursor(
+            states,
+            events,
+            state_write=state_write,
+            consumer_id=original_cursor.consumer_id,
+            cursor_write=cursor_write,
+            receipt_writes=(receipt_write,),
+        )
+
+        assert state.revision == original.revision + 1
+        assert state.schema_version == 2
+        assert state.payload == state_write["payload"]
+        assert cursor.position == event.sequence
+        assert cursor.revision == original_cursor.revision + 1
+        assert await states.get_state(original.namespace, original.state_key) == state
+        assert await events.consumer_cursor(original_cursor.consumer_id) == cursor
+
+        acknowledgment = await states.get_state(
+            receipt_write["namespace"], receipt_write["state_key"],
+        )
+        assert acknowledgment.payload == receipt_write["payload"]
 
 
 @pytest.mark.asyncio

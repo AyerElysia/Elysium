@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,16 +28,19 @@ from plugins.life_engine.service.event_builder import EventType, LifeEngineEvent
 from plugins.life_engine.service.event_bus import LifeEvent
 from plugins.life_engine.service.heartbeat_rolling import (
     HEARTBEAT_QUIET_TURN_TEXT,
+    HEARTBEAT_ROLLING_FILENAME,
     copy_rolling_payloads,
     ensure_heartbeat_user_turn,
     estimate_payload_chars,
     format_visible_event,
+    heartbeat_confirmed_local_history,
+    heartbeat_session_history,
     load_heartbeat_rolling,
     save_heartbeat_rolling,
     snapshot_dict,
 )
 from src.core.config.core_config import CoreConfig
-from src.kernel.llm import ROLE, LLMPayload, Text
+from src.kernel.llm import ROLE, LLMPayload, ReasoningText, Text, ToolCall, ToolResult
 from src.kernel.llm.context import LLMContextManager
 from src.kernel.llm.exceptions import LLMContextError
 from src.kernel.llm.model_client.registry import ModelClientRegistry
@@ -55,6 +60,7 @@ class _DummyPlugin:
 
 
 def _make_service(tmp_path: Path) -> LifeEngineService:
+    (tmp_path / "HEARTBEAT.md").write_text("HEARTBEAT_CONTENT", encoding="utf-8")
     config = LifeEngineConfig()
     config.settings.enabled = True
     config.settings.workspace_path = str(tmp_path)
@@ -138,6 +144,117 @@ async def test_heartbeat_rolling_round_trip_keeps_exact_user_bytes(
     assert snapshot_dict(restored) == snapshot_dict(original)
 
 
+def test_heartbeat_session_keeps_all_native_turns() -> None:
+    original = [
+        payload
+        for index in range(20)
+        for payload in (
+            LLMPayload(ROLE.USER, Text(f"Original heartbeat input {index}")),
+            LLMPayload(ROLE.ASSISTANT, Text(f"Native reply {index}")),
+        )
+    ]
+
+    original.append(LLMPayload(ROLE.USER, Text("Latest delivered input.")))
+    history = heartbeat_session_history(original)
+
+    assert history == original
+    LLMContextManager().validate_for_send(history)
+
+
+async def test_heartbeat_session_keeps_original_wake_and_oversized_native_tool_chain(
+    tmp_path: Path,
+) -> None:
+    raw_wake = "Original raw page, including whitespace.  \n"
+    original = [
+        LLMPayload(ROLE.USER, Text("Earlier original input.")),
+        LLMPayload(ROLE.ASSISTANT, Text("Earlier exact conclusion.")),
+        LLMPayload(ROLE.USER, Text(raw_wake)),
+        LLMPayload(
+            ROLE.ASSISTANT,
+            [ReasoningText("Native reasoning."), ToolCall("call", "observe", '{"k": "v"}')],
+        ),
+        LLMPayload(ROLE.TOOL_RESULT, ToolResult("旧" * 35_000, call_id="call")),
+        LLMPayload(ROLE.USER, Text(HEARTBEAT_QUIET_TURN_TEXT)),
+        LLMPayload(ROLE.ASSISTANT, Text("Quiet reflection.")),
+    ]
+
+    history = heartbeat_session_history(original)
+    await save_heartbeat_rolling(history, service=None, workspace_path=str(tmp_path))
+    restored = await load_heartbeat_rolling(service=None, workspace_path=str(tmp_path))
+
+    assert restored == original
+    LLMContextManager().validate_for_send(restored)
+
+
+def test_local_history_hides_unconfirmed_native_delivery_on_retry() -> None:
+    body = "@event e1\nOriginal data.\n"
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:24]
+    raw_wake = (
+        f'<heartbeat_raw_events delivery_id="heartbeat-raw:24:{digest}">\n'
+        f"{body}</heartbeat_raw_events>"
+    )
+    committed = [
+        LLMPayload(ROLE.USER, Text("Older native input.")),
+        LLMPayload(ROLE.ASSISTANT, Text("Earlier observation.")),
+    ]
+    pending_turn = [
+        LLMPayload(ROLE.USER, [Text("Additional user part."), Text(raw_wake)]),
+        LLMPayload(ROLE.ASSISTANT, ToolCall("call-24", "observe", {})),
+        LLMPayload(ROLE.TOOL_RESULT, ToolResult("Observed.", call_id="call-24")),
+    ]
+    snapshot = [*committed, *pending_turn]
+
+    assert heartbeat_confirmed_local_history(snapshot, cursor_position=23) == committed
+    assert heartbeat_confirmed_local_history(snapshot, cursor_position=24) == snapshot
+    later = [
+        *snapshot,
+        LLMPayload(ROLE.USER, Text("Ordinary later user input.")),
+        LLMPayload(ROLE.ASSISTANT, Text("Ordinary reply.")),
+    ]
+    assert heartbeat_confirmed_local_history(later, cursor_position=23) == later
+
+
+def _write_legacy_heartbeat_snapshot(tmp_path: Path, payloads: list[LLMPayload]) -> Path:
+    snapshot = snapshot_dict(payloads)
+    snapshot["version"] = 1
+    path = tmp_path / "runtime" / HEARTBEAT_ROLLING_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+async def test_legacy_heartbeat_snapshot_preserves_known_native_pairs(
+    tmp_path: Path,
+) -> None:
+    legacy = [
+        LLMPayload(ROLE.USER, Text("<subconscious_activity_projection>retired</subconscious_activity_projection>")),
+        LLMPayload(ROLE.ASSISTANT, Text("Reply to retired prompt.")),
+        LLMPayload(ROLE.USER, Text(HEARTBEAT_QUIET_TURN_TEXT)),
+        LLMPayload(
+            ROLE.ASSISTANT,
+            [
+                Text("Part of the historical evidence."),
+                ToolCall("paired-call", "observe", {}),
+                ToolCall("missing-call", "observe", {}),
+            ],
+        ),
+        LLMPayload(ROLE.TOOL_RESULT, ToolResult("Historical tool result.", call_id="paired-call")),
+        LLMPayload(ROLE.ASSISTANT, Text("An exact historical conclusion.")),
+    ]
+    path = _write_legacy_heartbeat_snapshot(tmp_path, legacy)
+    before = path.read_bytes()
+
+    restored = await load_heartbeat_rolling(service=None, workspace_path=str(tmp_path))
+
+    assert restored == [
+        legacy[2],
+        LLMPayload(ROLE.ASSISTANT, legacy[3].content[:2]),
+        *legacy[4:],
+    ]
+    assert path.read_bytes() == before
+    LLMContextManager().validate_for_send(restored)
+
+
 async def test_heartbeat_prepare_has_no_suffix_and_empty_when_quiet(
     tmp_path: Path,
 ) -> None:
@@ -174,7 +291,8 @@ async def test_heartbeat_request_is_prefix_tools_rolling_without_suffix(
 
         def __await__(self):
             async def _done() -> str:
-                return "quiet"
+                self.payloads.append(LLMPayload(ROLE.ASSISTANT, Text("Current native reflection.")))
+                return "Current native reflection."
 
             return _done().__await__()
 
@@ -233,11 +351,8 @@ async def test_heartbeat_request_is_prefix_tools_rolling_without_suffix(
         LLMPayload(ROLE.USER, Text("旧滚动原文")),
         LLMPayload(ROLE.ASSISTANT, Text("旧混合输出")),
     ]
-    await save_heartbeat_rolling(
-        baseline,
-        service=service,
-        workspace_path=str(tmp_path),
-    )
+    before = _write_legacy_heartbeat_snapshot(tmp_path, baseline)
+    initial_bytes = before.read_bytes()
     await _append_raw_inbound(service, "新经历")
     prepared = await service._prepare_heartbeat_context()
     result = await service._run_heartbeat_model(
@@ -266,18 +381,14 @@ async def test_heartbeat_request_is_prefix_tools_rolling_without_suffix(
     )
     for marker in _SUFFIX_MARKERS:
         assert marker not in joined
-    restored = await load_heartbeat_rolling(
-        service=service,
-        workspace_path=str(tmp_path),
-    )
-    restored_text = str(snapshot_dict(restored))
-    assert "此前心跳独白" in restored_text
-    assert "旧滚动原文" not in restored_text
-    assert "旧混合输出" not in restored_text
-    assert "新经历" not in restored_text
-    assert "<heartbeat_raw_events" not in restored_text
+    assert before.read_bytes() == initial_bytes
+    native_history = list(result.rolling_payloads)
+    assert native_history == [
+        *baseline[:2],
+        LLMPayload(ROLE.USER, Text(prepared.content)),
+        LLMPayload(ROLE.ASSISTANT, Text("Current native reflection.")),
+    ]
     assert "新经历" in joined
-    assert "<mechanical_context_omission>" not in restored_text
     assert result.compression_unresolved is False
 
 
@@ -486,7 +597,7 @@ def _patch_kernel_like_heartbeat(
     monkeypatch.setattr(service, "_run_learning_heartbeat_maintenance", _no_maintenance)
 
 
-async def test_quiet_empty_rolling_can_append_assistant_without_persisting_turn(
+async def test_quiet_reflection_is_a_native_turn_candidate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -497,7 +608,7 @@ async def test_quiet_empty_rolling_can_append_assistant_without_persisting_turn(
     request = _KernelLikeHeartbeatRequest()
     _patch_kernel_like_heartbeat(monkeypatch, service, request)
 
-    await service._run_heartbeat_model(
+    result = await service._run_heartbeat_model(
         "",
         heartbeat_run_id="hb-empty-quiet",
         heartbeat_deadline=None,
@@ -524,7 +635,10 @@ async def test_quiet_empty_rolling_can_append_assistant_without_persisting_turn(
         workspace_path=str(tmp_path),
     )
     assert restored == []
-    assert HEARTBEAT_QUIET_TURN_TEXT not in str(snapshot_dict(restored))
+    assert list(result.rolling_payloads) == [
+        LLMPayload(ROLE.USER, Text(HEARTBEAT_QUIET_TURN_TEXT)),
+        LLMPayload(ROLE.ASSISTANT, Text("quiet-reply")),
+    ]
 
 
 async def test_quiet_assistant_leading_snapshot_can_append_assistant(
@@ -539,11 +653,8 @@ async def test_quiet_assistant_leading_snapshot_can_append_assistant(
     _patch_kernel_like_heartbeat(monkeypatch, service, request)
 
     original = [LLMPayload(ROLE.ASSISTANT, [Text("旧独白")])]
-    await save_heartbeat_rolling(
-        original,
-        service=service,
-        workspace_path=str(tmp_path),
-    )
+    legacy = _write_legacy_heartbeat_snapshot(tmp_path, original)
+    before = legacy.read_bytes()
     await service._run_heartbeat_model(
         "",
         heartbeat_run_id="hb-assistant-leading",
@@ -557,13 +668,7 @@ async def test_quiet_assistant_leading_snapshot_can_append_assistant(
     assert convo_roles[0] == ROLE.USER.value
     assert convo_roles == [ROLE.USER.value]
     assert "旧独白" not in str(request.sent_payloads)
-    after = snapshot_dict(
-        await load_heartbeat_rolling(
-            service=service,
-            workspace_path=str(tmp_path),
-        )
-    )
-    assert after == snapshot_dict(original)
+    assert legacy.read_bytes() == before
 
 
 def test_heartbeat_archive_namespace_is_isolated_from_chatter() -> None:
@@ -759,11 +864,8 @@ async def test_legacy_wake_history_is_omitted_before_trim_without_rewriting_quie
     for index in range(6):
         original.append(LLMPayload(ROLE.USER, [Text(f"old-user-{index}")]))
         original.append(LLMPayload(ROLE.ASSISTANT, [Text(f"old-asst-{index}")]))
-    await save_heartbeat_rolling(
-        original,
-        service=service,
-        workspace_path=str(tmp_path),
-    )
+    legacy = _write_legacy_heartbeat_snapshot(tmp_path, original)
+    before = legacy.read_bytes()
     result = await service._run_heartbeat_model(
         "",
         heartbeat_run_id="hb-recovery",
@@ -774,13 +876,11 @@ async def test_legacy_wake_history_is_omitted_before_trim_without_rewriting_quie
     assert "old-user-0" not in str(request.trimmed_payloads)
     assert not has_compression_required_payload(request.trimmed_payloads)
     assert HEARTBEAT_QUIET_TURN_TEXT in str(request.trimmed_payloads)
-    restored = await load_heartbeat_rolling(
-        service=service,
-        workspace_path=str(tmp_path),
-    )
-    restored_text = str(snapshot_dict(restored))
-    assert "old-user-0" in restored_text
-    assert "<mechanical_context_omission>" not in restored_text
+    assert legacy.read_bytes() == before
+    assert list(result.rolling_payloads) == [
+        LLMPayload(ROLE.USER, Text(HEARTBEAT_QUIET_TURN_TEXT)),
+        LLMPayload(ROLE.ASSISTANT, Text("quiet-reply")),
+    ]
     assert is_subject_window_overflow_error(_WINDOW_OVERFLOW)
     assert result.compression_unresolved is False
 
@@ -908,21 +1008,21 @@ async def test_example_two_oversize_heartbeats_use_kernel_send_without_looping(
     for index in range(6):
         original.append(LLMPayload(ROLE.USER, [Text(f"old-user-{index}")]))
         original.append(LLMPayload(ROLE.ASSISTANT, [Text(f"old-asst-{index}")]))
-    await save_heartbeat_rolling(
-        original,
-        service=service,
-        workspace_path=str(tmp_path),
-    )
+    _write_legacy_heartbeat_snapshot(tmp_path, original)
 
     results = []
     for beat in range(2):
         first_client_index = len(clients)
         result = await service._run_heartbeat_model(
-            "本拍新经历不能在压缩未完成时写入",
+            f"本拍原生输入-{beat}",
             heartbeat_run_id=f"example-beat-{beat}",
             heartbeat_deadline=None,
         )
         results.append(result)
+        # This direct model fixture commits the returned candidate between beats.
+        await save_heartbeat_rolling(
+            result.rolling_payloads, service=service, workspace_path=str(tmp_path),
+        )
         beat_clients = clients[first_client_index:]
         sent = beat_clients[0].sent_payloads[0]
         assert 1 <= len(beat_clients) <= min(
@@ -950,9 +1050,10 @@ async def test_example_two_oversize_heartbeats_use_kernel_send_without_looping(
     restored_text = str(snapshot_dict(restored))
     assert "old-user-0" not in restored_text
     assert "old-asst-0" not in restored_text
-    assert "本拍新经历不能在压缩未完成时写入" not in restored_text
+    assert "本拍原生输入-0" in restored_text
+    assert "本拍原生输入-1" in restored_text
     assert "example-heartbeat-reply" in restored_text
-    assert HEARTBEAT_QUIET_TURN_TEXT in restored_text
+    assert HEARTBEAT_QUIET_TURN_TEXT not in restored_text
     assert "<mechanical_context_omission>" not in restored_text
     captured = capsys.readouterr()
     assert "旧 fail-closed hook" in captured.out

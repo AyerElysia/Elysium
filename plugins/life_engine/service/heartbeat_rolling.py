@@ -1,9 +1,11 @@
-"""Durable, bounded history of the heartbeat's own turns."""
+"""Durable native conversation of the heartbeat Session."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -13,15 +15,19 @@ from src.kernel.storage import canonical_json_sha256
 
 from ..core.context_stewardship import (
     CHECKPOINT_OPEN,
+    HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT,
+    build_conversation_groups,
     checkpoint_data,
+    strip_compression_required_payloads,
     write_synced_context_file,
 )
 from .event_builder import EventType, LifeEngineEvent
+from .heartbeat_inbox import HEARTBEAT_RAW_CLOSE, heartbeat_delivery_identity
 from .historical_redelivery import format_historical_redelivery
 
 HEARTBEAT_ROLLING_NAMESPACE = "life_heartbeat.rolling_context"
 HEARTBEAT_ROLLING_STATE_KEY = "subconscious"
-HEARTBEAT_ROLLING_SNAPSHOT_VERSION = 1
+HEARTBEAT_ROLLING_SNAPSHOT_VERSION = 2
 HEARTBEAT_ROLLING_FILENAME = "life_heartbeat_rolling_context.json"
 HEARTBEAT_QUIET_TURN_TEXT = "<heartbeat_turn/>"
 
@@ -57,7 +63,7 @@ def _format_visible_event_body(event: LifeEngineEvent) -> str:
         if not body:
             return ""
         return f"{sender}: {body}" if sender else body
-    if event_type == EventType.HEARTBEAT:
+    if event_type in {EventType.HEARTBEAT, EventType.SYSTEM_OPPORTUNITY}:
         return content or _visible_from_raw(event.raw_content)
     if event_type == EventType.CONSCIOUS_ACTIVITY:
         extracted = _visible_from_raw(event.raw_content) or content
@@ -113,7 +119,7 @@ def ensure_heartbeat_user_turn(
     Kernel validation rejects assistant-first conversations.  A quiet
     heartbeat has no new life-domain USER body; this inserts a stable,
     content-free protocol frame so the request can still append an
-    assistant reply.  Callers must not persist the frame on a quiet beat.
+    assistant reply. A quiet frame with native activity can enter the session.
     """
 
     typed = [payload for payload in payloads if isinstance(payload, LLMPayload)]
@@ -176,7 +182,7 @@ def deserialize_rolling_payloads(raw: Any) -> list[LLMPayload]:
     if not isinstance(raw, dict):
         raise RuntimeError("HeartbeatRollingSnapshotNotObject")
     version = raw.get("version", 1)
-    if version != HEARTBEAT_ROLLING_SNAPSHOT_VERSION:
+    if version not in (1, HEARTBEAT_ROLLING_SNAPSHOT_VERSION):
         raise RuntimeError(f"HeartbeatRollingSnapshotVersionUnsupported:{version}")
     # Early local snapshots may omit this envelope field. An explicit other
     # surface is never a compatible heartbeat snapshot.
@@ -224,7 +230,7 @@ async def load_heartbeat_rolling(
         if record is None:
             service._heartbeat_rolling_revision = 0
             return []
-        payloads = deserialize_rolling_payloads(record.payload)
+        payloads = _restore_heartbeat_rolling(record.payload)
         service._heartbeat_rolling_revision = int(record.revision)
         return payloads
 
@@ -235,7 +241,26 @@ async def load_heartbeat_rolling(
         raw = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001 - never turn corruption into empty state
         raise RuntimeError("HeartbeatRollingSnapshotUnreadable") from exc
-    return deserialize_rolling_payloads(raw)
+    return _restore_heartbeat_rolling(raw)
+
+
+def _restore_heartbeat_rolling(raw: Any) -> list[LLMPayload]:
+    payloads = deserialize_rolling_payloads(raw)
+    return heartbeat_legacy_history(payloads) if raw.get("version", 1) == 1 else payloads
+
+
+def heartbeat_rolling_state_write(
+    payloads: Sequence[LLMPayload], *, expected_revision: int,
+) -> dict[str, Any]:
+    """Build the optimistic state write used for a committed native Session."""
+
+    return {
+        "namespace": HEARTBEAT_ROLLING_NAMESPACE,
+        "state_key": HEARTBEAT_ROLLING_STATE_KEY,
+        "expected_revision": expected_revision,
+        "schema_version": HEARTBEAT_ROLLING_SNAPSHOT_VERSION,
+        "payload": snapshot_dict(payloads),
+    }
 
 
 async def save_heartbeat_rolling(
@@ -360,21 +385,21 @@ def _serialize_part(part: object) -> dict[str, Any] | None:
         return {
             "type": "reasoning_text",
             "text": str(getattr(part, "text", "") or ""),
-            "signature": str(getattr(part, "signature", "") or ""),
-            "redacted_data": str(getattr(part, "redacted_data", "") or ""),
+            "signature": part.signature,
+            "redacted_data": part.redacted_data,
         }
     if isinstance(part, ToolCall):
         return {
             "type": "tool_call",
-            "call_id": str(part.id or ""),
-            "name": str(part.name or ""),
-            "args": part.args if isinstance(part.args, dict) else {},
+            "call_id": part.id,
+            "name": part.name,
+            "args": part.args if isinstance(part.args, (dict, str)) else {},
         }
     if isinstance(part, ToolResult):
         return {
             "type": "tool_result",
-            "call_id": str(part.call_id or ""),
-            "name": str(part.name or ""),
+            "call_id": part.call_id,
+            "name": part.name,
             "value": part.value,
         }
     return None
@@ -410,118 +435,159 @@ def _deserialize_part(part: Any) -> object | None:
     if kind == "reasoning_text":
         return ReasoningText(
             str(part.get("text") or ""),
-            signature=str(part.get("signature") or ""),
-            redacted_data=str(part.get("redacted_data") or ""),
+            signature=part.get("signature"),
+            redacted_data=part.get("redacted_data"),
         )
     if kind == "tool_call":
         args = part.get("args")
         return ToolCall(
-            id=str(part.get("call_id") or ""),
+            id=part.get("call_id"),
             name=str(part.get("name") or ""),
-            args=args if isinstance(args, dict) else {},
+            args=args if isinstance(args, (dict, str)) else {},
         )
     if kind == "tool_result":
         return ToolResult(
             value=part.get("value"),
-            call_id=str(part.get("call_id") or ""),
-            name=str(part.get("name") or ""),
+            call_id=part.get("call_id"),
+            name=part.get("name"),
         )
     return None
 
 
 def legalize_heartbeat_history(payloads: Sequence[LLMPayload]) -> list[LLMPayload]:
-    """Drop assistant tool calls whose results were not stored.
-
-    Older heartbeat snapshots kept tool_call parts and discarded tool results.
-    Replaying those calls makes the next request illegal.
-    """
+    """Preserve native call/result pairs and discard unpaired legacy tool parts."""
 
     typed = [payload for payload in payloads if isinstance(payload, LLMPayload)]
     legal: list[LLMPayload] = []
     index = 0
     while index < len(typed):
         payload = typed[index]
-        calls = [
-            part for part in list(payload.content or [])
-            if isinstance(part, ToolCall)
-        ] if payload.role == ROLE.ASSISTANT else []
-        if not calls:
-            legal.append(payload)
+        index += 1
+        if payload.role == ROLE.USER:
+            legal.append(LLMPayload(ROLE.USER, list(payload.content)))
+            continue
+        if payload.role != ROLE.ASSISTANT:
+            # Old snapshots occasionally left an orphan tool result.
+            continue
+
+        calls = [part for part in payload.content if isinstance(part, ToolCall)]
+        batches: list[list[ToolResult]] = []
+        while index < len(typed) and typed[index].role in {ROLE.TOOL, ROLE.TOOL_RESULT}:
+            batches.append([
+                part for part in typed[index].content if isinstance(part, ToolResult)
+            ])
             index += 1
-            continue
-        expected = {str(part.id) for part in calls if str(part.id or "")}
-        cursor = index + 1
-        seen: set[str] = set()
-        while cursor < len(typed) and typed[cursor].role in {ROLE.TOOL, ROLE.TOOL_RESULT}:
-            for part in list(typed[cursor].content or []):
-                if isinstance(part, ToolResult) and str(part.call_id or ""):
-                    seen.add(str(part.call_id))
-            cursor += 1
-        if expected and expected <= seen:
-            legal.append(LLMPayload(ROLE.ASSISTANT, list(payload.content or [])))
-            for source in typed[index + 1 : cursor]:
-                results = [
-                    part for part in list(source.content or [])
-                    if isinstance(part, ToolResult)
-                ]
-                if results:
-                    legal.append(LLMPayload(ROLE.TOOL_RESULT, results))
-            index = cursor
-            continue
-        prose = [
-            part for part in list(payload.content or [])
-            if not isinstance(part, ToolCall)
+        call_counts = Counter(call.id for call in calls if call.id)
+        result_counts = Counter(
+            part.call_id for batch in batches for part in batch if part.call_id
+        )
+        paired = {
+            identity for identity, count in call_counts.items()
+            if count == 1 and result_counts[identity] == 1
+        }
+        parts = [
+            part for part in payload.content
+            if not isinstance(part, ToolCall) or part.id in paired
         ]
-        if prose:
-            legal.append(LLMPayload(ROLE.ASSISTANT, prose))
-        index = cursor
+        if parts:
+            if legal and legal[-1].role == ROLE.ASSISTANT:
+                legal[-1].content.extend(parts)
+            else:
+                legal.append(LLMPayload(ROLE.ASSISTANT, parts))
+        for batch in batches:
+            matched = [part for part in batch if part.call_id in paired]
+            if matched:
+                legal.append(LLMPayload(ROLE.TOOL_RESULT, matched))
     return legal
 
 
-def heartbeat_turn_history(
-    payloads: Sequence[LLMPayload], *, wake_text: str = "",
-) -> list[LLMPayload]:
-    """Keep recent heartbeat turns with neutral user openers.
+def _heartbeat_conversation_groups(
+    payloads: Sequence[LLMPayload],
+) -> list[list[LLMPayload]]:
+    """Split native turns after removing scoped, transient kernel controls."""
 
-    Old wake inputs are discarded with their turns. The actual current input can
-    open a new turn, but is represented by a neutral frame after delivery.
-    A durable self-authored checkpoint can outlive a turn.
-    """
-    groups: list[list[LLMPayload]] = []
-    group = None
-    checkpoint = None
-    for payload in trajectory_history_payloads(payloads):
+    cleaned: list[LLMPayload] = []
+    for payload in strip_compression_required_payloads(trajectory_history_payloads(payloads)):
+        parts = list(payload.content)
         if payload.role == ROLE.USER:
-            texts = {part.text for part in payload.content if isinstance(part, Text)}
-            accepted = HEARTBEAT_QUIET_TURN_TEXT in texts or (wake_text and wake_text in texts)
-            group = None
-            if accepted:
-                group = [LLMPayload(ROLE.USER, Text(HEARTBEAT_QUIET_TURN_TEXT))]
-                groups.append(group)
+            parts = [
+                part for part in parts
+                if not isinstance(part, Text) or part.text != HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT
+            ]
+        if parts:
+            cleaned.append(LLMPayload(payload.role, parts))
+    return build_conversation_groups(cleaned)
+
+
+def heartbeat_session_history(payloads: Sequence[LLMPayload]) -> list[LLMPayload]:
+    """Retain original native USER, assistant, and paired tool-result turns."""
+
+    history: list[LLMPayload] = []
+    for group in _heartbeat_conversation_groups(payloads):
+        if group[0].role != ROLE.USER:
             continue
-        if payload.role == ROLE.ASSISTANT and checkpoint_data(payload) is not None:
+        history.extend(legalize_heartbeat_history(group))
+    return history
+
+
+def heartbeat_confirmed_local_history(
+    payloads: Sequence[LLMPayload], *, cursor_position: int,
+) -> list[LLMPayload]:
+    """Hide a local snapshot's last turn until its inbox cursor is confirmed."""
+
+    history = list(payloads)
+    for index in range(len(history) - 1, -1, -1):
+        payload = history[index]
+        if payload.role != ROLE.USER:
+            continue
+        for part in payload.content:
+            if not isinstance(part, Text) or not part.text.endswith(HEARTBEAT_RAW_CLOSE):
+                continue
+            delivery_id, marker = heartbeat_delivery_identity(part.text)
+            if not delivery_id:
+                continue
+            _, position, digest = delivery_id.split(":")
+            body = part.text[len(marker) + 1:-len(HEARTBEAT_RAW_CLOSE)]
+            if int(position) > cursor_position and (
+                hashlib.sha256(body.encode("utf-8")).hexdigest()[:24] == digest
+            ):
+                return history[:index]
+        break
+    return history
+
+
+def heartbeat_legacy_history(payloads: Sequence[LLMPayload]) -> list[LLMPayload]:
+    """Keep supported v1 history without replaying obsolete projected wake input."""
+
+    groups = _heartbeat_conversation_groups(payloads)
+    compatible: list[LLMPayload] = []
+    checkpoint = None
+    for group in groups:
+        opener = group[0]
+        if opener.role == ROLE.USER:
+            parts = [
+                part for part in opener.content
+                if isinstance(part, Text) and (
+                    part.text == HEARTBEAT_QUIET_TURN_TEXT or heartbeat_delivery_identity(part.text)[0]
+                )
+            ]
+            if parts:
+                compatible.extend([LLMPayload(ROLE.USER, parts), *group[1:]])
+        for payload in group:
+            if payload.role != ROLE.ASSISTANT:
+                continue
             for part in payload.content:
-                if not isinstance(part, Text) or not part.text.startswith(CHECKPOINT_OPEN):
-                    continue
-                candidate = LLMPayload(ROLE.ASSISTANT, part)
-                if checkpoint_data(candidate) is not None:
-                    checkpoint = candidate
-        if group is not None:
-            group.append(payload)
+                if isinstance(part, Text) and part.text.startswith(CHECKPOINT_OPEN):
+                    candidate = LLMPayload(ROLE.ASSISTANT, part)
+                    if checkpoint_data(candidate) is not None:
+                        checkpoint = candidate
 
-    budget = 24_000
-    selected: list[list[LLMPayload]] = []
-    for group in reversed(groups[-4:]):
-        if len(group) <= 1:
-            continue
-        legal = legalize_heartbeat_history(group)
-        size = len(json.dumps(serialize_rolling_payloads(legal), ensure_ascii=False).encode())
-        if size > budget:
-            break
-        selected.append(legal)
-        budget -= size
-
-    history = [payload for group in reversed(selected) for payload in group]
+    history = [
+        payload
+        for group in build_conversation_groups(heartbeat_session_history(compatible))
+        if len(group) > 1 or not is_heartbeat_quiet_turn_payload(group[0])
+        for payload in group
+    ]
     if checkpoint is not None:
         current = checkpoint_data(checkpoint)
         if not any(checkpoint_data(payload) == current for payload in history):

@@ -26,6 +26,8 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
     # 全局聊天意识：私聊、群聊、所有日常对话。
     "chat": [
         "tool-nucleus_opportunity_query",
+        "tool-nucleus_appointment",
+        "tool-nucleus_care_pool",
         "tool-nucleus_opportunity_command",
         "tool-nucleus_capability_call",
         "action-life_send_text",
@@ -132,9 +134,11 @@ def is_tool_in_manifest(tool_name: str, kind: str) -> bool:
 
 # Heartbeat resident schemas. Invitation how-to is either a skill document
 # (learning) or one of these already-resident tools (file_care / narrative /
-# MEMORY continuity). Names are tool_name, not the LLM `tool-` prefix.
+# MEMORY continuity). Names omit the LLM tool/action prefix.
 HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "nucleus_opportunity_query",
+    "nucleus_appointment",
+    "nucleus_care_pool",
     "nucleus_opportunity_command",
     "nucleus_capability_call",
     "nucleus_rest_heartbeat",
@@ -148,6 +152,8 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "nucleus_grep_file",
     "recall_context",
     "nucleus_read_event",
+    "read_context_group",
+    "author_self_continuity_checkpoint",
     "nucleus_search_memory",
     "nucleus_read_memory_boundary",
     "nucleus_proactive_query",
@@ -160,15 +166,22 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
 )
 
 LIFE_ENGINE_INTERNAL_MANIFEST: tuple[str, ...] = tuple(
-    f"tool-{name}" for name in HEARTBEAT_TOOL_NAMES
+    f"action-{name}" if name == "author_self_continuity_checkpoint" else f"tool-{name}"
+    for name in HEARTBEAT_TOOL_NAMES
 )
 
 
 def heartbeat_tool_classes() -> list[type[Any]]:
     """Resolve HEARTBEAT_TOOL_NAMES to tool classes. Import is lazy."""
 
+    from ..core.context_stewardship import (
+        LifeAuthorSelfContinuityCheckpointAction,
+        LifeReadContextGroupTool,
+    )
     from ..learning.learn_tool import NucleusLearnTool
+    from ..opportunity.appointment_tool import LifeEngineAppointmentTool
     from ..opportunity.tools import OPPORTUNITY_TOOLS
+    from ..tools.care_pool_tools import LifeEngineCarePoolTool
     from ..memory.boundary_tools import LifeReadMemoryBoundaryTool
     from ..memory.tools import LifeEngineSearchMemoryTool
     from ..narrative.tools import LifeEngineWriteNarrativeTool
@@ -197,6 +210,8 @@ def heartbeat_tool_classes() -> list[type[Any]]:
 
     classes: tuple[type[Any], ...] = (
         *OPPORTUNITY_TOOLS,
+        LifeEngineAppointmentTool,
+        LifeEngineCarePoolTool,
         LifeEngineRestHeartbeatTool,
         LifeEngineReadFileTool,
         LifeEngineWriteFileTool,
@@ -208,6 +223,8 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         LifeEngineGrepFileTool,
         LifeEngineRecallContextTool,
         LifeEngineReadEventTool,
+        LifeReadContextGroupTool,
+        LifeAuthorSelfContinuityCheckpointAction,
         LifeEngineSearchMemoryTool,
         LifeReadMemoryBoundaryTool,
         LifeEngineProactiveQueryTool,

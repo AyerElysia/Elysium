@@ -13,6 +13,7 @@ from plugins.life_engine.opportunity.execution_context import (
     current_capability_execution,
 )
 from plugins.life_engine.opportunity.legacy_gate import require_optional_capability
+from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.service.core import LifeEngineService
 from plugins.life_engine.storage.opportunity_contracts import ProviderStatus
 
@@ -227,7 +228,11 @@ async def test_attach_borrows_exact_runtime_and_never_initializes_schema(
         _validate_learning_decision_actor=actor_check,
         _proactive_actor_gate=SimpleNamespace(hold=hold),
         _opportunity_wake_event=asyncio.Event(),
-        _get_life_event_store=lambda: SimpleNamespace(append=AsyncMock()),
+        _get_life_event_store=lambda: SimpleNamespace(append=AsyncMock(), runtime=storage),
+        runtime_state_store=lambda: SimpleNamespace(runtime=storage),
+        _cfg=lambda: SimpleNamespace(
+            opportunity=LifeEngineConfig.OpportunitySection(),
+        ),
         _apply_opportunity_capability_state=AsyncMock(),
     )
     if not selected:

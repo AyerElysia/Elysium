@@ -273,21 +273,19 @@ async def test_initial_protected_overflow_returns_unresolved_without_model_or_fa
     assert "synthetic exact experience" not in path.read_text()
 
 
-async def test_followup_protected_overflow_clears_old_receipt_and_preserves_pending(tmp_path, monkeypatch):
-    class _FollowupOverflowRequest(_BudgetedScriptedRequest):
-        async def respond(self, payloads):
-            self.budget = 100 if self.sent_rounds else 1000000
-            return await super().respond(payloads)
+async def test_successful_final_receipt_keeps_exact_raw_page_in_session(tmp_path, monkeypatch):
+    request = _BudgetedScriptedRequest(1000000)
+    service, _, _, _ = await _prepared(tmp_path, monkeypatch, request, compression=False)
 
-    request = _FollowupOverflowRequest(1000000)
-    service, baseline, _, _ = await _prepared(tmp_path, monkeypatch, request)
-
-    result = await service._run_heartbeat_model(_WAKE, heartbeat_run_id="synthetic-followup-overflow")
+    result = await service._run_heartbeat_model(_WAKE, heartbeat_run_id="synthetic-raw-session")
 
     assert len(request.sent_rounds) == 1
     assert result.compression_unresolved is False
     assert "synthetic ordinary narrative" in result.text
-    assert "synthetic exact experience" not in str(snapshot_dict(list(result.rolling_payloads)))
+    assert any(
+        isinstance(part, Text) and part.text == _WAKE
+        for payload in result.rolling_payloads for part in payload.content
+    )
 
 
 async def test_utility_fallback_gets_its_own_exact_projection_protection(tmp_path, monkeypatch):

@@ -558,90 +558,84 @@ def test_cfg_auto_migrates_legacy_config_without_thresholds(tmp_path: Path) -> N
     assert isinstance(plugin.config, LifeEngineConfig)
 
 
-async def test_heartbeat_system_prompt_keeps_memory_verbatim(tmp_path: Path) -> None:
-    """心跳 Prefix 注入 MEMORY 原文，不替主体过滤 Fading 或编辑说明。"""
-    (tmp_path / "SOUL.md").write_text("SOUL_CONTENT", encoding="utf-8")
-    (tmp_path / "USER.md").write_text("USER_CONTENT", encoding="utf-8")
-    (tmp_path / "TOOL.md").write_text(
-        "\n".join(
-            [
-                "TOOL_CONTENT",
-                "每次心跳必须调用至少一个工具",
-                "先看待办再行动",
-                "禁止连续发呆",
-                "想到就做，现在就是合适的时机",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "EXISTENCE.md").write_text("EXISTENCE_CONTENT", encoding="utf-8")
-    (tmp_path / "MEMORY.md").write_text(
-        "\n".join(
-            [
-                "# 值得记住的事",
-                "",
-                "给编辑者看的说明",
-                "",
-                "### Durable（持久）",
-                "- D1",
-                "",
-                "### Active（活跃）",
-                "- A1",
-                "",
-                "### Fading（待审视）",
-                "- F1",
-            ]
-        ),
-        encoding="utf-8",
-    )
+async def test_heartbeat_system_prompt_uses_only_soul_and_heartbeat_file(
+    tmp_path: Path,
+) -> None:
+    soul = "SOUL_CONTENT"
+    (tmp_path / "SOUL.md").write_text(soul, encoding="utf-8")
+    for name in ("USER.md", "MEMORY.md", "TOOL.md", "EXISTENCE.md"):
+        (tmp_path / name).write_text(f"excluded {name}", encoding="utf-8")
+    guide = tmp_path / "HEARTBEAT.md"
     service = _make_service(tmp_path)
+
+    guide.write_text("FIRST_HEARTBEAT_GUIDE", encoding="utf-8")
+    assert await service._build_heartbeat_system_prompt() == f"{soul}\n\nFIRST_HEARTBEAT_GUIDE"
+    guide.write_text("EDITED_HEARTBEAT_GUIDE", encoding="utf-8")
+    assert await service._build_heartbeat_system_prompt() == f"{soul}\n\nEDITED_HEARTBEAT_GUIDE"
+
+
+async def test_heartbeat_system_prompt_reads_selected_soul_over_local_mirror(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "SOUL.md").write_text("STALE_LOCAL_SOUL", encoding="utf-8")
+    service = _make_service(tmp_path)
+    service._selectable_storage_enabled = True
+    (tmp_path / "HEARTBEAT.md").write_text("WORKSPACE_GUIDE", encoding="utf-8")
+    content = b"AUTHORITY_SOUL"
+    version = SimpleNamespace(
+        version_id="version-soul",
+        document_id="doc-soul",
+        logical_path="life_engine_workspace/SOUL.md",
+        content_bytes=content,
+        content_hash=hashlib.sha256(content).hexdigest(),
+    )
+    service._subject_document_store = SimpleNamespace(
+        get_head=AsyncMock(return_value=SimpleNamespace(
+            declared_owner="elysia",
+            document_id=version.document_id,
+            current_version_id=version.version_id,
+        )),
+        get_version=AsyncMock(return_value=version),
+    )
 
     prompt = await service._build_heartbeat_system_prompt()
 
-    assert "SOUL_CONTENT" in prompt
-    assert "USER_CONTENT" in prompt
-    assert "EXISTENCE_CONTENT" in prompt
-    assert "TOOL_CONTENT" in prompt
-    assert "你是爱莉希雅的内在自我" in prompt
-    assert "每次心跳必须调用至少一个工具" not in prompt
-    assert "先看待办再行动" not in prompt
-    assert "禁止连续发呆" not in prompt
-    assert "想到就做" not in prompt
-    assert "D1" in prompt
-    assert "A1" in prompt
-    assert "F1" in prompt
-    assert "给编辑者看的说明" in prompt
-    assert "<heartbeat_raw_events>" in prompt
+    assert prompt == "AUTHORITY_SOUL\n\nWORKSPACE_GUIDE"
+    service._subject_document_store.get_head.assert_awaited_once_with(version.logical_path)
+    service._subject_document_store.get_version.assert_awaited_once_with(version.version_id)
+
+    version.content_hash = "0" * 64
+    with pytest.raises(RuntimeError, match="SelectedSubjectHeadInvalid: SOUL.md"):
+        await service._build_heartbeat_system_prompt()
 
 
-async def test_heartbeat_system_prompt_strips_retired_tool_names(tmp_path: Path) -> None:
-    """旧 TOOL.md 若仍点名已删工具，不得进入心跳 system prompt。"""
+@pytest.mark.parametrize(
+    ("guide_bytes", "error"),
+    [(None, "HeartbeatPromptUnavailable"), (b"  ", "HeartbeatPromptEmpty"),
+     (bytes([255]), "HeartbeatPromptUnavailable")],
+)
+async def test_heartbeat_system_prompt_rejects_unusable_guide_before_send(
+    tmp_path: Path, guide_bytes: bytes | None, error: str,
+) -> None:
     (tmp_path / "SOUL.md").write_text("SOUL_CONTENT", encoding="utf-8")
-    (tmp_path / "USER.md").write_text("USER_CONTENT", encoding="utf-8")
-    (tmp_path / "MEMORY.md").write_text(
-        "# 值得记住的事\n\n### Durable（持久）\n- D1\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "TOOL.md").write_text(
-        "\n".join(
-            [
-                "安全说明可以保留",
-                "`nucleus_manage_thought_stream` 是潜意识的主要出口。",
-                "`nucleus_reflect_now` 触发反思。",
-                "`nucleus_proactive_query` 只读查看线索。",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    guide = tmp_path / "HEARTBEAT.md"
+    if guide_bytes is not None:
+        guide.write_bytes(guide_bytes)
     service = _make_service(tmp_path)
 
-    prompt = await service._build_heartbeat_system_prompt()
+    with pytest.raises(RuntimeError, match=error):
+        await service._build_heartbeat_system_prompt()
 
-    assert prompt is not None
-    assert "安全说明可以保留" in prompt
-    assert "nucleus_proactive_query" in prompt
-    assert "nucleus_manage_thought_stream" not in prompt
-    assert "nucleus_reflect_now" not in prompt
+
+async def test_heartbeat_system_prompt_fails_without_selected_storage(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "SOUL.md").write_text("STALE_LOCAL_SOUL", encoding="utf-8")
+    service = _make_service(tmp_path)
+    service._selectable_storage_enabled = True
+
+    with pytest.raises(RuntimeError, match="SelectedSubjectStorageNotStarted"):
+        await service._build_heartbeat_system_prompt()
 
 
 @pytest.mark.parametrize("missing_name", ("SOUL.md", "USER.md", "MEMORY.md"))
@@ -1759,6 +1753,7 @@ async def test_automatic_and_manual_heartbeats_are_serialized(
         heartbeat_run_id: str | None = None,
         world_perception: Any = None,
         heartbeat_deadline: float | None = None,
+        raw_cursor_position: int | None = None,
     ) -> HeartbeatModelResult:
         nonlocal active_calls, max_active_calls
         active_calls += 1

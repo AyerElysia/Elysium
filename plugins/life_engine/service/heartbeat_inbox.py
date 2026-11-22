@@ -5,13 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
-from src.kernel.logger import get_logger
-
 from ..storage.event_contracts import LifeEventConsumerCursor, LifeEventStorePort
+from ..storage.runtime_contracts import RuntimeStateRecord, RuntimeStateStorePort
 from .event_bus import LifeEvent
 
 HEARTBEAT_RAW_CONSUMER_ID = "life_engine_heartbeat_raw:v1"
@@ -26,10 +25,6 @@ MAX_PAGE_BYTES = 24_000
 _INBOUND = {"chat.message.received", "direct_message"}
 _CHATTER_TOOLS = {"conscious_activity_tool_call", "conscious_activity_tool_result"}
 _OPPORTUNITY = "opportunity.available"
-_REVISIT_SOURCE = "infrastructure:chat-global-silence-revisit"
-_SILENCE_REVISIT = "chat.silence_revisit.available"
-_RevisitClock = tuple[str, datetime, datetime | None, str]
-_logger = get_logger("life_engine")
 # Allow room for the stable delivery marker and closing line.
 _PAGE_BODY_BUDGET = MAX_PAGE_BYTES - 256
 
@@ -89,12 +84,7 @@ def _candidate(event: LifeEvent) -> bool:
             and event.channel == "life"
             and event.source_instance_id == "infrastructure:opportunity-scheduler"
         )
-    return (
-        event.event_type == _SILENCE_REVISIT
-        and event.source == _REVISIT_SOURCE
-        and event.channel == "proactive"
-        and event.source_instance_id == _REVISIT_SOURCE
-    )
+    return False
 
 
 def _record(
@@ -102,7 +92,6 @@ def _record(
     raw: bytes,
     *,
     reference: bool,
-    last_chat_id: str = "",
 ) -> bytes:
     """Frame the original body separately from inert, length-tagged metadata."""
     header: dict[str, Any] = {
@@ -142,8 +131,6 @@ def _record(
         for key in ("call_id", "tool_name", "tool_success"):
             if key in event.metadata:
                 header[key] = event.metadata[key]
-    if last_chat_id:
-        header["latest_chat_ref"] = f"life-event-occurrence:{last_chat_id}"
     if reference:
         header["content_ref"] = f"life-event-occurrence:{event.occurrence_id}"
         header["read_with"] = "nucleus_read_event"
@@ -163,10 +150,17 @@ class HeartbeatInbox:
     consumer_id = HEARTBEAT_RAW_CONSUMER_ID
 
     def __init__(
-        self, store: LifeEventStorePort, *, silence_enabled: bool = True
+        self, store: LifeEventStorePort, *,
+        personal_candidate: Callable[[LifeEvent], Awaitable[bool]] | None = None,
     ) -> None:
         self._store = store
-        self._silence_enabled = silence_enabled
+        self._personal_candidate = personal_candidate
+
+    async def _eligible(self, event: LifeEvent) -> bool:
+        return _candidate(event) or (
+            self._personal_candidate is not None
+            and await self._personal_candidate(event)
+        )
 
     async def _cursor(self) -> LifeEventConsumerCursor:
         cursor = await self._store.consumer_cursor(HEARTBEAT_RAW_CONSUMER_ID)
@@ -192,20 +186,6 @@ class HeartbeatInbox:
             },
         )
 
-    async def _revisit_clock(self, rows: list[LifeEvent]) -> _RevisitClock | None:
-        if not self._silence_enabled or not any(
-            _candidate(event) and event.event_type == _SILENCE_REVISIT for event in rows
-        ):
-            return None
-        get_clock = getattr(self._store, "chat_global_revisit_clock", None)
-        if not callable(get_clock):
-            return None
-        try:
-            return await get_clock()
-        except Exception:  # noqa: BLE001 - Freshness is optional for delivery.
-            _logger.warning("Silence revisit freshness unavailable")
-            return None
-
     async def has_pending(self) -> bool:
         """Bound look-ahead; a full scanned page can be drained without an LLM."""
         cursor = await self._store.consumer_cursor(HEARTBEAT_RAW_CONSUMER_ID)
@@ -215,17 +195,12 @@ class HeartbeatInbox:
             rows = await self._store.read_since(
                 cursor.position, limit=RECENT_START_ROWS + 1
             )
-        if len(rows) > RECENT_START_ROWS or any(
-            _candidate(event) and event.event_type != _SILENCE_REVISIT for event in rows
-        ):
+        if len(rows) > RECENT_START_ROWS:
             return True
-        revisit_clock = await self._revisit_clock(rows)
-        return revisit_clock is not None and any(
-            _candidate(event)
-            and event.event_type == _SILENCE_REVISIT
-            and event.occurrence_id == revisit_clock[0]
-            for event in rows
-        )
+        for event in rows:
+            if await self._eligible(event):
+                return True
+        return False
 
     async def prepare(self) -> HeartbeatRawPage:
         """Build a bounded envelope without interpreting or rewriting event bodies."""
@@ -238,29 +213,21 @@ class HeartbeatInbox:
         through = cursor.position
         more = len(rows) > SCAN_ROWS
         candidates = rows[:SCAN_ROWS]
-        revisit_clock = await self._revisit_clock(candidates)
 
         for event in candidates:
             position = int(event.sequence)
             if position <= through:
                 raise ValueError("HeartbeatRawLedgerNotOrdered")
-            if not _candidate(event):
+            if not await self._eligible(event):
                 through = position
                 continue
-            last_chat_id = ""
-            if event.event_type == _SILENCE_REVISIT:
-                if revisit_clock is None or revisit_clock[0] != event.occurrence_id:
-                    through = position
-                    continue
-                if revisit_clock[3] in (event.correlation_id, event.causation_id):
-                    last_chat_id = str(revisit_clock[3])
             if not event.occurrence_id:
                 raise ValueError("HeartbeatRawOccurrenceRequired")
             raw = event.content.encode("utf-8")
-            record = _record(event, raw, reference=False, last_chat_id=last_chat_id)
+            record = _record(event, raw, reference=False)
             reference = len(record) > _PAGE_BODY_BUDGET
             if reference:
-                record = _record(event, raw, reference=True, last_chat_id=last_chat_id)
+                record = _record(event, raw, reference=True)
                 if len(record) > _PAGE_BODY_BUDGET:
                     raise ValueError("HeartbeatRawRecordMetadataExceedsBudget")
             if size + len(record) > _PAGE_BODY_BUDGET:
@@ -294,10 +261,10 @@ class HeartbeatInbox:
             delivery_bytes=len(sealed),
         )
 
-    async def commit(self, page: HeartbeatRawPage) -> None:
-        """Advance via CAS after the caller verifies the final model receipt."""
-        if page.cursor is None or page.through_position == page.cursor.position:
-            return
+    @staticmethod
+    def _cursor_write(page: HeartbeatRawPage) -> dict[str, Any]:
+        if page.cursor is None:
+            raise ValueError("HeartbeatRawCursorRequired")
         durable_metadata = {
             key: page.cursor.metadata[key]
             for key in ("recent_start_rows", "recent_start_boundary")
@@ -314,10 +281,38 @@ class HeartbeatInbox:
                 events=len(page.events),
                 references=len(page.reference_only_ids),
             )
+        return {
+            "expected_position": page.cursor.position,
+            "expected_revision": page.cursor.revision,
+            "through_position": page.through_position,
+            "metadata": durable_metadata,
+        }
+
+    async def commit(self, page: HeartbeatRawPage) -> None:
+        """Advance via CAS after the caller verifies the final model receipt."""
+        if page.cursor is None or page.through_position == page.cursor.position:
+            return
         await self._store.commit_consumer_cursor(
-            HEARTBEAT_RAW_CONSUMER_ID,
-            expected_position=page.cursor.position,
-            expected_revision=page.cursor.revision,
-            through_position=page.through_position,
-            metadata=durable_metadata,
+            self.consumer_id, **self._cursor_write(page),
         )
+
+    async def commit_session(
+        self,
+        page: HeartbeatRawPage,
+        *,
+        runtime_store: RuntimeStateStorePort,
+        state_write: dict[str, Any],
+        receipt_writes: tuple[dict[str, Any], ...] = (),
+    ) -> RuntimeStateRecord:
+        """Commit the native session and the verified receipt in one transaction."""
+        from ..storage.runtime_adapters import commit_heartbeat_session_and_cursor
+
+        state, _cursor = await commit_heartbeat_session_and_cursor(
+            runtime_store,
+            self._store,
+            state_write=state_write,
+            consumer_id=self.consumer_id,
+            cursor_write=self._cursor_write(page),
+            receipt_writes=receipt_writes,
+        )
+        return state

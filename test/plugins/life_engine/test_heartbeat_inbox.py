@@ -39,7 +39,6 @@ class _Ledger:
     def __init__(self, events: list[LifeEvent]) -> None:
         self.events = events
         self.cursor = LifeEventConsumerCursor(HEARTBEAT_RAW_CONSUMER_ID, 0, 0, "", {})
-        self.revisit = ("", _TIMESTAMP, None, "")
 
     async def read_tail(self, limit: int) -> list[LifeEvent]:
         return self.events[-limit:]
@@ -74,9 +73,6 @@ class _Ledger:
             metadata=metadata,
         )
         return self.cursor
-
-    async def chat_global_revisit_clock(self) -> tuple[str, datetime, None, str]:
-        return self.revisit
 
 
 def _event(position: int, kind: str, body: str = "") -> LifeEvent:
@@ -232,26 +228,26 @@ async def test_initial_recent_scope_and_empty_pages_do_not_call_for_history() ->
     assert not await inbox.has_pending()
 
 
-async def test_only_current_enabled_revisit_is_pending() -> None:
+async def test_personal_event_requires_current_heartbeat_delivery() -> None:
     ledger = _Ledger(
         [
-            replace(_event(1, _REVISIT, "old"), correlation_id="occ:chat"),
-            replace(_event(2, _REVISIT, "new"), correlation_id="occ:chat"),
+            _event(1, _REVISIT, "for chatter"),
+            _event(2, "appointment.due", "expired appointment"),
+            _event(3, "appointment.due", "current appointment"),
         ]
     )
-    inbox = HeartbeatInbox(ledger)
-    assert not await inbox.has_pending()
-    assert not (await inbox.prepare()).content
-    ledger.revisit = ("occ:2", _TIMESTAMP, None, "occ:chat")
+    ordinary_inbox = HeartbeatInbox(ledger)
+    assert not await ordinary_inbox.has_pending()
+    assert not (await ordinary_inbox.prepare()).content
+
+    async def current(event: LifeEvent) -> bool:
+        return event.occurrence_id == "occ:3"
+
+    inbox = HeartbeatInbox(ledger, personal_candidate=current)
     assert await inbox.has_pending()
     page = await inbox.prepare()
-    assert page.selected_event_ids == ["occ:2"]
-    header, body = _frames(page)[0]
-    assert header["latest_chat_ref"] == "life-event-occurrence:occ:chat"
-    assert body == b"new"
-    disabled = HeartbeatInbox(ledger, silence_enabled=False)
-    assert not await disabled.has_pending()
-    assert not (await disabled.prepare()).content
+    assert page.selected_event_ids == ["occ:3"]
+    assert _frames(page)[0][1] == b"current appointment"
 
 
 def test_unrelated_text_does_not_claim_delivery_identity() -> None:

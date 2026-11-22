@@ -18,6 +18,8 @@ from .event_bus import (
     legacy_event_from_life_event,
 )
 
+from .silence_revisit import SILENCE_REVISIT_EVENT
+
 SUBCONSCIOUS_INGEST_CONSUMER_ID = "life_engine_subconscious_ingest:v1"
 SUBCONSCIOUS_INGEST_BATCH_LIMIT = 200
 _DELIVERY_WORKSET_TYPES = frozenset(
@@ -105,6 +107,8 @@ def classify_life_event_for_workset(event: LifeEvent) -> str:
         return "synthetic_delivery"
     if event_type == "opportunity.available":
         return "opportunity_availability"
+    if event_type == SILENCE_REVISIT_EVENT:
+        return "silence_revisit"
     return "advance"
 
 
@@ -156,6 +160,11 @@ def reconstruct_workset_event(
     if decision == "opportunity_availability":
         # Typed infrastructure fact, not a subject thought or automatic choice.
         return synthetic_delivery_event(event, sequence=next_sequence())
+    if decision == "silence_revisit":
+        return replace(
+            synthetic_delivery_event(event, sequence=next_sequence()),
+            event_type=EventType.SYSTEM_OPPORTUNITY,
+        )
     reconstructed = legacy_event_from_life_event(event)
     if reconstructed is None:
         return None

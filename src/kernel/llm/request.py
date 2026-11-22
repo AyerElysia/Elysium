@@ -559,7 +559,8 @@ class LLMRequest:
         return effective_budget
 
     def _maybe_trim_payloads_for_model(
-        self, payloads: list[LLMPayload], model: ModelEntry
+        self, payloads: list[LLMPayload], model: ModelEntry, *,
+        wire_suffix: LLMPayload | None = None,
     ) -> list[LLMPayload]:
         """
         根据模型的上下文触发阈值，裁剪/压缩 payloads 以适应当前模型。
@@ -580,8 +581,10 @@ class LLMRequest:
         try:
             # 未达到触发阈值时不做任何历史裁剪，保持长生命周期上下文完整。
             if (
-                count_payload_tokens(payloads, model_identifier=model_identifier)
-                <= budget
+                count_payload_tokens(
+                    [*payloads, wire_suffix] if wire_suffix is not None else payloads,
+                    model_identifier=model_identifier,
+                ) <= budget
             ):
                 return payloads
         except RuntimeError:
@@ -592,7 +595,10 @@ class LLMRequest:
             计算给定 payloads 的 token 数量。
             """
             try:
-                return count_payload_tokens(items, model_identifier=model_identifier)
+                return count_payload_tokens(
+                    [*items, wire_suffix] if wire_suffix is not None else items,
+                    model_identifier=model_identifier,
+                )
             except RuntimeError:
                 return 0
 
@@ -603,7 +609,8 @@ class LLMRequest:
         )
 
     async def send(
-        self, auto_append_response: bool = True, *, stream: bool = True
+        self, auto_append_response: bool = True, *, stream: bool = True,
+        tail_user_text: str = "",
     ) -> LLMResponse:
         """
         发送请求并返回响应。
@@ -615,6 +622,7 @@ class LLMRequest:
             LLMResponse: 包含响应消息和工具调用信息的对象。
         """
         model_set = _validate_model_set(self.model_set)
+        wire_suffix = LLMPayload(ROLE.USER, Text(tail_user_text)) if tail_user_text else None
         request_id = new_trajectory_id("req")
         trace_id = _safe_related_id(self, "trace_id") or request_id
         stream_id = _safe_related_id(self, "stream_id")
@@ -793,7 +801,13 @@ class LLMRequest:
 
             # 根据当前模型的上下文限制和保留策略，裁剪 payloads 以适应当前模型
             # 注意：裁剪结果仅用于本次请求，不回写 self.payloads，避免重试时基于已裁剪的结果再裁剪
-            trimmed_payloads = self._maybe_trim_payloads_for_model(payloads, model)
+            if wire_suffix is None:
+                trimmed_payloads = self._maybe_trim_payloads_for_model(payloads, model)
+            else:
+                trimmed_payloads = [
+                    *self._maybe_trim_payloads_for_model(payloads, model, wire_suffix=wire_suffix),
+                    wire_suffix,
+                ]
 
             # 严格上下文校验：不允许带着不完整/不合法的 tool 链路发起请求。
             # 该错误属于“本地逻辑错误”，不应进入重试链。
@@ -961,6 +975,10 @@ class LLMRequest:
                     if _state.get("recorded"):
                         return
                     _state["recorded"] = True
+                    if stream_error is None:
+                        response_obj.final_request_id = request_id
+                        response_obj.final_attempt_id = _attempt_id
+                        response_obj.final_completed_at = utc_timestamp()
                     record_attempt(
                         attempt_id=_attempt_id,
                         parent_attempt_id=_parent_attempt_id,

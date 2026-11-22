@@ -4832,3 +4832,130 @@ async def test_inject_delta_unreads_handles_tool_result_tail(monkeypatch) -> Non
     assert ROLE.USER in after  # 新消息
 
     LifeChatter.reset_global_runtime()
+
+
+async def test_personal_opportunity_exact_delivery_stays_in_active_chatter_only() -> None:
+    from unittest.mock import AsyncMock
+
+    from src.kernel.llm.context_delivery import (
+        ContextDeliveryExpectation,
+        build_effective_context_receipts,
+    )
+
+    chatter = LifeChatter.__new__(LifeChatter)
+    opportunity = Message(
+        message_id="internal-wake",
+        stream_id="origin",
+        sender_id="life_engine_personal_opportunity",
+        content="synthetic appointment body",
+        is_personal_opportunity_trigger=True,
+        personal_opportunity_occurrence_id="appointment:fresh",
+        personal_opportunity_kind="appointment",
+    )
+    ordinary = Message(message_id="true-ingress", stream_id="origin", content="real input")
+    both = [ordinary, opportunity]
+    stream = SimpleNamespace(
+        stream_id="origin", context=SimpleNamespace(unread_messages=both)
+    )
+    current = AsyncMock(side_effect=lambda _id, *, stream_id, already_delivered: already_delivered)
+    service = SimpleNamespace(personal_opportunity_current=current)
+    assert not chatter._should_force_reply_for_unread_batch([opportunity])
+    assert await chatter._filter_personal_opportunity_unreads(
+        both, stream, service, seen={"appointment:fresh"},
+    ) == both
+    current.assert_awaited_once_with(
+        "appointment:fresh", stream_id="origin", already_delivered=True,
+    )
+
+    registered = {}
+
+    def register(delivery_id, expected_text, *, marker):
+        registered[delivery_id] = ContextDeliveryExpectation.create(
+            delivery_id, expected_text, marker=marker,
+        )
+
+    payload = LLMPayload(ROLE.USER, [Text("real input"), *chatter._personal_opportunity_parts(both)])
+    response = SimpleNamespace(payloads=[payload], register_context_delivery=register)
+    chatter._register_personal_opportunity_deliveries(response, {"appointment:fresh"})
+    receipt = build_effective_context_receipts(registered, response.payloads)["appointment:fresh"]
+    assert receipt.exact_present
+    rolled = chatter._without_internal_wake_envelopes(response.payloads)
+    assert [part.text for part in rolled[0].content] == ["real input"]
+    assert await chatter._filter_personal_opportunity_unreads(both, stream, service) == [ordinary]
+    assert stream.context.unread_messages == [ordinary]
+
+
+async def test_life_chatter_revisit_orders_speech_before_explicit_delay(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    LifeChatter.reset_global_runtime()
+    message = Message(
+        message_id="internal-wake",
+        stream_id="origin",
+        sender_id="life_engine_personal_opportunity",
+        content="synthetic revisit body",
+        is_personal_opportunity_trigger=True,
+        personal_opportunity_occurrence_id="revisit:fresh",
+        personal_opportunity_kind="revisit",
+    )
+    speech = ToolCall("send", "action-life_send_text", {"content": "原生工具发言"})
+    delay = ToolCall("delay", "action-life_pass_and_wait", {"reason": "明早继续", "delay": 5})
+
+    class FakeResponse:
+        def __init__(self):
+            self.payloads = [LLMPayload(ROLE.ASSISTANT, [delay, speech])]
+            self.call_list = [delay, speech]  # The action must happen before setting a delay.
+            self.message = ""
+
+        def add_payload(self, payload):
+            self.payloads.append(payload)
+
+    response = FakeResponse()
+    rt = _WorkflowRuntime(
+        response=response,
+        phase=_Phase.TOOL_EXEC,
+        history_merged=True,
+        unreads=[message],
+        cross_round_seen_signatures=set(),
+        unread_msgs_to_flush=[],
+        active_stream_id="origin",
+        seen_personal_opportunities={"revisit:fresh"},
+    )
+    LifeChatter._GLOBAL_RUNTIME = rt
+    LifeChatter._GLOBAL_USABLE_MAP = {}
+    chatter = LifeChatter.__new__(LifeChatter)
+    chatter.plugin = SimpleNamespace(config=None)
+    chatter.stream_id = "origin"
+    actions = []
+
+    async def run_tool(call, *_args, **_kwargs):
+        if isinstance(call, list):
+            call = call[0]
+        actions.append(call.id)
+        response.add_payload(LLMPayload(ROLE.TOOL_RESULT, ToolResult(
+            value="fixture-delivered", call_id=call.id, name=call.name,
+        )))
+        return (True, True)
+
+    async def decide(occurrence_id, *, delay_minutes, action_id, reason):
+        actions.append(action_id)
+        assert occurrence_id == "revisit:fresh"
+        assert (delay_minutes, reason) == (5, "明早继续")
+        return True
+
+    service = SimpleNamespace(
+        personal_opportunity_current=AsyncMock(return_value=True),
+        _revisit_store=SimpleNamespace(decide=decide),
+    )
+    monkeypatch.setattr(chatter, "fetch_unreads", AsyncMock(return_value=("", [])))
+    monkeypatch.setattr(chatter, "run_tool_call", run_tool)
+    monkeypatch.setattr(chatter, "_save_rolling_context_snapshot", _skip_snapshot_save)
+    try:
+        result = await chatter._drive_global_runtime_until_yield(
+            SimpleNamespace(stream_id="origin"), service,
+        )
+        assert isinstance(result, Wait)
+        assert actions == ["send", "delay"]
+        assert rt.phase == _Phase.WAIT_USER
+    finally:
+        LifeChatter.reset_global_runtime()

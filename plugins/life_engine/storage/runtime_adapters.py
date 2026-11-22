@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kernel.storage import canonical_json
 
+from ._write_base import run_write_attempts
 from .contracts import StorageBackendRuntime
 from .models import BackendKind
 from .runtime_contracts import (
@@ -23,6 +25,10 @@ from .runtime_contracts import (
     RuntimeStateRecord,
 )
 from .writer_claims import SingletonWriterClaim
+
+if TYPE_CHECKING:
+    from .event_adapters import SQLLifeEventStore
+    from .event_contracts import LifeEventConsumerCursor
 
 _MAX_NAMESPACE_CHARS = 128
 _MAX_STATE_KEY_CHARS = 255
@@ -184,6 +190,33 @@ class SQLRuntimeStateStore:
         payload: dict[str, Any],
         writer_claim: SingletonWriterClaim | None = None,
     ) -> RuntimeStateRecord:
+        operation = self._state_write(
+            namespace=namespace,
+            state_key=state_key,
+            expected_revision=expected_revision,
+            schema_version=schema_version,
+            payload=payload,
+            writer_claim=writer_claim,
+        )
+
+        async def attempt() -> RuntimeStateRecord:
+            async with self.runtime.unit_of_work(writer_claim=writer_claim) as uow:
+                return await operation(uow.session)
+
+        return await run_write_attempts(
+            attempt, exhaustion_message="bounded runtime state write retry exhausted",
+        )
+
+    def _state_write(
+        self,
+        *,
+        namespace: str,
+        state_key: str,
+        expected_revision: int,
+        schema_version: int,
+        payload: dict[str, Any],
+        writer_claim: SingletonWriterClaim | None = None,
+    ) -> Callable[[AsyncSession], Awaitable[RuntimeStateRecord]]:
         namespace = _identity(
             namespace,
             field="namespace",
@@ -205,8 +238,8 @@ class SQLRuntimeStateStore:
         claim_store = self.runtime._singleton_writer_claims
         if claim_store is None:
             raise RuntimeError("RuntimeSingletonWriterClaimStoreNotAttached")
-        async with self.runtime.unit_of_work(writer_claim=writer_claim) as uow:
-            session = uow.session
+
+        async def operation(session: AsyncSession) -> RuntimeStateRecord:
             if writer_claim is not None and (
                 writer_claim.namespace != namespace
                 or writer_claim.state_key != state_key
@@ -251,18 +284,31 @@ class SQLRuntimeStateStore:
                 "updated_at": self._bind_time(now),
             }
             if row is None:
-                await session.execute(
-                    text(
-                        """INSERT INTO runtime_states (
-                            namespace, state_key, revision, schema_version,
-                            payload_json, payload_sha256, updated_at
-                        ) VALUES (
-                            :namespace, :state_key, :revision, :schema_version,
-                            :payload_json, :payload_sha256, :updated_at
-                        )"""
-                    ),
-                    parameters,
-                )
+                duplicate_key = f"RuntimeStateConcurrentCreate:{namespace}:{state_key}"
+                insert = """INSERT INTO runtime_states (
+                    namespace, state_key, revision, schema_version,
+                    payload_json, payload_sha256, updated_at
+                ) VALUES (
+                    :namespace, :state_key, :revision, :schema_version,
+                    :payload_json, :payload_sha256, :updated_at
+                )"""
+                if self.backend == BackendKind.LOCAL:
+                    insert += " ON CONFLICT (namespace, state_key) DO NOTHING"
+                try:
+                    result = await session.execute(text(insert), parameters)
+                except IntegrityError as exc:
+                    args = getattr(exc.orig, "args", ())
+                    if (
+                        self.backend == BackendKind.MYSQL
+                        and len(args) >= 2
+                        and args[0] == 1062
+                    ):
+                        key = str(args[1]).rsplit(" for key ", 1)[-1].strip("'")
+                        if key.lower() in {"primary", "runtime_states.primary"}:
+                            raise RuntimeStateConflict(duplicate_key) from None
+                    raise
+                if result.rowcount != 1:
+                    raise RuntimeStateConflict(duplicate_key)
             else:
                 result = await session.execute(
                     text(
@@ -283,15 +329,17 @@ class SQLRuntimeStateStore:
                     )
             if writer_claim is not None:
                 await self.runtime.clear_singleton_writer_write(session)
-        return RuntimeStateRecord(
-            namespace=namespace,
-            state_key=state_key,
-            revision=revision,
-            schema_version=schema_version,
-            payload=dict(payload),
-            payload_sha256=payload_sha256,
-            updated_at=now.isoformat(),
-        )
+            return RuntimeStateRecord(
+                namespace=namespace,
+                state_key=state_key,
+                revision=revision,
+                schema_version=schema_version,
+                payload=dict(payload),
+                payload_sha256=payload_sha256,
+                updated_at=now.isoformat(),
+            )
+
+        return operation
 
     async def append_event(
         self,
@@ -444,6 +492,38 @@ class SQLRuntimeStateStore:
         }
 
 
+async def commit_heartbeat_session_and_cursor(
+    runtime_store: SQLRuntimeStateStore,
+    event_store: SQLLifeEventStore,
+    *,
+    state_write: dict[str, Any],
+    consumer_id: str,
+    cursor_write: dict[str, Any],
+    receipt_writes: tuple[dict[str, Any], ...] = (),
+) -> tuple[RuntimeStateRecord, LifeEventConsumerCursor]:
+    """Commit one exact session, cursor, and optional delivery receipts together."""
+
+    runtime = runtime_store.runtime
+    if runtime is not event_store.runtime:
+        raise ValueError("heartbeat session and cursor require one storage runtime")
+    stage_state = runtime_store._state_write(**state_write)
+    stage_cursor = event_store._consumer_cursor_write(consumer_id, **cursor_write)
+    stage_receipts = [runtime_store._state_write(**write) for write in receipt_writes]
+    writer_claim = state_write.get("writer_claim")
+
+    async def attempt() -> tuple[RuntimeStateRecord, LifeEventConsumerCursor]:
+        async with runtime.unit_of_work(writer_claim=writer_claim) as uow:
+            state = await stage_state(uow.session)
+            cursor = await stage_cursor(uow.session)
+            for stage_receipt in stage_receipts:
+                await stage_receipt(uow.session)
+        return state, cursor
+
+    return await run_write_attempts(
+        attempt, exhaustion_message="bounded heartbeat session commit retry exhausted",
+    )
+
+
 class LocalRuntimeStateStore(SQLRuntimeStateStore):
     """SQLite implementation for explicit local mode and contract tests."""
 
@@ -456,4 +536,5 @@ __all__ = [
     "LocalRuntimeStateStore",
     "MySQLRuntimeStateStore",
     "SQLRuntimeStateStore",
+    "commit_heartbeat_session_and_cursor",
 ]

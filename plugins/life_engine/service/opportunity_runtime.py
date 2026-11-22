@@ -11,6 +11,8 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+from src.kernel.logger import get_logger
+
 from ..opportunity.catalog import CapabilityCatalog
 from ..opportunity.native_dispatch import (
     NativeCapabilityDispatch,
@@ -24,6 +26,7 @@ from ..storage.opportunity_contracts import (
 )
 from ..storage.opportunity_factory import open_opportunity_stores
 from ..storage.writer_claims import SingletonWriterClaimConflict
+from .personal_opportunities import PersonalOpportunities
 
 
 async def attach_opportunity_runtime(service: Any) -> OpportunityRuntime:
@@ -74,12 +77,20 @@ async def attach_opportunity_runtime(service: Any) -> OpportunityRuntime:
         if not await service._validate_learning_decision_actor(actor):
             raise PermissionError("OpportunityActiveActorRequired")
 
+    ledger = service._get_life_event_store()
+    personal = PersonalOpportunities(service)
+    service._personal_opportunities = personal
+    if claim is not None:
+        get_logger("life_engine").info(
+            "主动机会已接入现有调度器：主意识回望、预约、在意点"
+        )
     runtime = OpportunityRuntime(
         stores,
         catalog,
         registry,
         check_actor=check_actor,
-        publish_event=service._get_life_event_store().append,
+        publish_event=ledger.append,
+        observe_personal_opportunities=personal.poll if claim is not None else None,
         wake=service._opportunity_wake_event.set,
         lifecycle=service._apply_opportunity_capability_state,
     )

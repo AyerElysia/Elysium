@@ -36,6 +36,17 @@ from .models import BackendKind
 from ._write_base import MAX_WRITE_ATTEMPTS, run_write_attempts
 
 _T = TypeVar("_T")
+_CHAT_GLOBAL_SILENCE_KEY = "chat-global-silence-revisit-v2"
+
+
+def _is_chat_global_inbound(event: LifeEvent) -> bool:
+    return (
+        event.event_id.startswith("chat_")
+        and event.channel == "chat"
+        and event.event_type == "chat.message.received"
+        and event.source_instance_id == "chat_global"
+        and bool(str(event.stream_id or "").strip())
+    )
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -288,6 +299,8 @@ class SQLLifeEventStore:
         events = deepcopy(events)
 
         async def operation(session: AsyncSession) -> list[LifeEvent]:
+            if any(_is_chat_global_inbound(event) for event in events):
+                await self.lock_chat_global_silence(session)
             database_now = await self._database_now(session)
             return [
                 await self._append_one(
@@ -630,22 +643,91 @@ class SQLLifeEventStore:
             )
         return [self._decode_event(row) for row in rows]
 
-    async def get_by_occurrence_id(self, occurrence_id: str) -> LifeEvent | None:
+    async def lock_chat_global_silence(self, session: AsyncSession) -> str:
+        """Serialize genuine inbound events and revisit transitions in this transaction."""
+        params = {
+            "key": _CHAT_GLOBAL_SILENCE_KEY,
+            "updated_at": self._bind_time(await self._database_now(session)),
+        }
+        if self.backend == BackendKind.MYSQL:
+            sql = (
+                "INSERT INTO raw_event_ledger_meta (meta_key, meta_value, updated_at) "
+                "VALUES (:key, '', :updated_at) ON DUPLICATE KEY UPDATE meta_key = meta_key"
+            )
+        else:
+            sql = (
+                "INSERT OR IGNORE INTO raw_event_ledger_meta (meta_key, meta_value, updated_at) "
+                "VALUES (:key, '', :updated_at)"
+            )
+        await session.execute(text(sql), params)
+        value = await session.scalar(
+            text(
+                "SELECT meta_value FROM raw_event_ledger_meta WHERE meta_key = :key"
+                + self._for_update
+            ),
+            {"key": _CHAT_GLOBAL_SILENCE_KEY},
+        )
+        if value is None:
+            raise RuntimeError("ChatGlobalSilenceStateMissing")
+        return str(value)
+
+    async def advance_chat_global_silence(
+        self, session: AsyncSession, *, occurrence_id: str, at: datetime
+    ) -> None:
+        """Point the locked silence head at a Life Event in the same transaction."""
+        await session.execute(
+            text(
+                "UPDATE raw_event_ledger_meta SET meta_value = :id, updated_at = :at "
+                "WHERE meta_key = :key"
+            ),
+            {"key": _CHAT_GLOBAL_SILENCE_KEY, "id": occurrence_id, "at": self._bind_time(at)},
+        )
+
+    async def latest_chat_global_inbound(
+        self, session: AsyncSession | None = None,
+    ) -> LifeEvent | None:
+        """Read the latest canonical inbound with a real main-session stream."""
+        if session is None:
+            async with self.runtime.unit_of_work() as uow:
+                return await self.latest_chat_global_inbound(uow.session)
+
+        def extract(path: str) -> str:
+            expr = f"JSON_EXTRACT(payload_json, '{path}')"
+            return f"JSON_UNQUOTE({expr})" if self.backend == BackendKind.MYSQL else expr
+
+        statement = f"""
+            SELECT ingest_position, occurrence_id, source_sequence, recorded_at,
+                payload_json, payload_hash
+            FROM raw_life_events
+            WHERE source_event_id >= :chat_prefix AND source_event_id < :chat_prefix_end
+                AND {extract("$.source_instance_id")} = 'chat_global'
+                AND {extract("$.channel")} = 'chat'
+                AND {extract("$.event_type")} = 'chat.message.received'
+                AND COALESCE({extract("$.stream_id")}, '') <> ''
+            ORDER BY ingest_position DESC LIMIT 1
+        """
+        row = (
+            await session.execute(
+                text(statement),
+                {"chat_prefix": "chat_", "chat_prefix_end": "chat`"},
+            )
+        ).mappings().first()
+        return self._decode_event(row) if row is not None else None
+
+    async def get_by_occurrence_id(
+        self, occurrence_id: str, *, session: AsyncSession | None = None,
+    ) -> LifeEvent | None:
         """Read an immutable source occurrence directly."""
 
-        async with self.runtime.unit_of_work() as uow:
-            row = (
-                (
-                    await uow.session.execute(
-                        text(
-                            "SELECT * FROM raw_life_events WHERE occurrence_id = :identity"
-                        ),
-                        {"identity": str(occurrence_id)},
-                    )
-                )
-                .mappings()
-                .one_or_none()
+        if session is None:
+            async with self.runtime.unit_of_work() as uow:
+                return await self.get_by_occurrence_id(occurrence_id, session=uow.session)
+        row = (
+            await session.execute(
+                text("SELECT * FROM raw_life_events WHERE occurrence_id = :identity"),
+                {"identity": str(occurrence_id)},
             )
+        ).mappings().one_or_none()
         return self._decode_event(row) if row is not None else None
 
     async def occurrence_digest(self, occurrence_id: str) -> LifeEventDigest | None:
@@ -847,6 +929,26 @@ class SQLLifeEventStore:
     ) -> LifeEventConsumerCursor:
         """Advance a cursor with position+revision CAS and ledger bounds."""
 
+        operation = self._consumer_cursor_write(
+            consumer_id,
+            expected_position=expected_position,
+            expected_revision=expected_revision,
+            through_position=through_position,
+            metadata=metadata,
+        )
+        return await self._write(operation)
+
+    def _consumer_cursor_write(
+        self,
+        consumer_id: str,
+        *,
+        expected_position: int,
+        expected_revision: int,
+        through_position: int,
+        metadata: dict[str, Any] | None = None,
+    ) -> Callable[[AsyncSession], Awaitable[LifeEventConsumerCursor]]:
+        """Advance a cursor with position+revision CAS and ledger bounds."""
+
         identity = str(consumer_id).strip()
         if not identity:
             raise ValueError("consumer_id must not be empty")
@@ -956,7 +1058,7 @@ class SQLLifeEventStore:
                 metadata=dict(metadata or {}),
             )
 
-        return await self._write(operation)
+        return operation
 
     async def commit_consumer_offset(
         self,
