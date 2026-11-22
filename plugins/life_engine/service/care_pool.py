@@ -21,6 +21,7 @@ from .event_bus import LifeEvent, LifeEventChannel, LifeEventPriority
 from .personal_opportunities import DELIVERY_NAMESPACE
 
 CARE_EMERGENCE_EVENT = "chat.care_emergence.available"
+CARE_CAPACITY_REVIEW_EVENT = "chat.care_capacity_review.available"
 CARE_EMERGENCE_SOURCE = "infrastructure:chat-global-care-pool"
 CARE_POOL_SUFFIX_OPEN = "<care-point-pool>"
 CARE_POOL_SUFFIX_CLOSE = "</care-point-pool>"
@@ -37,6 +38,14 @@ _ITEM_HISTORY_PREFIX = "care-pool:item:"
 
 class CarePoolOperationConflict(RuntimeError):
     """The same tool-call identity was bound to another mutation."""
+
+
+class CarePoolCapacityReviewQueueFull(CarePoolOperationConflict):
+    """Accept another candidate after deciding on a waiting one."""
+
+
+class CarePoolCapacityDecisionRequiresReason(ValueError):
+    """A capacity choice must include the actor's reason."""
 
 
 class CareItemUnavailable(LookupError):
@@ -141,12 +150,14 @@ class _State:
     items: tuple[_Item, ...]
     quiet: _QuietInterval | None
     renewals: tuple[_Renewal, ...] = ()
+    pending: tuple[_Item, ...] = ()
 
     def payload(self) -> dict[str, Any]:
         return {
             "items": [asdict(item) for item in self.items],
             "quiet": asdict(self.quiet) if self.quiet else None,
             "renewals": [asdict(renewal) for renewal in self.renewals],
+            "pending": [asdict(item) for item in self.pending],
         }
 
 
@@ -155,7 +166,18 @@ class _Change:
     item: _Item
     previous: _Item | None
     items: tuple[_Item, ...]
-    evicted: tuple[str, ...]
+    pending: tuple[_Item, ...]
+    promoted: tuple[_Item, ...]
+
+
+def is_care_capacity_review(event: LifeEvent) -> bool:
+    """Recognize a capacity decision request from the pool scheduler."""
+    return (
+        event.event_type == CARE_CAPACITY_REVIEW_EVENT
+        and event.source == CARE_EMERGENCE_SOURCE
+        and event.source_instance_id == CARE_EMERGENCE_SOURCE
+        and event.channel == LifeEventChannel.PROACTIVE.value
+    )
 
 
 def is_care_emergence(event: LifeEvent) -> bool:
@@ -225,12 +247,89 @@ class CarePool:
                 quiet["selection"] = _Item(**selection) if selection else None
                 quiet = _QuietInterval(**quiet)
             renewals = tuple(_Renewal(**item) for item in record.payload.get("renewals", []))
-            return _State(record.revision, items, quiet, renewals)
+            pending = tuple(_Item(**item) for item in record.payload.get("pending", []))
+            return _State(record.revision, items, quiet, renewals, pending)
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeStateCorrupt("CarePoolStateInvalid") from exc
 
-    def _visible(self, state: _State) -> tuple[_Item, ...]:
-        return state.items[-self._capacity :]
+    def _admit(
+        self, items: tuple[_Item, ...], pending: tuple[_Item, ...],
+    ) -> tuple[tuple[_Item, ...], tuple[_Item, ...], tuple[_Item, ...]]:
+        free_slots = max(0, self._capacity - len(items))
+        promoted = pending[:free_slots]
+        return (*items, *promoted), pending[free_slots:], promoted
+
+    def _capacity_event(self, state: _State) -> LifeEvent | None:
+        if len(state.items) < self._capacity or (
+            len(state.items) == self._capacity and not state.pending
+        ):
+            return None
+        candidate = state.pending[0] if state.pending else None
+        if candidate is not None and len(state.items) == self._capacity:
+            identity = [self._capacity, candidate.item_id, candidate.version]
+            occurred_at = candidate.changed_at
+        else:
+            # A capacity decrease can leave several retained items over the
+            # new limit. The next explicit removal may require another review.
+            identity = [self._capacity, [(item.item_id, item.version) for item in state.items]]
+            occurred_at = max(item.changed_at for item in state.items)
+        occurrence = f"care-pool:capacity-review:{_digest(_json(identity))}"
+        return LifeEvent(
+            event_id=occurrence,
+            occurrence_id=occurrence,
+            sequence=0,
+            timestamp=occurred_at,
+            source=CARE_EMERGENCE_SOURCE,
+            source_instance_id=CARE_EMERGENCE_SOURCE,
+            channel=LifeEventChannel.PROACTIVE.value,
+            event_type=CARE_CAPACITY_REVIEW_EVENT,
+            priority=int(LifeEventPriority.NORMAL),
+            content=(
+                "在意点池需要一次容量选择。请查看末尾在意点池内已保留的条目和当前候选，"
+                "明确选择一条放下。用 nucleus_care_pool 的 remove 提交选中条目的 ID、"
+                "它当前的版本和你选择的理由。未作选择时会保留这些条目。"
+            ),
+        )
+
+    async def capacity_review(self) -> LifeEvent | None:
+        """Return the unresolved review, filling available slots after a capacity increase."""
+        for _ in range(_RETRIES):
+            state = await self._load()
+            items, pending, promoted = self._admit(state.items, state.pending)
+            if not promoted:
+                return self._capacity_event(state)
+            state = replace(state, items=items, pending=pending)
+            try:
+                await self._store.put_state(**self._state_write(state))
+            except RuntimeStateConflict:
+                continue
+            return self._capacity_event(state)
+        raise RuntimeStateConflict("CarePoolCapacityReviewConflict")
+
+    async def current_capacity_review(self, event: LifeEvent) -> bool:
+        current = self._capacity_event(await self._load())
+        return bool(
+            is_care_capacity_review(event)
+            and current is not None
+            and event.occurrence_id == current.occurrence_id
+            and event.content == current.content
+        )
+
+    def _pool_view(self, state: _State) -> dict[str, Any]:
+        view: dict[str, Any] = {
+            "capacity": self._capacity,
+            "items": [item.view() for item in state.items],
+        }
+        if (review := self._capacity_event(state)) is not None:
+            view["capacity_review"] = {
+                "review_id": review.occurrence_id,
+                "candidate": (
+                    state.pending[0].view()
+                    if state.pending and len(state.items) == self._capacity else None
+                ),
+                "pending_count": len(state.pending),
+            }
+        return view
 
     @staticmethod
     def _state_write(state: _State) -> dict[str, Any]:
@@ -311,11 +410,7 @@ class CarePool:
 
         _text(actor, maximum=512, required=True)
         if action == "list":
-            state = await self._load()
-            return {
-                "capacity": self._capacity,
-                "items": [item.view() for item in self._visible(state)],
-            }
+            return self._pool_view(await self._load())
         if action not in {"add", "update", "remove", "reintroduce"}:
             raise ValueError("CarePoolActionUnknown")
         _text(operation_id, maximum=512, required=True)
@@ -373,6 +468,11 @@ class CarePool:
             ) is not None:
                 return self._replay(prior, fingerprint)
             state = await self._load()
+            if (
+                action == "remove" and "reason" not in updates
+                and self._capacity_event(state) is not None
+            ):
+                raise CarePoolCapacityDecisionRequiresReason("CarePoolCapacityDecisionRequiresReason")
             try:
                 change = await self._change(
                     state,
@@ -393,9 +493,13 @@ class CarePool:
             receipt: dict[str, Any] = {
                 "action": action,
                 "item": change.item.view(),
-                "evicted_item_ids": list(change.evicted),
+                "evicted_item_ids": [],
                 "mutation_occurrence_id": occurrence,
             }
+            if change.item in change.pending:
+                receipt["status"] = "pending_capacity_review"
+            if change.promoted:
+                receipt["promoted_item_ids"] = [item.item_id for item in change.promoted]
             event = LifeEvent(
                 event_id=f"{_ITEM_HISTORY_PREFIX}{item_id}:{operation}",
                 occurrence_id=occurrence,
@@ -420,7 +524,8 @@ class CarePool:
                 visible_ids = {item.item_id for item in change.items}
                 renewals = tuple(r for r in state.renewals if r.item_id in visible_ids)
                 await self._commit_change(
-                    replace(state, items=change.items, renewals=renewals), event,
+                    replace(state, items=change.items, renewals=renewals, pending=change.pending),
+                    event,
                 )
             except (RuntimeStateConflict, LifeEventOccurrenceConflict):
                 continue
@@ -471,7 +576,7 @@ class CarePool:
             if (prior := await self._events.get_by_occurrence_id(occurrence)) is not None:
                 return self._replay(prior, fingerprint, kind=CARE_POOL_RENEWAL_EVENT)
             state = await self._load()
-            if not any(item.item_id == item_id for item in self._visible(state)):
+            if not any(item.item_id == item_id for item in state.items):
                 raise CareItemUnavailable("CareItemUnavailable")
 
             active: list[_Renewal] = []
@@ -541,8 +646,11 @@ class CarePool:
         updates: dict[str, str],
         expected_version: int,
     ) -> _Change:
-        visible = self._visible(state)
-        previous = next((item for item in visible if item.item_id == item_id), None)
+        items = state.items
+        pending = state.pending
+        previous = next(
+            (item for item in (*items, *pending) if item.item_id == item_id), None,
+        )
         if action == "add":
             item = _Item(
                 item_id,
@@ -571,17 +679,19 @@ class CarePool:
                 **updates,
             )
         if action == "update":
-            items = tuple(item if old.item_id == item_id else old for old in visible)
+            items = tuple(item if old.item_id == item_id else old for old in items)
+            pending = tuple(item if old.item_id == item_id else old for old in pending)
         elif action == "remove":
-            items = tuple(old for old in visible if old.item_id != item_id)
+            items = tuple(old for old in items if old.item_id != item_id)
+            pending = tuple(old for old in pending if old.item_id != item_id)
         else:
-            items = (*visible, item)
-        return _Change(
-            item,
-            previous,
-            items[-self._capacity :],
-            tuple(old.item_id for old in items[: -self._capacity]),
-        )
+            pending = (*pending, item)
+        items, pending, promoted = self._admit(items, pending)
+        if action in {"add", "reintroduce"} and len(pending) > self._capacity:
+            raise CarePoolCapacityReviewQueueFull("CarePoolCapacityReviewQueueFull")
+        return _Change(item, previous, items, pending, tuple(
+            admitted for admitted in promoted if admitted.item_id != item_id
+        ))
 
     def _emergence(
         self, state: _State, *, allow_updated_item: bool = False,
@@ -593,7 +703,7 @@ class CarePool:
         if not any(
             item.item_id == chosen.item_id
             and (allow_updated_item or item.version == chosen.version)
-            for item in self._visible(state)
+            for item in state.items
         ):
             return None
         event_id = f"chat:care-emergence:{_digest(quiet.inbound_id)}"
@@ -649,7 +759,7 @@ class CarePool:
                         pending.append(renewal)
                 renewals = tuple(pending)
             renewed_items = {renewal.item_id for renewal in renewals}
-            visible = tuple(item for item in self._visible(state) if item.item_id not in renewed_items)
+            visible = tuple(item for item in state.items if item.item_id not in renewed_items)
             if (
                 quiet.selection is None
                 and visible
@@ -675,7 +785,7 @@ class CarePool:
         now = self._now()
         if quiet is None or quiet.inbound_id != inbound.occurrence_id or now < _time(quiet.due_at):
             return ()
-        visible_ids = {item.item_id for item in self._visible(state)}
+        visible_ids = {item.item_id for item in state.items}
         # If the natural origin can still be delivered, let its heartbeat
         # finish first. A superseding inbound may make that old origin
         # permanently ineligible, but it does not erase an explicit renewal.
@@ -710,7 +820,7 @@ class CarePool:
             return self._same_emergence(
                 event, self._emergence(state, allow_updated_item=allow_updated_item),
             )
-        if not any(item.item_id == event.metadata.get("care_item_id") for item in self._visible(state)):
+        if not any(item.item_id == event.metadata.get("care_item_id") for item in state.items):
             return False
         return any(
             self._same_emergence(event, renewal.emergence()) for renewal in state.renewals
@@ -740,11 +850,7 @@ class CarePool:
             and self._matches_emergence(emergence, state)
             else None
         )
-        view = {
-            "capacity": self._capacity,
-            "items": [item.view() for item in self._visible(state)],
-            "emerged_item_id": selected,
-        }
+        view = {**self._pool_view(state), "emerged_item_id": selected}
         if selected is not None:
             view["emergence_id"] = emergence.occurrence_id
         return (

@@ -60,6 +60,7 @@ from src.kernel.logger import COLOR, get_logger
 from src.kernel.storage import canonical_json_sha256
 
 from ..constants import LIFE_CHATTER_GLOBAL_CURSOR_KEY
+from ..service.personal_opportunities import CARE_EMERGENCE_KIND
 from ..inner_dialogue.protocol import INNER_RETURN_SENDER_ID
 from ..service.activity_panel import (
     format_decision_panel,
@@ -5688,6 +5689,13 @@ class LifeChatter(BaseChatter):
             if not occurrence_id:
                 continue
             text = str(message.processed_plain_text or message.content or "")
+            if message.extra.get("personal_opportunity_kind") == CARE_EMERGENCE_KIND:
+                text += (
+                    "\n这是内部在意点机会。你可以保留条目，"
+                    "也可以使用 nucleus_care_pool 移出或续约并说明理由。"
+                    "续约的 emergence_id 使用本机会的 occurrence_id。"
+                    "若想主动联系，请通过已有授权登记联系对象和渠道。"
+                )
             parts.append(Text(
                 f'{_PERSONAL_OPPORTUNITY_PREFIX}{occurrence_id}">\n'
                 f"{text}\n</personal_opportunity>"
@@ -7134,6 +7142,10 @@ class LifeChatter(BaseChatter):
                 personal_only = bool(personal_occurrences) and all(
                     self._personal_opportunity_id(msg) for msg in rt.unreads
                 )
+                care_only = personal_only and all(
+                    msg.extra.get("personal_opportunity_kind") == CARE_EMERGENCE_KIND
+                    for msg in rt.unreads
+                )
                 autonomy_occurrences = self._autonomy_occurrence_scope(
                     rt.unreads,
                     stream_id,
@@ -7513,6 +7525,26 @@ class LifeChatter(BaseChatter):
                         activity_outcomes[str(call.id)] = {
                             "success": False,
                             "technical_outcome": "revisit_already_expressed",
+                        }
+                        continue
+
+                    if care_only and (
+                        self._is_visible_reply_action(call_name) or call_name == "tool-platform_action"
+                    ):
+                        await flush_parallel_calls()
+                        llm_response.add_payload(LLMPayload(
+                            ROLE.TOOL_RESULT,
+                            ToolResult(
+                                value=(
+                                    "这次在意点属于内部机会，当前聊天对象没有被选为联系对象。"
+                                    "如果想联系，请用主动外联工具明确选择已授权的对象和渠道。"
+                                ),
+                                call_id=call.id, name=call_name,
+                            ),
+                        ))
+                        activity_outcomes[str(call.id)] = {
+                            "success": False,
+                            "technical_outcome": "care_emergence_requires_outreach",
                         }
                         continue
 

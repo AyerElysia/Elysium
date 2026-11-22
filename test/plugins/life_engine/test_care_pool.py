@@ -64,7 +64,7 @@ def _inbound(key: str, at: datetime) -> LifeEvent:
     )
 
 
-async def test_sliding_view_does_not_erase_audited_subject_versions(
+async def test_capacity_review_preserves_items_until_subject_chooses(
     tmp_path: Path,
 ) -> None:
     async with _local_store(tmp_path) as (runtime, store):
@@ -75,91 +75,193 @@ async def test_sliding_view_does_not_erase_audited_subject_versions(
             "items": [],
             "emerged_item_id": None,
         }
-        receipts = [
+        originals = [
             await _manage(
                 pool,
-                f"add-{i}",
+                f"add-{index}",
                 action="add",
-                content=f"item {i}",
+                content=f"item {index}",
                 reason="my own note",
-                source_ref=f"life-event-occurrence:{i}",
             )
-            for i in range(5)
+            for index in range(5)
         ]
-        oldest = receipts[0]["item"]["item_id"]
+        candidate = await _manage(
+            pool, "candidate", action="add", content=CARE_POOL_SUFFIX_CLOSE,
+            reason="something else matters",
+        )
+        assert candidate["status"] == "pending_capacity_review"
+        assert candidate["evicted_item_ids"] == []
+        expected = [receipt["item"] for receipt in originals]
+        restarted = CarePool(store, event_store=events)
+        shown = _view(await restarted.render_suffix())
+        assert shown["items"] == expected
+        review = shown["capacity_review"]
+        assert review["candidate"] == candidate["item"]
+        assert review["pending_count"] == 1
+        assert (await restarted.manage(actor="chat_global", action="list"))["capacity_review"] == review
+        notice = await restarted.capacity_review()
+        assert notice is not None
+        assert notice.occurrence_id == review["review_id"]
+        assert await pool.current_capacity_review(notice)
+        assert await pool.capacity_review() == notice
+
+        # The pending point does not participate in the natural quiet draw.
+        clock = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
+        inbound = await events.append(_inbound("capacity-review", clock))
+        selecting = CarePool(
+            store, event_store=events, now=lambda: clock + timedelta(minutes=60),
+            sample_minutes=lambda low, high: low, pick=lambda items: items[-1],
+        )
+        emergence = await selecting.reserve_emergence(inbound)
+        assert emergence is not None
+        assert emergence.metadata["care_item_id"] == expected[-1]["item_id"]
+
+        # She may keep all original points and pass on the incoming candidate.
+        discarded = await _manage(
+            restarted, "choose-candidate", action="remove",
+            item_id=candidate["item"]["item_id"], expected_version=1,
+            reason="I would rather keep the existing points",
+        )
+        assert discarded["evicted_item_ids"] == []
+        assert _view(await pool.render_suffix())["items"] == expected
+        assert not await pool.current_capacity_review(notice)
+        assert await pool.capacity_review() is None
+        assert "capacity_review" not in _view(await pool.render_suffix())
+
+        # Or choose a particular retained point to make room for another one.
+        incoming = await _manage(
+            pool, "incoming", action="add", content="new point",
+            reason="matters to me",
+        )
+        removed = expected[2]
+        decision = {
+            "action": "remove", "item_id": removed["item_id"],
+            "expected_version": removed["version"], "reason": "already finished",
+        }
+        result = await _manage(restarted, "choose-retained", **decision)
+        assert result["promoted_item_ids"] == [incoming["item"]["item_id"]]
+        after = [item for item in expected if item != removed] + [incoming["item"]]
+        assert _view(await pool.render_suffix())["items"] == after
+        replayed = await _manage(pool, "choose-retained", **decision)
+        assert replayed == {**result, "idempotent_replay": True}
+        assert await pool.capacity_review() is None
+
+
+async def test_capacity_review_keeps_explicit_history_and_survives_config_changes(
+    tmp_path: Path,
+) -> None:
+    async with _local_store(tmp_path) as (runtime, store):
+        events = await open_life_event_store(runtime, initialize_schema=True)
+        pool = CarePool(store, event_store=events, capacity=2)
+        params = {
+            "action": "add", "content": "first point", "reason": "I care",
+            "source_ref": "life-event-occurrence:1",
+        }
+        original = await _manage(pool, "first", **params)
+        old_id = original["item"]["item_id"]
+        other = await _manage(
+            pool, "other", action="add", content="second point", reason="also relevant",
+        )
         updated = await _manage(
-            pool,
-            "update-original",
-            action="update",
-            item_id=oldest,
-            result="I looked into it",
-            expected_version=1,
-        )
-        assert updated["item"]["version"] == 2
-        last = await _manage(
-            pool,
-            "add-5",
-            action="add",
-            content=CARE_POOL_SUFFIX_CLOSE,
-            reason="source in view",
-        )
-        assert last["evicted_item_ids"] == [oldest]
-        listed = await pool.manage(actor="chat_global", action="list")
-        assert _view(await pool.render_suffix())["items"] == listed["items"]
-        assert (
-            len(listed["items"]) == 5
-            and listed["items"][-1]["content"] == CARE_POOL_SUFFIX_CLOSE
-        )
-        assert (
-            len(
-                _view(
-                    await CarePool(
-                        store, event_store=events, capacity=2
-                    ).render_suffix()
-                )["items"]
-            )
-            == 2
+            pool, "update-original", action="update", item_id=old_id,
+            expected_version=1, result="I looked into it",
         )
 
-        original = await events.get_by_occurrence_id(
-            receipts[0]["mutation_occurrence_id"]
+        # Older snapshots have no pending queue, and continue to expose each
+        # retained version even if the configured capacity changes.
+        saved = await store.get_state("life_engine.care_pool", "chat_global")
+        assert saved is not None
+        old_snapshot = {k: saved.payload[k] for k in ("items", "quiet", "renewals")}
+        await store.put_state(
+            namespace="life_engine.care_pool",
+            state_key="chat_global",
+            expected_revision=saved.revision,
+            schema_version=saved.schema_version,
+            payload=old_snapshot,
         )
-        assert original is not None and original.event_type == CARE_POOL_MUTATION_EVENT
-        assert original.causation_id == "source:add-0"
-        assert original.metadata["before"] is None
-        assert original.metadata["tool_call_id"] == "tool:add-0"
-        copied = await _manage(
-            pool,
-            "add-0",
-            action="add",
-            content="item 0",
-            reason="my own note",
-            source_ref="life-event-occurrence:0",
+        narrowed = CarePool(store, event_store=events, capacity=1)
+        narrowed_view = _view(await narrowed.render_suffix())
+        assert narrowed_view["items"] == [updated["item"], other["item"]]
+        assert narrowed_view["capacity_review"]["candidate"] is None
+        assert await narrowed.capacity_review() is not None
+        await _manage(
+            narrowed, "chosen", action="remove", item_id=old_id, expected_version=2,
+            reason="its follow-up is complete",
         )
-        assert copied == {**receipts[0], "idempotent_replay": True}
-        with pytest.raises(CarePoolOperationConflict):
-            await _manage(
-                pool, "add-0", action="add", content="other", reason="my own note"
-            )
-        assert oldest not in [
-            item["item_id"]
-            for item in (
-                await pool.manage(
-                    actor="chat_global",
-                    action="list",
-                )
-            )["items"]
-        ]
+        assert await narrowed.capacity_review() is None
+
         returned = await _manage(
-            pool,
-            "reintroduce-original",
-            action="reintroduce",
-            item_id=oldest,
-            expected_version=2,
+            narrowed, "reintroduce-original", action="reintroduce",
+            item_id=old_id, expected_version=3,
         )
-        assert returned["item"] == {**updated["item"], "version": 3}
-        restarted = CarePool(store, event_store=events)
-        assert _view(await restarted.render_suffix())["items"][-1] == returned["item"]
+        assert returned["status"] == "pending_capacity_review"
+        assert returned["item"]["version"] == 4
+        expanded = CarePool(store, event_store=events, capacity=2)
+        assert await expanded.capacity_review() is None
+        assert _view(await expanded.render_suffix())["items"] == [
+            other["item"], returned["item"],
+        ]
+
+        fact = await events.get_by_occurrence_id(original["mutation_occurrence_id"])
+        assert fact is not None and fact.event_type == CARE_POOL_MUTATION_EVENT
+        assert fact.causation_id == "source:first"
+        assert fact.metadata["before"] is None
+        assert fact.metadata["tool_call_id"] == "tool:first"
+        assert await _manage(pool, "first", **params) == {
+            **original, "idempotent_replay": True,
+        }
+        with pytest.raises(CarePoolOperationConflict):
+            await _manage(pool, "first", **{**params, "content": "other"})
+
+
+async def test_concurrent_full_pool_additions_wait_for_distinct_choices(tmp_path: Path) -> None:
+    async with _local_store(tmp_path) as (runtime, store):
+        events = await open_life_event_store(runtime, initialize_schema=True)
+        pool = CarePool(store, event_store=events, capacity=2)
+        kept = [
+            (await _manage(
+                pool, f"kept-{index}", action="add", content=f"kept {index}", reason="I care",
+            ))["item"]
+            for index in range(2)
+        ]
+        new = await asyncio.gather(*(
+            _manage(
+                pool, f"queued-{index}", action="add", content=f"queued {index}", reason="also care",
+            )
+            for index in range(2)
+        ))
+        assert {entry["status"] for entry in new} == {"pending_capacity_review"}
+        restarted = CarePool(store, event_store=events, capacity=2)
+        view = _view(await restarted.render_suffix())
+        assert view["items"] == kept
+        assert view["capacity_review"]["pending_count"] == 2
+        with pytest.raises(CarePoolOperationConflict, match="CarePoolCapacityReviewQueueFull"):
+            await _manage(
+                restarted, "past-queue-limit", action="add", content="wait to submit",
+                reason="try again after deciding",
+            )
+        assert _view(await restarted.render_suffix()) == view
+        first = view["capacity_review"]["candidate"]
+        first_notice = await restarted.capacity_review()
+        assert first_notice is not None
+        with pytest.raises(ValueError, match="CarePoolCapacityDecisionRequiresReason"):
+            await _manage(
+                restarted, "unjustified-choice", action="remove",
+                item_id=first["item_id"], expected_version=first["version"],
+            )
+        await _manage(
+            restarted, "choose-first-candidate", action="remove",
+            item_id=first["item_id"], expected_version=first["version"],
+            reason="I will keep today's other points",
+        )
+        after = _view(await pool.render_suffix())
+        assert after["items"] == kept
+        second = after["capacity_review"]["candidate"]
+        assert after["capacity_review"]["pending_count"] == 1
+        assert {first["item_id"], second["item_id"]} == {entry["item"]["item_id"] for entry in new}
+        assert not await pool.current_capacity_review(first_notice)
+        second_notice = await pool.capacity_review()
+        assert second_notice is not None and second_notice.occurrence_id != first_notice.occurrence_id
 
 
 async def test_duplicate_tool_calls_commit_one_mutation_and_versions(

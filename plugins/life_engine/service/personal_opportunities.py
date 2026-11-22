@@ -10,6 +10,8 @@ from ..storage.runtime_contracts import RuntimeStateConflict
 from .event_bus import LifeEvent
 
 DELIVERY_NAMESPACE = "life.personal_opportunity.delivery"
+_CARE_ROUTE_NAMESPACE = "life.personal_opportunity.care_route"
+CARE_EMERGENCE_KIND = "care_emergence"
 WAKE_RETRY_SECONDS = 120.0
 
 
@@ -65,6 +67,10 @@ class PersonalOpportunities:
             event = await self.revisit.poll()
             if event is not None:
                 await self._enqueue_chatter(event, "revisit", event.stream_id)
+        review = await self.care.capacity_review()
+        if review is not None and await self.heartbeat_current(review):
+            await self.ledger.append(review)
+            self.service._opportunity_wake_event.set()
         inbound = await self.latest_inbound()
         if inbound is None:
             return
@@ -77,8 +83,57 @@ class PersonalOpportunities:
             if latest is None or latest.occurrence_id != inbound.occurrence_id:
                 return
             if await self.care.current_emergence(emergence, latest):
+                stream_id = await self._bind_care_route(emergence, latest.stream_id)
                 await self.ledger.append(emergence)
-                self.service._opportunity_wake_event.set()
+                if stream_id:
+                    await self._enqueue_chatter(emergence, CARE_EMERGENCE_KIND, stream_id)
+                else:
+                    self.service._opportunity_wake_event.set()
+
+    async def _active_care_stream(self, stream_id: str) -> str:
+        from src.core.managers import get_stream_manager
+
+        registry = getattr(self.service, "consciousness_registry", None)
+        actor = registry.get("chat_global") if registry is not None else None
+        if (
+            not stream_id or actor is None or not actor.is_active
+            or self.service._expression_instance_id_for_stream(stream_id) != "chat_global"
+        ):
+            return ""
+        return stream_id if await get_stream_manager().get_stream_info(stream_id) else ""
+
+    async def _care_route(self, event: LifeEvent) -> str | None:
+        record = await self.state.get_state(_CARE_ROUTE_NAMESPACE, self._receipt_key(event))
+        if record is None:
+            return None
+        stream_id = record.payload.get("stream_id")
+        if record.payload.get("occurrence_id") != event.occurrence_id or not isinstance(stream_id, str):
+            raise RuntimeError("PersonalOpportunityCareRouteInvalid")
+        return stream_id
+
+    async def _bind_care_route(self, event: LifeEvent, stream_id: str) -> str:
+        """Persist the single consumer before publishing to either loop."""
+        bound_stream = await self._care_route(event)
+        if bound_stream is not None:
+            return bound_stream
+        if await self.ledger.get_by_occurrence_id(event.occurrence_id) is not None:
+            # Legacy published rows already belonged to the heartbeat.
+            return ""
+        stream_id = await self._active_care_stream(stream_id)
+        try:
+            await self.state.put_state(
+                namespace=_CARE_ROUTE_NAMESPACE,
+                state_key=self._receipt_key(event),
+                expected_revision=0,
+                schema_version=1,
+                payload={"occurrence_id": event.occurrence_id, "stream_id": stream_id},
+            )
+        except RuntimeStateConflict:
+            bound_stream = await self._care_route(event)
+            if bound_stream is None:
+                raise
+            return bound_stream
+        return stream_id
 
     @staticmethod
     def _receipt_key(event: LifeEvent) -> str:
@@ -143,6 +198,12 @@ class PersonalOpportunities:
             return await self.revisit.is_current(
                 occurrence_id, stream_id=stream_id, require_pending=not already_delivered,
             )
+        if self.is_care_emergence(event):
+            return (
+                await self._care_route(event) == stream_id
+                and (already_delivered or not await self._has_seen(event))
+                and await self.care.current_emergence(event, await self.latest_inbound())
+            )
         if not is_appointment_event(event, target="chatter"):
             return False
         if event.metadata.get("target_stream_id") != stream_id:
@@ -160,6 +221,10 @@ class PersonalOpportunities:
             raise RuntimeError("PersonalOpportunityOccurrenceMissing")
         if event.event_type == SILENCE_REVISIT_EVENT and self.revisit is not None:
             await self.revisit.record_seen(occurrence_id, stream_id=stream_id)
+        elif self.is_care_emergence(event) and (
+            stream_id and await self._care_route(event) == stream_id
+        ):
+            await self._record_seen(event, target="chatter")
         elif is_appointment_event(event, target="chatter") and event.metadata.get("target_stream_id") == stream_id:
             await self._record_seen(event, target="chatter")
         else:
@@ -174,21 +239,31 @@ class PersonalOpportunities:
 
     async def heartbeat_current(self, event: LifeEvent) -> bool:
         from ..opportunity.appointments import is_appointment_event
+        from .care_pool import is_care_capacity_review
 
         if is_appointment_event(event, target="heartbeat"):
             return not await self._has_seen(event) and await self.appointments.is_current(event)
+        if is_care_capacity_review(event):
+            return not await self._has_seen(event) and await self.care.current_capacity_review(event)
         if self.is_care_emergence(event):
-            return not await self._has_seen(event) and await self.care.current_emergence(
-                event, await self.latest_inbound(),
+            return (
+                not await self._care_route(event)
+                and not await self._has_seen(event)
+                and await self.care.current_emergence(event, await self.latest_inbound())
             )
         return False
 
     def heartbeat_opportunities(self, events: tuple[LifeEvent, ...]) -> tuple[LifeEvent, ...]:
         from ..opportunity.appointments import is_appointment_event
+        from .care_pool import is_care_capacity_review
 
         return tuple(
             event for event in events
-            if is_appointment_event(event, target="heartbeat") or self.is_care_emergence(event)
+            if (
+                is_appointment_event(event, target="heartbeat")
+                or self.is_care_emergence(event)
+                or is_care_capacity_review(event)
+            )
         )
 
     def heartbeat_receipt_writes(

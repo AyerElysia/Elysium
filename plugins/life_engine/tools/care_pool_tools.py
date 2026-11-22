@@ -22,7 +22,10 @@ class LifeEngineCarePoolTool(BaseTool):
     tool_name = "nucleus_care_pool"
     tool_description = (
         "查看或整理你最近在意的小事。新增时写简短内容和在意的原因，来源可选。"
-        "用条目 ID 和版本更新内容或记录处理结果，也可以主动移出。"
+        "浮现的条目可以保留。想放下时，用 remove 提交条目 ID、当前版本和理由。"
+        "池满后的新增会进入待选；心跳看到 capacity_review 时，请在已保留的条目"
+        "和当前候选间明确选择一条，用同一个 remove 移出。"
+        "用条目 ID 和版本更新内容或记录处理结果。"
         "旧条目仍有记录，可以按旧 ID 重新纳入。"
         "浮现后还想继续在意，可用 renew 加上条目 ID、浮现事件 ID 和理由。"
         "续约会让同一条目在安静一段时间后再浮现一次。"
@@ -39,7 +42,7 @@ class LifeEngineCarePoolTool(BaseTool):
         ] = None,
         source_ref: Annotated[str | None, "可选的原始来源引用，空字符串清除"] = None,
         result: Annotated[str | None, "你处理后留下的结果，至多 768 UTF-8 字节"] = None,
-        expected_version: Annotated[int, "更新或移出时填该条目当前版本"] = 0,
+        expected_version: Annotated[int, "更新或移出时填正式条目或候选的当前版本"] = 0,
         emergence_id: Annotated[str, "续约时填本次浮现的 emergence_id"] = "",
     ) -> tuple[bool, dict[str, object]]:
         try:
