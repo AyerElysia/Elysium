@@ -1192,7 +1192,7 @@ class LifePassAndWaitAction(BaseAction):
         "跳过本次动作，不进行任何操作，但保持对话继续，等待用户新消息。"
         "若当前不需要回复，就使用本工具等待用户的下一条消息。"
         "用 reason 说明为什么选择等待。静默回望中可另填 delay（整数分钟）指定下次"
-        "唤醒，亦可先行动再设置；省略 delay 则结束本段回望。"
+        "唤醒，也可以先行动再设置。省略 delay 时按默认间隔再次回望。"
     )
 
     chatter_allow: list[str] = ["life_chatter"]
@@ -7391,11 +7391,7 @@ class LifeChatter(BaseChatter):
                             execution_result,
                         )
 
-                if revisit_occurrence and any(
-                    item.name == _PASS_AND_WAIT
-                    and isinstance(item.args, dict) and item.args.get("delay") is not None
-                    for item in call_list
-                ):
+                if revisit_occurrence and any(item.name == _PASS_AND_WAIT for item in call_list):
                     # In a combined decision, carry out any selected work before
                     # accepting the time for the next visit.
                     call_list = sorted(call_list, key=lambda item: item.name == _PASS_AND_WAIT)
@@ -7673,7 +7669,10 @@ class LifeChatter(BaseChatter):
                                 elif delay is not None:
                                     pass_result = f"已登记本轮决定，将在 {delay} 分钟后再次回望。"
                                 else:
-                                    pass_result = "本段静默回望结束，等待新的真实消息。"
+                                    pass_result = (
+                                        f"已登记本轮等待，将在默认的 {revisit.default_delay_minutes} "
+                                        "分钟后再次回望。"
+                                    )
                             except ValueError as error:
                                 decision_error = str(error)
                         elif delay is not None:
@@ -8032,8 +8031,9 @@ class LifeChatter(BaseChatter):
                     rt.revisit_reply_followup = True
                     self._append_follow_up_user_instruction(
                         llm_response,
-                        "（本轮已经执行发言动作。请按实际工具结果判断是否结束，或调用 "
-                        f"`{_PASS_AND_WAIT}` 设定 delay，在指定时间后再次回望。）",
+                        "（本轮已经执行发言动作。请按实际工具结果判断是否结束本轮。"
+                        f"调用 `{_PASS_AND_WAIT}` 可设定下次回望的 delay，"
+                        "省略时按默认间隔再次回望。）",
                     )
                     self._transition(rt, _Phase.FOLLOW_UP, "revisit action completed")
                     await self._save_rolling_context_snapshot(llm_response)

@@ -757,6 +757,10 @@ class LifeEngineConfig(BaseConfig):
             le=720,
             description="从主意识最近收到的真实消息起，首次回望的等待分钟数。",
         )
+        revisit_default_delay_minutes: int = Field(
+            default=60, ge=1,
+            description="一次静默回望未指定 delay 时，再次唤醒主意识的间隔分钟数。",
+        )
         revisit_delay_min_minutes: int = Field(
             default=1, ge=1,
             description="爱莉在一次回望中设置 delay 的最少分钟数。",

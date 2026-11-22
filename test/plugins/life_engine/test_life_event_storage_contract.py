@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -535,13 +535,13 @@ def _revisit_chat(
     )
 
 
-async def test_silence_revisit_first_wake_is_global_exact_and_pass_stops(tmp_path: Path) -> None:
+async def test_silence_revisit_first_wake_is_global_exact_and_pass_rearms(tmp_path: Path) -> None:
     from plugins.life_engine.service.silence_revisit import SILENCE_REVISIT_EVENT, RevisitStore
 
     now = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
     async with _local_store(tmp_path) as (_, ledger, _, _):
         def restart() -> RevisitStore:
-            return RevisitStore(ledger, silence_minutes=30, now=lambda: now)
+            return RevisitStore(ledger, silence_minutes=30, default_delay_minutes=60, now=lambda: now)
 
         assert await restart().poll() is None
         old = _revisit_chat("older-private", now - timedelta(minutes=31))
@@ -561,6 +561,8 @@ async def test_silence_revisit_first_wake_is_global_exact_and_pass_stops(tmp_pat
         assert wake is not None and wake.event_type == SILENCE_REVISIT_EVENT
         assert wake.stream_id == "group" and wake.causation_id == inbound.occurrence_id
         assert wake.reply_target is None and "fixture-chat-body" not in wake.content
+        assert "距上条真实消息进入主会话已过约 30 分钟" in wake.content
+        assert now.astimezone(UTC).isoformat(timespec="seconds") in wake.content
         assert (await restart().poll()).occurrence_id == wake.occurrence_id
         assert not await restart().is_current(wake.occurrence_id, stream_id="qq-private")
         assert not await restart().decide(
@@ -569,15 +571,30 @@ async def test_silence_revisit_first_wake_is_global_exact_and_pass_stops(tmp_pat
 
         assert await restart().record_seen(wake.occurrence_id, stream_id="group")
         assert await restart().record_seen(wake.occurrence_id, stream_id="group")
+        now += timedelta(minutes=3)
         assert await restart().decide(
             wake.occurrence_id, delay_minutes=None, action_id="pass", reason="等新消息",
         )
-        now += timedelta(days=2)
+        due = now + timedelta(minutes=60)
+        now = due - timedelta(seconds=1)
+        assert await restart().decide(
+            wake.occurrence_id, delay_minutes=None, action_id="pass", reason="等新消息",
+        )
         assert await restart().poll() is None
+        now = due
+        second = await restart().poll()
+        assert second is not None and second.occurrence_id != wake.occurrence_id
+        assert second.correlation_id == wake.correlation_id
+        assert second.stream_id == wake.stream_id
+        assert datetime.fromisoformat(second.timestamp) == due
+        assert "等新消息" in second.content
         turns = list(await ledger.read_tail(10))
-        assert sum(event.event_type == SILENCE_REVISIT_EVENT for event in turns) == 1
+        assert sum(event.event_type == SILENCE_REVISIT_EVENT for event in turns) == 2
         assert sum(event.event_type == "chat.silence_revisit.seen" for event in turns) == 1
-        assert sum(event.event_type == "chat.silence_revisit.decided" for event in turns) == 1
+        decisions = [event for event in turns if event.event_type == "chat.silence_revisit.decided"]
+        assert len(decisions) == 1
+        assert decisions[0].metadata["delay_minutes"] is None
+        assert datetime.fromisoformat(decisions[0].metadata["next_due_at"]) == due
 
 
 async def test_silence_revisit_delay_replacement_and_new_inbound(tmp_path: Path) -> None:
@@ -586,7 +603,7 @@ async def test_silence_revisit_delay_replacement_and_new_inbound(tmp_path: Path)
     now = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
     async with _local_store(tmp_path) as (_, ledger, _, _):
         def restart() -> RevisitStore:
-            return RevisitStore(ledger, silence_minutes=30, now=lambda: now)
+            return RevisitStore(ledger, silence_minutes=30, default_delay_minutes=60, now=lambda: now)
 
         inbound = _revisit_chat("prior", now - timedelta(minutes=30))
         await ledger.append(inbound)
@@ -617,7 +634,7 @@ async def test_silence_revisit_delay_replacement_and_new_inbound(tmp_path: Path)
         assert "接着考虑" in second.content
         assert (await restart().poll()).occurrence_id == second.occurrence_id
         assert await restart().record_seen(second.occurrence_id, stream_id=second.stream_id)
-        assert await restart().poll() is None  # deliveries without a decision never rearm
+        assert await restart().poll() is None  # the default wait has just started
 
         newer = _revisit_chat("next", now, stream_id="other-private")
         await ledger.append(newer)
@@ -630,6 +647,56 @@ async def test_silence_revisit_delay_replacement_and_new_inbound(tmp_path: Path)
         third = await restart().poll()
         assert third is not None and third.stream_id == "other-private"
         assert third.correlation_id == newer.occurrence_id
+
+
+@pytest.mark.parametrize("legacy_pass", [False, True], ids=["seen-only", "legacy-stop"])
+async def test_silence_revisit_rearms_without_saved_due_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_pass: bool,
+) -> None:
+    from plugins.life_engine.service.silence_revisit import RevisitStore
+
+    now = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
+    async with _local_store(tmp_path) as (_, ledger, _, _):
+        def restart() -> RevisitStore:
+            return RevisitStore(ledger, silence_minutes=30, default_delay_minutes=47, now=lambda: now)
+
+        await ledger.append(_revisit_chat("before-restart", now - timedelta(minutes=30)))
+        store = restart()
+        wake = await store.poll()
+        assert wake is not None
+        now += timedelta(minutes=2)  # The earlier wake timestamp is only the due time.
+        assert await store.record_seen(wake.occurrence_id, stream_id=wake.stream_id)
+        if legacy_pass:
+            now += timedelta(minutes=3)
+            append = store._append
+
+            async def append_legacy_pass(session, event, *, advance):
+                return await append(
+                    session,
+                    replace(event, metadata={**event.metadata, "next_due_at": ""}),
+                    advance=advance,
+                )
+
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "_append", append_legacy_pass)
+                assert await store.decide(
+                    wake.occurrence_id, delay_minutes=None, action_id="legacy-pass", reason="先休息",
+                )
+
+        history = list(await ledger.read_tail(10))
+        due = now + timedelta(minutes=47)
+        now = due - timedelta(seconds=1)
+        assert await restart().poll() is None
+        now = due + timedelta(days=2)
+        resumed = await restart().poll()
+        assert resumed is not None and resumed.occurrence_id != wake.occurrence_id
+        assert resumed.correlation_id == wake.correlation_id
+        assert resumed.metadata["ordinal"] == 2
+        assert datetime.fromisoformat(resumed.timestamp) == due
+        assert now.astimezone(UTC).isoformat(timespec="seconds") in resumed.content
+        assert "默认 47 分钟" in resumed.content
+        assert (await restart().poll()).occurrence_id == resumed.occurrence_id
+        assert list(await ledger.read_tail(10)) == [*history, resumed]
 
 
 async def test_silence_revisit_publication_serializes_with_inbound(
@@ -652,7 +719,7 @@ async def test_silence_revisit_publication_serializes_with_inbound(
             return await append_one(session, event, database_now=database_now)
 
         monkeypatch.setattr(ledger, "_append_one", pause_inbound)
-        revisit = RevisitStore(ledger, silence_minutes=30, now=lambda: now)
+        revisit = RevisitStore(ledger, silence_minutes=30, default_delay_minutes=60, now=lambda: now)
         async with asyncio.TaskGroup() as group:
             writing = group.create_task(ledger.append(newer))
             await asyncio.wait_for(reached_append.wait(), timeout=5)

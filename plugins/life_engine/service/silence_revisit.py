@@ -70,17 +70,27 @@ class RevisitStore:
         ledger: SQLLifeEventStore,
         *,
         silence_minutes: int,
+        default_delay_minutes: int,
         delay_min_minutes: int = 1,
         delay_max_minutes: int = 1440,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        if silence_minutes < 1 or not 1 <= delay_min_minutes <= delay_max_minutes:
+        if (
+            silence_minutes < 1
+            or default_delay_minutes < 1
+            or not 1 <= delay_min_minutes <= delay_max_minutes
+        ):
             raise ValueError("SilenceRevisitInvalidDurationConfig")
         self._ledger = ledger
         self._first_delay = timedelta(minutes=silence_minutes)
+        self._default_delay_minutes = default_delay_minutes
         self._delay_min = delay_min_minutes
         self._delay_max = delay_max_minutes
         self._now = now
+
+    @property
+    def default_delay_minutes(self) -> int:
+        return self._default_delay_minutes
 
     async def _frontier(
         self, session: AsyncSession
@@ -118,25 +128,41 @@ class RevisitStore:
             cause = inbound.occurrence_id
             # Time starts when a genuine distinct message was first recorded,
             # so late provider delivery and replay cannot move it backwards.
-            due = _time(inbound.recorded_at or inbound.timestamp) + self._first_delay
+            inbound_at = _time(inbound.recorded_at or inbound.timestamp)
+            due = inbound_at + self._first_delay
             reason = ""
             if head is not None:
                 if head.event_type == SILENCE_REVISIT_EVENT:
                     return head
                 next_due = head.metadata.get("next_due_at")
-                if not isinstance(next_due, str) or not next_due:
-                    return None
-                due = _time(next_due)
+                if isinstance(next_due, str) and next_due:
+                    due = _time(next_due)
+                elif head.event_type == _SILENCE_REVISIT_SEEN or (
+                    head.event_type == _SILENCE_REVISIT_DECIDED
+                    and head.metadata.get("delay_minutes") is None
+                    and next_due in (None, "")
+                ):
+                    # An observed wake can end without a decision. Older passes
+                    # also had no due time. Both continue from the recorded time.
+                    due = _time(head.timestamp) + timedelta(minutes=self.default_delay_minutes)
+                else:
+                    raise ValueError("SilenceRevisitNextDueInvalid")
                 ordinal = int(head.metadata["ordinal"]) + 1
                 cause = head.occurrence_id
-                reason = head.content
+                if head.event_type == _SILENCE_REVISIT_DECIDED:
+                    reason = head.content
 
-            if self._now() < due:
+            now = self._now()
+            if now < due:
                 return None
             identity = _identity("wake", inbound.occurrence_id, str(ordinal))
+            quiet_minutes = (now - inbound_at) // timedelta(minutes=1)
+            created_at = now.astimezone(UTC).isoformat(timespec="seconds")
             content = (
-                "主会话已安静一段时间。这是一次系统回望机会。"
-                "你可以查看主会话历史，决定行动、继续等待或结束本段回望。"
+                f"这是一次系统回望机会，生成时间 {created_at}，"
+                f"距上条真实消息进入主会话已过约 {quiet_minutes} 分钟。"
+                "你可以查看主会话历史，选择行动或安静等待。"
+                f"没有指定 delay 时，默认 {self.default_delay_minutes} 分钟后再次回望。"
             )
             content += f"\n最近真实消息引用 `life-event-occurrence:{inbound.occurrence_id}`"
             if reason:
@@ -230,7 +256,7 @@ class RevisitStore:
         action_id: str,
         reason: str,
     ) -> bool:
-        """Accept a pass or explicit replacement delay in the active generation."""
+        """Schedule the next wake after a pass in the active generation."""
         if not action_id.strip() or not reason.strip():
             raise ValueError("SilenceRevisitDecisionRequiresActionAndReason")
         if delay_minutes is not None and (
@@ -256,10 +282,8 @@ class RevisitStore:
             ):
                 return False
             now = self._now()
-            next_due = (
-                (now + timedelta(minutes=delay_minutes)).astimezone(UTC).isoformat()
-                if delay_minutes is not None else ""
-            )
+            minutes = self.default_delay_minutes if delay_minutes is None else delay_minutes
+            next_due = (now + timedelta(minutes=minutes)).astimezone(UTC).isoformat()
             await self._append(
                 session,
                 _event(

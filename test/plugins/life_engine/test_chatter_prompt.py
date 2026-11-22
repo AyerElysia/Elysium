@@ -4885,7 +4885,10 @@ async def test_personal_opportunity_exact_delivery_stays_in_active_chatter_only(
     assert stream.context.unread_messages == [ordinary]
 
 
-async def test_life_chatter_revisit_orders_speech_before_explicit_delay(monkeypatch) -> None:
+@pytest.mark.parametrize("requested_delay, reported_interval", [(5, "5"), (None, "默认的 47")])
+async def test_life_chatter_revisit_orders_speech_before_wait(
+    monkeypatch, requested_delay, reported_interval,
+) -> None:
     from unittest.mock import AsyncMock
 
     LifeChatter.reset_global_runtime()
@@ -4899,7 +4902,10 @@ async def test_life_chatter_revisit_orders_speech_before_explicit_delay(monkeypa
         personal_opportunity_kind="revisit",
     )
     speech = ToolCall("send", "action-life_send_text", {"content": "原生工具发言"})
-    delay = ToolCall("delay", "action-life_pass_and_wait", {"reason": "明早继续", "delay": 5})
+    wait_args = {"reason": "等等再看"}
+    if requested_delay is not None:
+        wait_args["delay"] = requested_delay
+    delay = ToolCall("delay", "action-life_pass_and_wait", wait_args)
 
     class FakeResponse:
         def __init__(self):
@@ -4940,12 +4946,12 @@ async def test_life_chatter_revisit_orders_speech_before_explicit_delay(monkeypa
     async def decide(occurrence_id, *, delay_minutes, action_id, reason):
         actions.append(action_id)
         assert occurrence_id == "revisit:fresh"
-        assert (delay_minutes, reason) == (5, "明早继续")
+        assert (delay_minutes, reason) == (requested_delay, "等等再看")
         return True
 
     service = SimpleNamespace(
         personal_opportunity_current=AsyncMock(return_value=True),
-        _revisit_store=SimpleNamespace(decide=decide),
+        _revisit_store=SimpleNamespace(decide=decide, default_delay_minutes=47),
     )
     monkeypatch.setattr(chatter, "fetch_unreads", AsyncMock(return_value=("", [])))
     monkeypatch.setattr(chatter, "run_tool_call", run_tool)
@@ -4956,6 +4962,13 @@ async def test_life_chatter_revisit_orders_speech_before_explicit_delay(monkeypa
         )
         assert isinstance(result, Wait)
         assert actions == ["send", "delay"]
+        assert any(
+            isinstance(part, ToolResult)
+            and part.call_id == "delay"
+            and f"{reported_interval} 分钟后再次回望" in part.value
+            for payload in response.payloads
+            for part in payload.content
+        )
         assert rt.phase == _Phase.WAIT_USER
     finally:
         LifeChatter.reset_global_runtime()

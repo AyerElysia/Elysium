@@ -43,6 +43,7 @@ class PersonalOpportunities:
             RevisitStore(
                 self.ledger,
                 silence_minutes=config.silence_revisit_minutes,
+                default_delay_minutes=config.revisit_default_delay_minutes,
                 delay_min_minutes=config.revisit_delay_min_minutes,
                 delay_max_minutes=config.revisit_delay_max_minutes,
             )
