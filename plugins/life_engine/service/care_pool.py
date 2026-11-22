@@ -378,7 +378,10 @@ class CarePool:
             or prior.metadata.get("operation_sha256") != fingerprint
         ):
             raise CarePoolOperationConflict("CarePoolOperationPayloadChanged")
-        return {**prior.metadata["receipt"], "idempotent_replay": True}
+        receipt = {**prior.metadata["receipt"], "idempotent_replay": True}
+        if kind == CARE_POOL_RENEWAL_EVENT:
+            receipt["action"] = "keep"
+        return receipt
 
     async def _commit_change(self, state: _State, event: LifeEvent) -> None:
         stage = self._store._state_write(**self._state_write(state))
@@ -603,7 +606,7 @@ class CarePool:
                 delay = self._sample_minutes(self._quiet_min, self._quiet_max)
                 renewal = _Renewal(item_id, emergence_id, (now + timedelta(minutes=delay)).isoformat())
             receipt = {
-                "action": "renew",
+                "action": "keep",
                 "item_id": item_id,
                 "emergence_id": emergence_id,
                 "next_due_at": renewal.due_at,

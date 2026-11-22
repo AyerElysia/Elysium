@@ -13,7 +13,7 @@ from ..opportunity.tools import (
     _source_occurrence,
 )
 
-CarePoolAction = Literal["list", "add", "update", "remove", "reintroduce", "renew"]
+CarePoolAction = Literal["list", "add", "update", "remove", "reintroduce", "keep"]
 
 
 class LifeEngineCarePoolTool(BaseTool):
@@ -22,19 +22,19 @@ class LifeEngineCarePoolTool(BaseTool):
     tool_name = "nucleus_care_pool"
     tool_description = (
         "查看或整理你最近在意的小事。新增时写简短内容和在意的原因，来源可选。"
-        "浮现的条目可以保留。想放下时，用 remove 提交条目 ID、当前版本和理由。"
+        "浮现后还想继续在意，用 keep 提交条目 ID、浮现 ID 和理由。"
+        "保留后，同一条目会在安静一段时间后再次浮现。"
+        "想放下时，用 remove 提交条目 ID、当前版本和理由。"
         "池满后的新增会进入待选；心跳看到 capacity_review 时，请在已保留的条目"
         "和当前候选间明确选择一条，用同一个 remove 移出。"
         "用条目 ID 和版本更新内容或记录处理结果。"
         "旧条目仍有记录，可以按旧 ID 重新纳入。"
-        "浮现后还想继续在意，可用 renew 加上条目 ID、浮现事件 ID 和理由。"
-        "续约会让同一条目在安静一段时间后再浮现一次。"
     )
     chatter_allow: ClassVar[list[str]] = ["life_engine_internal", "life_chatter"]
 
     async def execute(
         self,
-        action: Annotated[CarePoolAction, "查看、新增、更新、移出、重新纳入或续约"],
+        action: Annotated[CarePoolAction, "查看、新增、更新、移出、重新纳入或保留"],
         item_id: Annotated[str, "在意点 ID，新增时留空"] = "",
         content: Annotated[str | None, "简短内容，至多 512 UTF-8 字节"] = None,
         reason: Annotated[
@@ -43,7 +43,7 @@ class LifeEngineCarePoolTool(BaseTool):
         source_ref: Annotated[str | None, "可选的原始来源引用，空字符串清除"] = None,
         result: Annotated[str | None, "你处理后留下的结果，至多 768 UTF-8 字节"] = None,
         expected_version: Annotated[int, "更新或移出时填正式条目或候选的当前版本"] = 0,
-        emergence_id: Annotated[str, "续约时填本次浮现的 emergence_id"] = "",
+        emergence_id: Annotated[str, "保留时填本次浮现的 emergence_id"] = "",
     ) -> tuple[bool, dict[str, object]]:
         try:
             service, actor = _service_actor(self)
@@ -59,14 +59,15 @@ class LifeEngineCarePoolTool(BaseTool):
                 "source_instance_id": _source_instance(self, actor),
                 "tool_call_id": str(getattr(self, "_tool_call_id", "") or ""),
             }
-            if action == "renew":
+            # Historical tool calls may still carry the former action name.
+            if action in {"keep", "renew"}:
                 if content is not None or source_ref is not None or result is not None or expected_version:
-                    raise ValueError("CarePoolRenewAcceptsEmergenceAndReason")
+                    raise ValueError("CarePoolKeepAcceptsEmergenceAndReason")
                 return True, await pool.renew(
                     **provenance, item_id=item_id, emergence_id=emergence_id, reason=reason or "",
                 )
             if emergence_id:
-                raise ValueError("CarePoolEmergenceIdRequiresRenew")
+                raise ValueError("CarePoolEmergenceIdRequiresKeep")
             return True, await pool.manage(
                 **provenance,
                 action=action,

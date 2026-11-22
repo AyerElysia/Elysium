@@ -5691,9 +5691,9 @@ class LifeChatter(BaseChatter):
             text = str(message.processed_plain_text or message.content or "")
             if message.extra.get("personal_opportunity_kind") == CARE_EMERGENCE_KIND:
                 text += (
-                    "\n这是内部在意点机会。你可以保留条目，"
-                    "也可以使用 nucleus_care_pool 移出或续约并说明理由。"
-                    "续约的 emergence_id 使用本机会的 occurrence_id。"
+                    "\n这是内部在意点机会。使用 nucleus_care_pool 的 keep 保留条目，"
+                    "以后同一条会再浮现一次。想放下时用 remove。请说明理由。"
+                    "保留时的 emergence_id 使用本机会的 occurrence_id。"
                     "若想主动联系，请通过已有授权登记联系对象和渠道。"
                 )
             parts.append(Text(

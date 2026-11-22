@@ -24,10 +24,22 @@ from plugins.life_engine.service.care_pool import (
     CarePoolOperationConflict,
 )
 from plugins.life_engine.service.event_bus import LifeEvent
-from plugins.life_engine.service.personal_opportunities import DELIVERY_NAMESPACE, PersonalOpportunities
+from plugins.life_engine.service.personal_opportunities import (
+    DELIVERY_NAMESPACE,
+    PersonalOpportunities,
+)
 from plugins.life_engine.storage.event_factory import open_life_event_store
 from plugins.life_engine.storage.runtime_contracts import RuntimeStateConflict
+from plugins.life_engine.tools import care_pool_tools
 from test.plugins.life_engine.test_runtime_state_storage_contract import _local_store
+
+
+def test_care_pool_exposes_one_retention_action() -> None:
+    tool = care_pool_tools.LifeEngineCarePoolTool.to_schema()["function"]
+    properties = tool["parameters"]["properties"]
+    assert "keep" in properties["action"]["enum"]
+    assert "renew" not in properties["action"]["enum"]
+    assert "emergence_id" in properties
 
 
 def _view(suffix: str) -> dict[str, Any]:
@@ -455,8 +467,9 @@ async def _mark_emergence_seen(store: Any, event: LifeEvent) -> None:
     )
 
 
-async def test_renewed_care_waits_for_delivery_and_can_be_renewed_again(
+async def test_kept_care_waits_for_delivery_and_can_be_kept_again(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with _local_store(tmp_path) as (runtime, store):
         events = await open_life_event_store(runtime, initialize_schema=True)
@@ -483,12 +496,24 @@ async def test_renewed_care_waits_for_delivery_and_can_be_renewed_again(
         origin = await events.append(origin)
         assert _view(await pool.render_suffix(origin))["emergence_id"] == origin.occurrence_id
 
+        service = SimpleNamespace(_care_pool=restart)
+        monkeypatch.setattr(
+            care_pool_tools, "_service_actor", lambda tool: (service, "chat_global"),
+        )
+        tool = care_pool_tools.LifeEngineCarePoolTool(None)
+        tool._runtime_task_name = "core"
+        tool._bind_runtime_context(stream_id="chat_global", tool_call_id="tool:first-keep")
         kwargs = {"item_id": item["item_id"], "emergence_id": origin.occurrence_id}
-        scheduled = await _renew(pool, "first-renew", **kwargs)
-        replayed = await _renew(restart(), "first-renew", **kwargs)
+        success, scheduled = await tool.execute(
+            "keep", **kwargs, reason="I still want to come back to this",
+        )
+        assert success and scheduled["action"] == "keep"
         assert scheduled["idempotent_replay"] is False
         assert datetime.fromisoformat(scheduled["next_due_at"]) == clock + timedelta(minutes=31)
-        assert replayed == {**scheduled, "idempotent_replay": True}
+        success, replayed = await tool.execute(
+            "renew", **kwargs, reason="I still want to come back to this",
+        )
+        assert success and replayed == {**scheduled, "idempotent_replay": True}
         with pytest.raises(CarePoolOperationConflict):
             await _renew(restart(), "different-tool-same-origin", **kwargs)
         assert (await pool.manage(actor="chat_global", action="list"))["items"] == [item]
@@ -526,12 +551,21 @@ async def test_renewed_care_waits_for_delivery_and_can_be_renewed_again(
             == follow_up.occurrence_id
         )
 
-        await _renew(
-            restart(),
-            "second-renew",
-            item_id=item["item_id"],
-            emergence_id=follow_up.occurrence_id,
-        )
+        legacy_pool = restart()
+        commit = legacy_pool._commit_change
+
+        async def commit_legacy(state: Any, event: LifeEvent) -> None:
+            receipt = {**event.metadata["receipt"], "action": "renew"}
+            await commit(state, replace(event, metadata={**event.metadata, "receipt": receipt}))
+
+        monkeypatch.setattr(legacy_pool, "_commit_change", commit_legacy)
+        fields = {"item_id": item["item_id"], "emergence_id": follow_up.occurrence_id}
+        second = await _renew(legacy_pool, "second-renew", **fields)
+        legacy = await events.get_by_occurrence_id(second["mutation_occurrence_id"])
+        assert legacy is not None and legacy.metadata["receipt"]["action"] == "renew"
+        replayed = await _renew(restart(), "second-renew", **fields)
+        assert replayed == {**second, "action": "keep", "idempotent_replay": True}
+        assert (await events.get_by_occurrence_id(legacy.occurrence_id)) == legacy
         clock += timedelta(minutes=31)
         assert {
             event.occurrence_id for event in await restart().due_renewals(inbound)
