@@ -13,7 +13,7 @@ from ..opportunity.tools import (
     _source_occurrence,
 )
 
-CarePoolAction = Literal["list", "add", "update", "remove", "reintroduce"]
+CarePoolAction = Literal["list", "add", "update", "remove", "reintroduce", "renew"]
 
 
 class LifeEngineCarePoolTool(BaseTool):
@@ -24,12 +24,14 @@ class LifeEngineCarePoolTool(BaseTool):
         "查看或整理你最近在意的小事。新增时写简短内容和在意的原因，来源可选。"
         "用条目 ID 和版本更新内容或记录处理结果，也可以主动移出。"
         "旧条目仍有记录，可以按旧 ID 重新纳入。"
+        "浮现后还想继续在意，可用 renew 加上条目 ID、浮现事件 ID 和理由。"
+        "续约会让同一条目在安静一段时间后再浮现一次。"
     )
     chatter_allow: ClassVar[list[str]] = ["life_engine_internal", "life_chatter"]
 
     async def execute(
         self,
-        action: Annotated[CarePoolAction, "查看、新增、更新、移出或重新纳入"],
+        action: Annotated[CarePoolAction, "查看、新增、更新、移出、重新纳入或续约"],
         item_id: Annotated[str, "在意点 ID，新增时留空"] = "",
         content: Annotated[str | None, "简短内容，至多 512 UTF-8 字节"] = None,
         reason: Annotated[
@@ -38,6 +40,7 @@ class LifeEngineCarePoolTool(BaseTool):
         source_ref: Annotated[str | None, "可选的原始来源引用，空字符串清除"] = None,
         result: Annotated[str | None, "你处理后留下的结果，至多 768 UTF-8 字节"] = None,
         expected_version: Annotated[int, "更新或移出时填该条目当前版本"] = 0,
+        emergence_id: Annotated[str, "续约时填本次浮现的 emergence_id"] = "",
     ) -> tuple[bool, dict[str, object]]:
         try:
             service, actor = _service_actor(self)
@@ -46,12 +49,23 @@ class LifeEngineCarePoolTool(BaseTool):
                 raise RuntimeError("CarePoolUnavailable")
             if action == "list":
                 return True, await pool.manage(actor=actor, action=action)
+            provenance = {
+                "actor": actor,
+                "operation_id": _decision_occurrence(self),
+                "source_occurrence_id": _source_occurrence(self),
+                "source_instance_id": _source_instance(self, actor),
+                "tool_call_id": str(getattr(self, "_tool_call_id", "") or ""),
+            }
+            if action == "renew":
+                if content is not None or source_ref is not None or result is not None or expected_version:
+                    raise ValueError("CarePoolRenewAcceptsEmergenceAndReason")
+                return True, await pool.renew(
+                    **provenance, item_id=item_id, emergence_id=emergence_id, reason=reason or "",
+                )
+            if emergence_id:
+                raise ValueError("CarePoolEmergenceIdRequiresRenew")
             return True, await pool.manage(
-                actor=actor,
-                operation_id=_decision_occurrence(self),
-                source_occurrence_id=_source_occurrence(self),
-                source_instance_id=_source_instance(self, actor),
-                tool_call_id=str(getattr(self, "_tool_call_id", "") or ""),
+                **provenance,
                 action=action,
                 item_id=item_id,
                 content=content,

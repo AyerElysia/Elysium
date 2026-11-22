@@ -68,12 +68,17 @@ class PersonalOpportunities:
         inbound = await self.latest_inbound()
         if inbound is None:
             return
-        emergence = await self.care.reserve_emergence(inbound)
-        if emergence is None or await self._has_seen(emergence):
-            return
-        if await self.care.current_emergence(emergence, await self.latest_inbound()):
-            await self.ledger.append(emergence)
-            self.service._opportunity_wake_event.set()
+        natural = await self.care.reserve_emergence(inbound)
+        renewals = await self.care.due_renewals(inbound)
+        for emergence in (*renewals, natural):
+            if emergence is None or await self._has_seen(emergence):
+                continue
+            latest = await self.latest_inbound()
+            if latest is None or latest.occurrence_id != inbound.occurrence_id:
+                return
+            if await self.care.current_emergence(emergence, latest):
+                await self.ledger.append(emergence)
+                self.service._opportunity_wake_event.set()
 
     @staticmethod
     def _receipt_key(event: LifeEvent) -> str:

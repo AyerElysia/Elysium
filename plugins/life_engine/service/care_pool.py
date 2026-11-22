@@ -18,12 +18,14 @@ from ..storage.event_contracts import LifeEventOccurrenceConflict
 from ..storage.runtime_adapters import SQLRuntimeStateStore
 from ..storage.runtime_contracts import RuntimeStateConflict, RuntimeStateCorrupt
 from .event_bus import LifeEvent, LifeEventChannel, LifeEventPriority
+from .personal_opportunities import DELIVERY_NAMESPACE
 
 CARE_EMERGENCE_EVENT = "chat.care_emergence.available"
 CARE_EMERGENCE_SOURCE = "infrastructure:chat-global-care-pool"
 CARE_POOL_SUFFIX_OPEN = "<care-point-pool>"
 CARE_POOL_SUFFIX_CLOSE = "</care-point-pool>"
 CARE_POOL_MUTATION_EVENT = "care_pool.item_changed"
+CARE_POOL_RENEWAL_EVENT = "care_pool.item_renewed"
 
 _NAMESPACE = "life_engine.care_pool"
 _STATE_KEY = "chat_global"
@@ -103,15 +105,48 @@ class _QuietInterval:
 
 
 @dataclass(frozen=True, slots=True)
+class _Renewal:
+    item_id: str
+    origin_id: str
+    due_at: str
+
+    @property
+    def emergence_id(self) -> str:
+        return f"chat:care-emergence:renewed:{_digest(self.origin_id)}"
+
+    def emergence(self) -> LifeEvent:
+        return LifeEvent(
+            event_id=self.emergence_id,
+            occurrence_id=self.emergence_id,
+            sequence=0,
+            timestamp=self.due_at,
+            source=CARE_EMERGENCE_SOURCE,
+            source_instance_id=CARE_EMERGENCE_SOURCE,
+            channel=LifeEventChannel.PROACTIVE.value,
+            event_type=CARE_EMERGENCE_EVENT,
+            priority=int(LifeEventPriority.LOW),
+            salience=0.0,
+            causation_id=self.origin_id,
+            content=(
+                "你明确续约的在意点再次浮现。"
+                f"在末尾在意点池里查看 {self.item_id} 的当前内容和已有处理结果。"
+            ),
+            metadata={"care_item_id": self.item_id, "renewed": True},
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class _State:
     revision: int
     items: tuple[_Item, ...]
     quiet: _QuietInterval | None
+    renewals: tuple[_Renewal, ...] = ()
 
     def payload(self) -> dict[str, Any]:
         return {
             "items": [asdict(item) for item in self.items],
             "quiet": asdict(self.quiet) if self.quiet else None,
+            "renewals": [asdict(renewal) for renewal in self.renewals],
         }
 
 
@@ -189,7 +224,8 @@ class CarePool:
                 selection = quiet["selection"]
                 quiet["selection"] = _Item(**selection) if selection else None
                 quiet = _QuietInterval(**quiet)
-            return _State(record.revision, items, quiet)
+            renewals = tuple(_Renewal(**item) for item in record.payload.get("renewals", []))
+            return _State(record.revision, items, quiet, renewals)
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeStateCorrupt("CarePoolStateInvalid") from exc
 
@@ -235,9 +271,11 @@ class CarePool:
         return _Item(**event.metadata["after"])
 
     @staticmethod
-    def _replay(prior: LifeEvent, fingerprint: str) -> dict[str, Any]:
+    def _replay(
+        prior: LifeEvent, fingerprint: str, *, kind: str = CARE_POOL_MUTATION_EVENT,
+    ) -> dict[str, Any]:
         if (
-            prior.event_type != CARE_POOL_MUTATION_EVENT
+            prior.event_type != kind
             or prior.metadata.get("operation_sha256") != fingerprint
         ):
             raise CarePoolOperationConflict("CarePoolOperationPayloadChanged")
@@ -379,7 +417,114 @@ class CarePool:
                 },
             )
             try:
-                await self._commit_change(replace(state, items=change.items), event)
+                visible_ids = {item.item_id for item in change.items}
+                renewals = tuple(r for r in state.renewals if r.item_id in visible_ids)
+                await self._commit_change(
+                    replace(state, items=change.items, renewals=renewals), event,
+                )
+            except (RuntimeStateConflict, LifeEventOccurrenceConflict):
+                continue
+            return {**receipt, "idempotent_replay": False}
+        raise RuntimeStateConflict("CarePoolMutationConflict")
+
+    async def _delivery(self, emergence_id: str) -> str | None:
+        record = await self._store.get_state(DELIVERY_NAMESPACE, _digest(emergence_id))
+        return record.updated_at if record is not None else None
+
+    async def renew(
+        self,
+        *,
+        actor: str,
+        operation_id: str,
+        source_occurrence_id: str,
+        source_instance_id: str,
+        tool_call_id: str,
+        item_id: str,
+        emergence_id: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Schedule one additional emergence after a published opportunity."""
+
+        for value in (actor, operation_id, source_occurrence_id, source_instance_id, emergence_id, reason):
+            _text(value, maximum=512, required=True)
+        _text(tool_call_id, maximum=512)
+        if not _ITEM_ID.fullmatch(item_id):
+            raise ValueError("CarePoolItemIdInvalid")
+
+        occurrence = f"care-pool:renewal:{_digest(emergence_id)}"
+        fingerprint = _digest(_json({
+            "actor": actor,
+            "operation": operation_id,
+            "source": source_occurrence_id,
+            "instance": source_instance_id,
+            "tool_call": tool_call_id,
+            "item": item_id,
+            "emergence": emergence_id,
+            "reason": reason,
+        }))
+        origin = await self._events.get_by_occurrence_id(emergence_id)
+        if origin is None or not is_care_emergence(origin) or origin.metadata.get("care_item_id") != item_id:
+            raise CareItemUnavailable("CarePoolEmergenceUnavailable")
+        now = self._now().astimezone(UTC)
+        renewal: _Renewal | None = None
+        for _ in range(_RETRIES):
+            if (prior := await self._events.get_by_occurrence_id(occurrence)) is not None:
+                return self._replay(prior, fingerprint, kind=CARE_POOL_RENEWAL_EVENT)
+            state = await self._load()
+            if not any(item.item_id == item_id for item in self._visible(state)):
+                raise CareItemUnavailable("CareItemUnavailable")
+
+            active: list[_Renewal] = []
+            for existing in state.renewals:
+                if existing.item_id != item_id:
+                    active.append(existing)
+                elif existing.origin_id == emergence_id:
+                    prior = await self._events.get_by_occurrence_id(occurrence)
+                    if prior is None:
+                        raise RuntimeStateCorrupt("CarePoolRenewalReceiptMissing")
+                    return self._replay(prior, fingerprint, kind=CARE_POOL_RENEWAL_EVENT)
+                elif not await self._delivery(existing.emergence_id):
+                    if existing.emergence_id != emergence_id:
+                        raise CarePoolOperationConflict("CarePoolItemAlreadyRenewed")
+                    # Preserve the current occurrence until its heartbeat commits.
+                    active.append(existing)
+            if not (
+                self._matches_emergence(origin, state, allow_updated_item=True)
+                or await self._delivery(emergence_id)
+            ):
+                raise CareItemUnavailable("CarePoolEmergenceUnavailable")
+
+            if renewal is None:
+                delay = self._sample_minutes(self._quiet_min, self._quiet_max)
+                renewal = _Renewal(item_id, emergence_id, (now + timedelta(minutes=delay)).isoformat())
+            receipt = {
+                "action": "renew",
+                "item_id": item_id,
+                "emergence_id": emergence_id,
+                "next_due_at": renewal.due_at,
+                "mutation_occurrence_id": occurrence,
+            }
+            event = LifeEvent(
+                event_id=occurrence,
+                occurrence_id=occurrence,
+                sequence=0,
+                timestamp=now.isoformat(),
+                source="life_engine.care_pool",
+                channel=LifeEventChannel.LIFE.value,
+                event_type=CARE_POOL_RENEWAL_EVENT,
+                source_instance_id=source_instance_id,
+                correlation_id=source_occurrence_id,
+                causation_id=emergence_id,
+                content=reason,
+                metadata={
+                    "actor_consciousness_instance_id": actor,
+                    "tool_call_id": tool_call_id,
+                    "operation_sha256": fingerprint,
+                    "receipt": receipt,
+                },
+            )
+            try:
+                await self._commit_change(replace(state, renewals=(*active, renewal)), event)
             except (RuntimeStateConflict, LifeEventOccurrenceConflict):
                 continue
             return {**receipt, "idempotent_replay": False}
@@ -438,13 +583,16 @@ class CarePool:
             tuple(old.item_id for old in items[: -self._capacity]),
         )
 
-    def _emergence(self, state: _State) -> LifeEvent | None:
+    def _emergence(
+        self, state: _State, *, allow_updated_item: bool = False,
+    ) -> LifeEvent | None:
         quiet = state.quiet
         if quiet is None or quiet.selection is None:
             return None
         chosen = quiet.selection
         if not any(
-            item.item_id == chosen.item_id and item.version == chosen.version
+            item.item_id == chosen.item_id
+            and (allow_updated_item or item.version == chosen.version)
             for item in self._visible(state)
         ):
             return None
@@ -479,6 +627,7 @@ class CarePool:
         for _ in range(_RETRIES):
             state = await self._load()
             quiet = state.quiet
+            renewals = state.renewals
             if quiet is not None and quiet.inbound_position > inbound.sequence:
                 return None
             if quiet is None or quiet.inbound_id != inbound.occurrence_id:
@@ -490,7 +639,17 @@ class CarePool:
                 quiet = _QuietInterval(
                     inbound.occurrence_id, inbound.sequence, sampled_due
                 )
-            visible = self._visible(state)
+                # Finished renewals stay out of the natural draw until a new
+                # genuine message starts a different quiet interval.
+                arrivals = _time(inbound.recorded_at)
+                pending = []
+                for renewal in renewals:
+                    delivered_at = await self._delivery(renewal.emergence_id)
+                    if delivered_at is None or _time(delivered_at) >= arrivals:
+                        pending.append(renewal)
+                renewals = tuple(pending)
+            renewed_items = {renewal.item_id for renewal in renewals}
+            visible = tuple(item for item in self._visible(state) if item.item_id not in renewed_items)
             if (
                 quiet.selection is None
                 and visible
@@ -501,13 +660,37 @@ class CarePool:
                 quiet = replace(quiet, selection=proposed)
             if quiet == state.quiet:
                 return self._emergence(state)
-            selected = replace(state, quiet=quiet)
+            selected = replace(state, quiet=quiet, renewals=renewals)
             try:
                 await self._store.put_state(**self._state_write(selected))
             except RuntimeStateConflict:
                 continue
             return self._emergence(selected)
         raise RuntimeStateConflict("CarePoolEmergenceConflict")
+
+    async def due_renewals(self, inbound: LifeEvent) -> tuple[LifeEvent, ...]:
+        """Return stable next appearances whose origin was delivered and quiet time elapsed."""
+        state = await self._load()
+        quiet = state.quiet
+        now = self._now()
+        if quiet is None or quiet.inbound_id != inbound.occurrence_id or now < _time(quiet.due_at):
+            return ()
+        visible_ids = {item.item_id for item in self._visible(state)}
+        # If the natural origin can still be delivered, let its heartbeat
+        # finish first. A superseding inbound may make that old origin
+        # permanently ineligible, but it does not erase an explicit renewal.
+        active_origins = {renewal.emergence_id for renewal in state.renewals}
+        natural = self._emergence(state)
+        if natural is not None:
+            active_origins.add(natural.occurrence_id)
+        events = [
+            renewal.emergence() for renewal in state.renewals
+            if renewal.item_id in visible_ids
+            and now >= _time(renewal.due_at)
+            and (renewal.origin_id not in active_origins or await self._delivery(renewal.origin_id))
+            and not await self._delivery(renewal.emergence_id)
+        ]
+        return tuple(events)
 
     @staticmethod
     def _same_emergence(event: LifeEvent, expected: LifeEvent | None) -> bool:
@@ -520,6 +703,20 @@ class CarePool:
             and event.content == expected.content
         )
 
+    def _matches_emergence(
+        self, event: LifeEvent, state: _State, *, allow_updated_item: bool = False,
+    ) -> bool:
+        if not event.metadata.get("renewed"):
+            return self._same_emergence(
+                event, self._emergence(state, allow_updated_item=allow_updated_item),
+            )
+        if not any(item.item_id == event.metadata.get("care_item_id") for item in self._visible(state)):
+            return False
+        return any(
+            self._same_emergence(event, renewal.emergence()) for renewal in state.renewals
+            if renewal.emergence_id == event.occurrence_id
+        )
+
     async def current_emergence(
         self,
         event: LifeEvent,
@@ -527,13 +724,11 @@ class CarePool:
     ) -> bool:
         """Check current true inbound generation and exact selected visible version."""
 
-        if (
-            inbound is None
-            or not _is_inbound(inbound)
-            or event.causation_id != inbound.occurrence_id
+        if not event.metadata.get("renewed") and (
+            not _is_inbound(inbound) or event.causation_id != inbound.occurrence_id
         ):
             return False
-        return self._same_emergence(event, self._emergence(await self._load()))
+        return self._matches_emergence(event, await self._load())
 
     async def render_suffix(self, emergence: LifeEvent | None = None) -> str:
         """Return only the current request suffix, using the same view for both Sessions."""
@@ -542,7 +737,7 @@ class CarePool:
         selected = (
             emergence.metadata["care_item_id"]
             if emergence is not None
-            and self._same_emergence(emergence, self._emergence(state))
+            and self._matches_emergence(emergence, state)
             else None
         )
         view = {
@@ -550,6 +745,8 @@ class CarePool:
             "items": [item.view() for item in self._visible(state)],
             "emerged_item_id": selected,
         }
+        if selected is not None:
+            view["emergence_id"] = emergence.occurrence_id
         return (
             f"{CARE_POOL_SUFFIX_OPEN}\n{_prompt_json(view)}\n{CARE_POOL_SUFFIX_CLOSE}"
         )
