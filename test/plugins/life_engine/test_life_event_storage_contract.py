@@ -845,3 +845,106 @@ async def test_silence_revisit_publication_serializes_with_inbound(
             release_append.set()
         assert writing.result().occurrence_id == newer.occurrence_id
         assert polling.result() is None
+
+
+@pytest.mark.parametrize("received_in_block", [False, True])
+async def test_silence_revisit_opening_defers_once_and_respects_new_ingress(
+    tmp_path: Path, received_in_block: bool,
+) -> None:
+    from plugins.life_engine.service.opportunity_windows import DailyWindows
+    from plugins.life_engine.service.silence_revisit import SILENCE_REVISIT_EVENT, RevisitStore
+
+    now = datetime.fromisoformat("2026-11-21T23:05:00+08:00")
+    opening = datetime.fromisoformat("2026-11-22T08:00:00+08:00")
+    blocked = DailyWindows("Asia/Shanghai", ("23:00-08:00",))
+    async with _local_store(tmp_path) as (_, ledger, _, _):
+        def restart() -> RevisitStore:
+            return RevisitStore(
+                ledger, silence_minutes=30, default_delay_minutes=60,
+                now=lambda: now, blocked_windows=blocked,
+            )
+
+        inbound = _revisit_chat("before-overnight-block", now - timedelta(minutes=31))
+        await ledger.append(inbound)
+        assert await restart().poll() is None
+        now = opening - timedelta(minutes=10)
+        assert await restart().poll() is None
+        if received_in_block:
+            inbound = _revisit_chat("received-near-opening", now, stream_id="later")
+            await ledger.append(inbound)
+        now = opening - timedelta(seconds=1)
+        assert await restart().poll() is None
+        assert not any(event.event_type == SILENCE_REVISIT_EVENT for event in await ledger.read_tail(10))
+
+        due = opening
+        now = opening
+        if received_in_block:
+            assert await restart().poll() is None
+            due = opening + timedelta(minutes=20)
+            now = due
+        wake = await restart().poll()
+        assert wake is not None
+        assert datetime.fromisoformat(wake.timestamp) == due
+        assert wake.correlation_id == inbound.occurrence_id
+        assert wake.stream_id == inbound.stream_id
+        assert (await restart().poll()).occurrence_id == wake.occurrence_id
+        assert await restart().record_seen(wake.occurrence_id, stream_id=wake.stream_id)
+        assert await restart().poll() is None
+        assert sum(event.event_type == SILENCE_REVISIT_EVENT for event in await ledger.read_tail(10)) == 1
+
+
+async def test_pending_silence_revisit_stops_at_block_boundary_without_recreating_event(
+    tmp_path: Path,
+) -> None:
+    from plugins.life_engine.service.opportunity_windows import DailyWindows
+    from plugins.life_engine.service.silence_revisit import RevisitStore
+
+    now = datetime.fromisoformat("2026-11-21T23:59:59+08:00")
+    blocked = DailyWindows("Asia/Shanghai", ("00:00-08:00",))
+    async with _local_store(tmp_path) as (_, ledger, _, _):
+        def restart() -> RevisitStore:
+            return RevisitStore(
+                ledger, silence_minutes=30, default_delay_minutes=60,
+                now=lambda: now, blocked_windows=blocked,
+            )
+
+        await ledger.append(_revisit_chat("before-midnight", now - timedelta(minutes=31)))
+        wake = await restart().poll()
+        assert wake is not None
+        assert await restart().is_current(wake.occurrence_id, stream_id=wake.stream_id, require_pending=True)
+
+        now += timedelta(seconds=1)
+        assert await restart().poll() is None
+        assert not await restart().is_current(wake.occurrence_id, stream_id=wake.stream_id, require_pending=True)
+        assert await restart().is_current(wake.occurrence_id, stream_id=wake.stream_id)
+        now += timedelta(hours=8)
+        assert await restart().poll() == wake
+        assert await restart().is_current(wake.occurrence_id, stream_id=wake.stream_id, require_pending=True)
+
+
+async def test_silence_revisit_in_flight_delivery_can_finish_during_block(tmp_path: Path) -> None:
+    from plugins.life_engine.service.opportunity_windows import DailyWindows
+    from plugins.life_engine.service.silence_revisit import RevisitStore
+
+    now = datetime.fromisoformat("2026-11-21T23:59:59+08:00")
+    blocked = DailyWindows("Asia/Shanghai", ("00:00-08:00",))
+    async with _local_store(tmp_path) as (_, ledger, _, _):
+        revisit = RevisitStore(
+            ledger, silence_minutes=30, default_delay_minutes=60,
+            now=lambda: now, blocked_windows=blocked,
+        )
+        await ledger.append(_revisit_chat("in-flight-before-midnight", now - timedelta(minutes=31)))
+        wake = await revisit.poll()
+        assert wake is not None
+        now += timedelta(seconds=1)
+        assert await revisit.record_seen(wake.occurrence_id, stream_id=wake.stream_id)
+        assert await revisit.decide(
+            wake.occurrence_id, delay_minutes=3, action_id="wait", reason="finished model request",
+        )
+        assert await revisit.poll() is None
+
+        now += timedelta(hours=8)
+        resumed = await revisit.poll()
+        assert resumed is not None
+        assert resumed.metadata["ordinal"] == 2
+        assert datetime.fromisoformat(resumed.timestamp) == now

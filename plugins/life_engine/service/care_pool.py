@@ -18,6 +18,7 @@ from ..storage.event_contracts import LifeEventOccurrenceConflict
 from ..storage.runtime_adapters import SQLRuntimeStateStore
 from ..storage.runtime_contracts import RuntimeStateConflict, RuntimeStateCorrupt
 from .event_bus import LifeEvent, LifeEventChannel, LifeEventPriority
+from .opportunity_windows import DailyWindows, WindowSlot
 from .personal_opportunities import DELIVERY_NAMESPACE
 
 CARE_EMERGENCE_EVENT = "chat.care_emergence.available"
@@ -34,6 +35,8 @@ _SCHEMA = 1
 _RETRIES = 8
 _ITEM_ID = re.compile(r"care_[0-9a-f]{32}")
 _ITEM_HISTORY_PREFIX = "care-pool:item:"
+_WINDOW_DELIVERY_NAMESPACE = "life_engine.care_pool.window_delivery"
+_RENEWAL_DELIVERY_NAMESPACE = "life_engine.care_pool.renewal_delivery"
 
 
 class CarePoolOperationConflict(RuntimeError):
@@ -145,12 +148,23 @@ class _Renewal:
 
 
 @dataclass(frozen=True, slots=True)
+class _WindowPlan:
+    key: str
+    due_at: str
+    inbound_id: str = ""
+    inbound_position: int = 0
+    selection: _Item | None = None
+    renewal: _Renewal | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _State:
     revision: int
     items: tuple[_Item, ...]
     quiet: _QuietInterval | None
     renewals: tuple[_Renewal, ...] = ()
     pending: tuple[_Item, ...] = ()
+    window: _WindowPlan | None = None
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -158,6 +172,7 @@ class _State:
             "quiet": asdict(self.quiet) if self.quiet else None,
             "renewals": [asdict(renewal) for renewal in self.renewals],
             "pending": [asdict(item) for item in self.pending],
+            "window": asdict(self.window) if self.window else None,
         }
 
 
@@ -212,8 +227,11 @@ class CarePool:
         capacity: int = 5,
         quiet_min_minutes: int = 30,
         quiet_max_minutes: int = 60,
+        schedule: DailyWindows | None = None,
+        window_idle_minutes: int | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         sample_minutes: Callable[[int, int], int] = random.randint,
+        sample_window_offset: Callable[[int, int], int] = random.randint,
         pick: Callable[[Sequence[_Item]], _Item] = random.choice,
     ) -> None:
         if store.runtime is not event_store.runtime:
@@ -222,14 +240,25 @@ class CarePool:
             raise ValueError("CarePoolCapacityOutOfRange")
         if not 1 <= quiet_min_minutes <= quiet_max_minutes:
             raise ValueError("CarePoolQuietIntervalOutOfRange")
+        if window_idle_minutes is not None and window_idle_minutes < 0:
+            raise ValueError("CarePoolWindowIdleIntervalOutOfRange")
         self._store = store
         self._events = event_store
         self._capacity = capacity
         self._quiet_min = quiet_min_minutes
         self._quiet_max = quiet_max_minutes
+        self._schedule = schedule
+        self._window_idle = timedelta(
+            minutes=quiet_min_minutes if window_idle_minutes is None else window_idle_minutes,
+        )
         self._now = now
         self._sample_minutes = sample_minutes
+        self._sample_window_offset = sample_window_offset
         self._pick = pick
+
+    @property
+    def window_scheduling_enabled(self) -> bool:
+        return self._schedule is not None
 
     async def _load(self) -> _State:
         record = await self._store.get_state(_NAMESPACE, _STATE_KEY)
@@ -248,7 +277,16 @@ class CarePool:
                 quiet = _QuietInterval(**quiet)
             renewals = tuple(_Renewal(**item) for item in record.payload.get("renewals", []))
             pending = tuple(_Item(**item) for item in record.payload.get("pending", []))
-            return _State(record.revision, items, quiet, renewals, pending)
+            raw_window = record.payload.get("window")
+            window = None
+            if raw_window is not None:
+                values = dict(raw_window)
+                selection = values.get("selection")
+                renewal = values.get("renewal")
+                values["selection"] = _Item(**selection) if selection else None
+                values["renewal"] = _Renewal(**renewal) if renewal else None
+                window = _WindowPlan(**values)
+            return _State(record.revision, items, quiet, renewals, pending, window)
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeStateCorrupt("CarePoolStateInvalid") from exc
 
@@ -539,6 +577,38 @@ class CarePool:
         record = await self._store.get_state(DELIVERY_NAMESPACE, _digest(emergence_id))
         return record.updated_at if record is not None else None
 
+    async def _window_delivered(self, key: str) -> bool:
+        return await self._store.get_state(_WINDOW_DELIVERY_NAMESPACE, _digest(key)) is not None
+
+    async def _renewal_delivery(self, renewal: _Renewal) -> str | None:
+        receipt = await self._store.get_state(
+            _RENEWAL_DELIVERY_NAMESPACE, _digest(renewal.emergence_id),
+        )
+        return receipt.updated_at if receipt else await self._delivery(renewal.emergence_id)
+
+    @staticmethod
+    def delivery_receipt_writes(
+        event: LifeEvent, *, target: str,
+    ) -> tuple[dict[str, Any], ...]:
+        """Commit the calendar slot and renewal alongside the exact session receipt."""
+        key = event.metadata.get("care_window_key")
+        if not is_care_emergence(event) or not isinstance(key, str) or not key:
+            return ()
+        claims = [(_WINDOW_DELIVERY_NAMESPACE, key)]
+        renewal_id = event.metadata.get("care_renewal_id")
+        if isinstance(renewal_id, str) and renewal_id:
+            claims.append((_RENEWAL_DELIVERY_NAMESPACE, renewal_id))
+        return tuple(
+            {
+                "namespace": namespace,
+                "state_key": _digest(claim),
+                "expected_revision": 0,
+                "schema_version": _SCHEMA,
+                "payload": {"occurrence_id": event.occurrence_id, "target": target},
+            }
+            for namespace, claim in claims
+        )
+
     async def renew(
         self,
         *,
@@ -591,8 +661,10 @@ class CarePool:
                     if prior is None:
                         raise RuntimeStateCorrupt("CarePoolRenewalReceiptMissing")
                     return self._replay(prior, fingerprint, kind=CARE_POOL_RENEWAL_EVENT)
-                elif not await self._delivery(existing.emergence_id):
-                    if existing.emergence_id != emergence_id:
+                elif not await self._renewal_delivery(existing):
+                    if existing.emergence_id not in (
+                        emergence_id, origin.metadata.get("care_renewal_id"),
+                    ):
                         raise CarePoolOperationConflict("CarePoolItemAlreadyRenewed")
                     # Preserve the current occurrence until its heartbeat commits.
                     active.append(existing)
@@ -603,15 +675,21 @@ class CarePool:
                 raise CareItemUnavailable("CarePoolEmergenceUnavailable")
 
             if renewal is None:
-                delay = self._sample_minutes(self._quiet_min, self._quiet_max)
-                renewal = _Renewal(item_id, emergence_id, (now + timedelta(minutes=delay)).isoformat())
+                eligible = now
+                if not self.window_scheduling_enabled:
+                    delay = self._sample_minutes(self._quiet_min, self._quiet_max)
+                    eligible += timedelta(minutes=delay)
+                renewal = _Renewal(item_id, emergence_id, eligible.isoformat())
             receipt = {
                 "action": "keep",
                 "item_id": item_id,
                 "emergence_id": emergence_id,
-                "next_due_at": renewal.due_at,
                 "mutation_occurrence_id": occurrence,
             }
+            if self.window_scheduling_enabled:
+                receipt.update(status="pending_appearance_window", not_before=renewal.due_at)
+            else:
+                receipt["next_due_at"] = renewal.due_at
             event = LifeEvent(
                 event_id=occurrence,
                 occurrence_id=occurrence,
@@ -709,19 +787,29 @@ class CarePool:
             for item in state.items
         ):
             return None
-        event_id = f"chat:care-emergence:{_digest(quiet.inbound_id)}"
+        return self._natural_emergence(
+            chosen,
+            occurrence_id=f"chat:care-emergence:{_digest(quiet.inbound_id)}",
+            inbound_id=quiet.inbound_id,
+            due_at=quiet.due_at,
+        )
+
+    @staticmethod
+    def _natural_emergence(
+        chosen: _Item, *, occurrence_id: str, inbound_id: str, due_at: str,
+    ) -> LifeEvent:
         return LifeEvent(
-            event_id=event_id,
-            occurrence_id=event_id,
+            event_id=occurrence_id,
+            occurrence_id=occurrence_id,
             sequence=0,
-            timestamp=quiet.due_at,
+            timestamp=due_at,
             source=CARE_EMERGENCE_SOURCE,
             source_instance_id=CARE_EMERGENCE_SOURCE,
             channel=LifeEventChannel.PROACTIVE.value,
             event_type=CARE_EMERGENCE_EVENT,
             priority=int(LifeEventPriority.LOW),
             salience=0.0,
-            causation_id=quiet.inbound_id,
+            causation_id=inbound_id,
             content="安静时浮现的在意点。" + _prompt_json(chosen.view()),
             metadata={
                 "care_item_id": chosen.item_id,
@@ -729,6 +817,103 @@ class CarePool:
                 "source_ref": chosen.source_ref,
             },
         )
+
+    def _sample_window_plan(
+        self, slot: WindowSlot, earliest: datetime, inbound: LifeEvent,
+    ) -> _WindowPlan:
+        latest_offset = max(0, int((slot.end - earliest).total_seconds()) - 1)
+        due_at = earliest + timedelta(seconds=self._sample_window_offset(0, latest_offset))
+        return _WindowPlan(slot.key, due_at.isoformat(), inbound.occurrence_id, inbound.sequence)
+
+    async def _pick_window_candidate(
+        self, plan: _WindowPlan, state: _State, *, now: datetime,
+    ) -> _WindowPlan:
+        active_origin = None
+        if (
+            state.window is not None
+            and state.window.key == plan.key
+            and state.window.inbound_id == plan.inbound_id
+        ):
+            active_origin = self._window_emergence(state.window)
+        visible_ids = {item.item_id for item in state.items}
+        pending = [
+            renewal for renewal in state.renewals
+            if renewal.item_id in visible_ids and not await self._renewal_delivery(renewal)
+        ]
+        due = [
+            renewal for renewal in pending
+            if now >= _time(renewal.due_at)
+            and (
+                active_origin is None or active_origin.occurrence_id != renewal.origin_id
+                or await self._delivery(renewal.origin_id)
+            )
+        ]
+        renewal = min(due, key=lambda renewal: _time(renewal.due_at), default=None)
+        renewal_items = {renewal.item_id for renewal in pending}
+        natural_items = tuple(item for item in state.items if item.item_id not in renewal_items)
+        item = self._pick(natural_items) if renewal is None and natural_items else None
+        if renewal is None and item is None:
+            return plan
+        return replace(plan, selection=item, renewal=renewal)
+
+    def _window_emergence(self, plan: _WindowPlan) -> LifeEvent | None:
+        occurrence_id = f"chat:care-emergence:window:{_digest(_json([plan.key, plan.inbound_id]))}"
+        if plan.renewal is not None:
+            base = plan.renewal.emergence()
+            event = replace(
+                base, event_id=occurrence_id, occurrence_id=occurrence_id,
+                timestamp=plan.due_at,
+                metadata={**base.metadata, "care_renewal_id": plan.renewal.emergence_id},
+            )
+        elif plan.selection is not None:
+            event = self._natural_emergence(
+                plan.selection, occurrence_id=occurrence_id, inbound_id=plan.inbound_id,
+                due_at=plan.due_at,
+            )
+        else:
+            return None
+        return replace(
+            event,
+            metadata={**event.metadata, "care_window_key": plan.key, "care_inbound_id": plan.inbound_id},
+        )
+
+    async def reserve_window_emergence(self, inbound: LifeEvent | None) -> LifeEvent | None:
+        """Reserve one sampled wake time for the open slot, then select its candidate."""
+        if self._schedule is None or inbound is None or not _is_inbound(inbound):
+            return None
+        now = self._now().astimezone(UTC)
+        slot = self._schedule.active(now)
+        if slot is None or await self._window_delivered(slot.key):
+            return None
+        idle_until = _time(inbound.recorded_at) + self._window_idle
+        earliest = max(slot.start, now, idle_until)
+        if earliest >= slot.end:
+            return None
+
+        sampled = None
+        for _ in range(_RETRIES):
+            state = await self._load()
+            plan = state.window
+            if plan is not None and plan.inbound_position > inbound.sequence:
+                return None
+            if plan is None or plan.key != slot.key or plan.inbound_id != inbound.occurrence_id:
+                if sampled is None:
+                    sampled = self._sample_window_plan(slot, earliest, inbound)
+                plan = sampled
+            due = now >= max(_time(plan.due_at), idle_until)
+            if due and plan.selection is None and plan.renewal is None:
+                plan = await self._pick_window_candidate(plan, state, now=now)
+            if plan != state.window:
+                try:
+                    await self._store.put_state(**self._state_write(replace(state, window=plan)))
+                except RuntimeStateConflict:
+                    continue
+            if due:
+                event = self._window_emergence(plan)
+                if self._matches_emergence(event, state):
+                    return event
+            return None
+        raise RuntimeStateConflict("CarePoolWindowEmergenceConflict")
 
     async def reserve_emergence(self, inbound: LifeEvent | None) -> LifeEvent | None:
         """Sample a threshold and reserve at most one stable occurrence per inbound."""
@@ -757,7 +942,7 @@ class CarePool:
                 arrivals = _time(inbound.recorded_at)
                 pending = []
                 for renewal in renewals:
-                    delivered_at = await self._delivery(renewal.emergence_id)
+                    delivered_at = await self._renewal_delivery(renewal)
                     if delivered_at is None or _time(delivered_at) >= arrivals:
                         pending.append(renewal)
                 renewals = tuple(pending)
@@ -801,7 +986,7 @@ class CarePool:
             if renewal.item_id in visible_ids
             and now >= _time(renewal.due_at)
             and (renewal.origin_id not in active_origins or await self._delivery(renewal.origin_id))
-            and not await self._delivery(renewal.emergence_id)
+            and not await self._renewal_delivery(renewal)
         ]
         return tuple(events)
 
@@ -817,8 +1002,20 @@ class CarePool:
         )
 
     def _matches_emergence(
-        self, event: LifeEvent, state: _State, *, allow_updated_item: bool = False,
+        self, event: LifeEvent | None, state: _State, *, allow_updated_item: bool = False,
     ) -> bool:
+        if event is None:
+            return False
+        if event.metadata.get("care_window_key"):
+            return is_care_emergence(event) and any(
+                item.item_id == event.metadata.get("care_item_id")
+                and (
+                    allow_updated_item
+                    or event.metadata.get("renewed")
+                    or item.version == event.metadata.get("care_item_version")
+                )
+                for item in state.items
+            )
         if not event.metadata.get("renewed"):
             return self._same_emergence(
                 event, self._emergence(state, allow_updated_item=allow_updated_item),
@@ -834,14 +1031,45 @@ class CarePool:
         self,
         event: LifeEvent,
         inbound: LifeEvent | None,
+        *,
+        first_delivery: bool = False,
     ) -> bool:
-        """Check current true inbound generation and exact selected visible version."""
+        """Check first-delivery eligibility or the validity of an already seen item."""
+        if event.metadata.get("care_window_key"):
+            state = await self._load()
+            if not self._matches_emergence(event, state):
+                return False
+            if first_delivery:
+                return await self._window_delivery_current(event, state.window, inbound)
+            if state.window is not None and self._same_emergence(event, self._window_emergence(state.window)):
+                return True
+            stored = await self._events.get_by_occurrence_id(event.occurrence_id)
+            return self._same_emergence(event, stored)
 
+        if first_delivery and self.window_scheduling_enabled:
+            return False
         if not event.metadata.get("renewed") and (
             not _is_inbound(inbound) or event.causation_id != inbound.occurrence_id
         ):
             return False
         return self._matches_emergence(event, await self._load())
+
+    async def _window_delivery_current(
+        self, event: LifeEvent, plan: _WindowPlan | None, inbound: LifeEvent | None,
+    ) -> bool:
+        if self._schedule is None or plan is None or inbound is None or not _is_inbound(inbound):
+            return False
+        now = self._now().astimezone(UTC)
+        slot = self._schedule.active(now)
+        if (
+            slot is None or slot.key != plan.key
+            or plan.inbound_id != inbound.occurrence_id
+            or now < max(_time(plan.due_at), _time(inbound.recorded_at) + self._window_idle)
+            or not self._same_emergence(event, self._window_emergence(plan))
+            or await self._window_delivered(plan.key)
+        ):
+            return False
+        return plan.renewal is None or not await self._renewal_delivery(plan.renewal)
 
     async def render_suffix(self, emergence: LifeEvent | None = None) -> str:
         """Return only the current request suffix, using the same view for both Sessions."""

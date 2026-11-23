@@ -6,6 +6,8 @@ import hashlib
 import time
 from typing import Any
 
+from src.kernel.logger import get_logger
+
 from ..storage.runtime_contracts import RuntimeStateConflict
 from .event_bus import LifeEvent
 
@@ -25,6 +27,7 @@ class PersonalOpportunities:
     def __init__(self, service: Any) -> None:
         from ..opportunity.appointments import AppointmentStore
         from .care_pool import CarePool
+        from .opportunity_windows import DailyWindows
         from .silence_revisit import RevisitStore
 
         self.service = service
@@ -33,6 +36,8 @@ class PersonalOpportunities:
         if self.state is None:
             raise RuntimeError("PersonalOpportunitiesSelectedStorageRequired")
         config = service._cfg().opportunity
+        timezone = config.schedule_timezone or config.appointment_timezone
+        care_windows = config.care_windows
         self.appointments = AppointmentStore(self.state)
         self.care = CarePool(
             self.state,
@@ -40,6 +45,11 @@ class PersonalOpportunities:
             capacity=config.care_pool_capacity,
             quiet_min_minutes=config.care_quiet_min_minutes,
             quiet_max_minutes=config.care_quiet_max_minutes,
+            schedule=(
+                DailyWindows(timezone, care_windows, allow_full_day=True, reject_overlap=True)
+                if care_windows is not None else None
+            ),
+            window_idle_minutes=config.care_min_idle_minutes,
         )
         self.revisit = (
             RevisitStore(
@@ -49,10 +59,21 @@ class PersonalOpportunities:
                 delay_min_minutes=config.revisit_delay_min_minutes,
                 delay_max_minutes=config.revisit_delay_max_minutes,
                 prompt_path=service.workspace_directory / "REVISIT.md",
+                blocked_windows=(
+                    DailyWindows(timezone, config.revisit_blocked_windows)
+                    if config.revisit_blocked_windows else None
+                ),
             )
             if config.silence_revisit_enabled else None
         )
         self._queued_until: dict[str, float] = {}
+        if config.revisit_blocked_windows or care_windows is not None:
+            care_count = len(care_windows) if care_windows is not None else "legacy"
+            get_logger("life_engine").info(
+                f"主动机会时段已加载: timezone={timezone}, "
+                f"revisit_blocked={len(config.revisit_blocked_windows)}, "
+                f"care_windows={care_count}, care_idle_minutes={config.care_min_idle_minutes}"
+            )
 
     async def latest_inbound(self) -> LifeEvent | None:
         return await self.ledger.latest_chat_global_inbound()
@@ -75,15 +96,19 @@ class PersonalOpportunities:
         inbound = await self.latest_inbound()
         if inbound is None:
             return
-        natural = await self.care.reserve_emergence(inbound)
-        renewals = await self.care.due_renewals(inbound)
-        for emergence in (*renewals, natural):
+        if self.care.window_scheduling_enabled:
+            appearances = (await self.care.reserve_window_emergence(inbound),)
+        else:
+            natural = await self.care.reserve_emergence(inbound)
+            renewals = await self.care.due_renewals(inbound)
+            appearances = (*renewals, natural)
+        for emergence in appearances:
             if emergence is None or await self._has_seen(emergence):
                 continue
             latest = await self.latest_inbound()
             if latest is None or latest.occurrence_id != inbound.occurrence_id:
                 return
-            if await self.care.current_emergence(emergence, latest):
+            if await self.care.current_emergence(emergence, latest, first_delivery=True):
                 stream_id = await self._bind_care_route(emergence, latest.stream_id)
                 await self.ledger.append(emergence)
                 if stream_id:
@@ -145,15 +170,30 @@ class PersonalOpportunities:
 
     async def _record_seen(self, event: LifeEvent, *, target: str) -> None:
         key = self._receipt_key(event)
-        write = self._receipt_write(event, target=target)
+        writes = self._receipt_writes(event, target=target)
         if await self._has_seen(event):
             return
         try:
-            await self.state.put_state(**write)
+            if len(writes) == 1:
+                await self.state.put_state(**writes[0])
+            else:
+                stages = [self.state._state_write(**write) for write in writes]
+
+                async def commit(session: Any) -> None:
+                    for stage in stages:
+                        await stage(session)
+
+                await self.ledger._write(commit)
         except RuntimeStateConflict:
             record = await self.state.get_state(DELIVERY_NAMESPACE, key)
-            if record is None or record.payload != write["payload"]:
+            if record is None or record.payload != writes[0]["payload"]:
                 raise
+
+    def _receipt_writes(self, event: LifeEvent, *, target: str) -> tuple[dict[str, Any], ...]:
+        exact = self._receipt_write(event, target=target)
+        if self.is_care_emergence(event) and event.metadata.get("care_window_key"):
+            return (exact, *self.care.delivery_receipt_writes(event, target=target))
+        return (exact,)
 
     def _receipt_write(self, event: LifeEvent, *, target: str) -> dict[str, Any]:
         return {
@@ -203,7 +243,9 @@ class PersonalOpportunities:
             return (
                 await self._care_route(event) == stream_id
                 and (already_delivered or not await self._has_seen(event))
-                and await self.care.current_emergence(event, await self.latest_inbound())
+                and await self.care.current_emergence(
+                    event, await self.latest_inbound(), first_delivery=not already_delivered,
+                )
             )
         if not is_appointment_event(event, target="chatter"):
             return False
@@ -250,7 +292,9 @@ class PersonalOpportunities:
             return (
                 not await self._care_route(event)
                 and not await self._has_seen(event)
-                and await self.care.current_emergence(event, await self.latest_inbound())
+                and await self.care.current_emergence(
+                    event, await self.latest_inbound(), first_delivery=True,
+                )
             )
         return False
 
@@ -271,8 +315,9 @@ class PersonalOpportunities:
         self, events: tuple[LifeEvent, ...],
     ) -> tuple[dict[str, Any], ...]:
         return tuple(
-            self._receipt_write(event, target="heartbeat")
+            write
             for event in self.heartbeat_opportunities(events)
+            for write in self._receipt_writes(event, target="heartbeat")
         )
 
     async def require_current_heartbeat(self, events: tuple[LifeEvent, ...]) -> None:

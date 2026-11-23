@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -12,17 +14,22 @@ from plugins.life_engine.service.care_pool import (
     CARE_CAPACITY_REVIEW_EVENT,
     CARE_EMERGENCE_EVENT,
     CARE_EMERGENCE_SOURCE,
+    CarePool,
 )
 from plugins.life_engine.service.event_bus import LifeEvent
+from plugins.life_engine.service.opportunity_windows import DailyWindows
 from plugins.life_engine.service.personal_opportunities import (
     CARE_EMERGENCE_KIND,
     DELIVERY_NAMESPACE,
     PersonalOpportunities,
 )
+from plugins.life_engine.storage.event_factory import open_life_event_store
+from plugins.life_engine.storage.runtime_contracts import RuntimeStateConflict
 from src.core import managers
 from src.core.utils.llm_tool_call import ToolCallExecutionResult
 from src.kernel.llm import ToolCall, ToolResult
 from test.plugins.life_engine.test_chatter_qq_delivery_review import driver as driver
+from test.plugins.life_engine.test_runtime_state_storage_contract import _local_store
 
 
 async def test_opportunity_startup_uses_life_engine_workspace_template(tmp_path) -> None:
@@ -52,6 +59,9 @@ async def test_opportunity_startup_uses_life_engine_workspace_template(tmp_path)
                 revisit_default_delay_minutes=60, revisit_delay_min_minutes=5,
                 revisit_delay_max_minutes=120, care_pool_capacity=5,
                 care_quiet_min_minutes=30, care_quiet_max_minutes=60,
+                appointment_timezone="Asia/Shanghai", schedule_timezone=None,
+                care_windows=["11:30-13:30"], care_min_idle_minutes=30,
+                revisit_blocked_windows=["00:00-08:00"],
             ))
 
     personal = PersonalOpportunities(StartupService())
@@ -103,8 +113,65 @@ def _scheduler(inbound: LifeEvent | None, care: SimpleNamespace) -> PersonalOppo
     )
     personal.appointments = SimpleNamespace(poll=AsyncMock())
     personal.revisit = None
+    if isinstance(care, SimpleNamespace):
+        care.window_scheduling_enabled = False
     personal.care = care
     return personal
+
+
+async def test_windowed_care_routes_and_commits_exact_and_window_receipts(tmp_path) -> None:
+    now = datetime(2026, 11, 23, 0, 45, tzinfo=UTC)
+    inbound_at = now - timedelta(hours=1)
+    inbound = replace(
+        _event("chat.message.received", "inbound-window", "origin"),
+        event_id="chat_window_fixture",
+        recorded_at=inbound_at.isoformat(), timestamp=inbound_at.isoformat(),
+        source_instance_id="chat_global", channel="chat",
+    )
+
+    async with _local_store(tmp_path) as (runtime, store):
+        events = await open_life_event_store(runtime, initialize_schema=True)
+        schedule = DailyWindows("Asia/Shanghai", ["08:00-09:00", "11:30-13:30"])
+        care = CarePool(
+            store, event_store=events, now=lambda: now,
+            schedule=schedule, window_idle_minutes=30,
+            sample_window_offset=lambda earliest, _latest: earliest,
+        )
+        await care.manage(
+            actor="chat_global", operation_id="fixture-point",
+            source_occurrence_id="fixture-origin", source_instance_id="chat_global",
+            tool_call_id="fixture-tool", action="add",
+            content="a private fixture point", reason="fixture",
+        )
+        personal = _scheduler(inbound, care)
+        personal.ledger = events
+        personal.state = store
+        personal.latest_inbound = AsyncMock(return_value=inbound)
+        personal._active_care_stream = AsyncMock(return_value="origin")
+        await personal.poll()
+        wake = personal.service._wake_stream_for_personal_opportunity
+        wake.assert_awaited_once()
+        event = wake.await_args.args[0]
+        assert await personal.chatter_current(event.occurrence_id, stream_id="origin")
+        assert not await personal.heartbeat_current(event)
+
+        # A request started in the slot can commit its exact delivery after close.
+        now = datetime(2026, 11, 23, 1, 0, tzinfo=UTC)
+        assert not await personal.chatter_current(event.occurrence_id, stream_id="origin")
+        await personal.record_chatter_seen(event.occurrence_id, stream_id="origin")
+        await personal.record_chatter_seen(event.occurrence_id, stream_id="origin")
+        assert await personal._has_seen(event)
+
+        heart_writes = personal.heartbeat_receipt_writes((event,))
+        assert len(heart_writes) == 2
+        for write in heart_writes:
+            assert await store.get_state(write["namespace"], write["state_key"]) is not None
+
+        # A second occurrence contesting the same slot must also roll back its exact receipt.
+        competing = replace(event, occurrence_id="competing-occurrence", event_id="competing-occurrence")
+        with pytest.raises(RuntimeStateConflict):
+            await personal._record_seen(competing, target="heartbeat")
+        assert not await personal._has_seen(competing)
 
 
 @pytest.mark.parametrize("active_stream", [True, False])

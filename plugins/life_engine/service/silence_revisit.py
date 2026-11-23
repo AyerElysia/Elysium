@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ..storage.event_adapters import SQLLifeEventStore
+    from .opportunity_windows import DailyWindows
 
 SILENCE_REVISIT_EVENT = "chat.silence_revisit.available"
 _SILENCE_REVISIT_SEEN = "chat.silence_revisit.seen"
@@ -83,6 +84,7 @@ class RevisitStore:
         delay_min_minutes: int = 1,
         delay_max_minutes: int = 1440,
         prompt_path: Path | None = None,
+        blocked_windows: DailyWindows | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if (
@@ -98,6 +100,7 @@ class RevisitStore:
         self._delay_max = delay_max_minutes
         self._now = now
         self._prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
+        self._blocked_windows = blocked_windows
 
     @property
     def default_delay_minutes(self) -> int:
@@ -161,11 +164,15 @@ class RevisitStore:
                 raise
             return await asyncio.to_thread(_DEFAULT_PROMPT_PATH.read_text, encoding="utf-8")
 
+    def _delivery_open(self, at: datetime) -> bool:
+        return self._blocked_windows is None or self._blocked_windows.active(at) is None
+
     async def poll(self) -> LifeEvent | None:
         """Publish a unique due occurrence, or return the same unacknowledged one."""
         async def operation(session: AsyncSession) -> LifeEvent | None:
             inbound, head = await self._frontier(session)
-            if inbound is None:
+            now = self._now()
+            if inbound is None or not self._delivery_open(now):
                 return None
 
             ordinal = 1
@@ -193,7 +200,8 @@ class RevisitStore:
                 ordinal = int(head.metadata["ordinal"]) + 1
                 cause = head.occurrence_id
 
-            now = self._now()
+            if self._blocked_windows is not None:
+                due = self._blocked_windows.next_open(due)
             if now < due:
                 return None
             identity = _identity("wake", inbound.occurrence_id, str(ordinal))
@@ -241,7 +249,11 @@ class RevisitStore:
         """Check the same generation, ingress and optional pending delivery."""
         async def operation(session: AsyncSession) -> bool:
             inbound, head = await self._frontier(session)
-            if require_pending and (head is None or head.event_type != SILENCE_REVISIT_EVENT):
+            if require_pending and (
+                head is None
+                or head.event_type != SILENCE_REVISIT_EVENT
+                or not self._delivery_open(self._now())
+            ):
                 return False
             return self._is_current(inbound, head, occurrence_id, stream_id)
 

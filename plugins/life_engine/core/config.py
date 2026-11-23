@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import ClassVar
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 
 from src.app.plugin_system.base import BaseConfig, Field, SectionBase, config_section
 
@@ -773,6 +773,26 @@ class LifeEngineConfig(BaseConfig):
             default="Asia/Shanghai",
             description="未另选时区的预约使用的 IANA 时区。",
         )
+        schedule_timezone: str | None = Field(
+            default=None,
+            description="回望和在意点时间段使用的 IANA 时区。留空沿用预约时区。",
+        )
+        revisit_blocked_windows: list[str] = Field(
+            default_factory=list,
+            description="每天暂停回望的时间段，例如 23:00-07:00。空列表表示不限制。",
+        )
+        care_windows: list[str] | None = Field(
+            default_factory=str,
+            validate_default=True,
+            description=(
+                "每天允许在意点浮现的时间段，格式 HH:MM-HH:MM。"
+                "留空沿用原随机间隔，空列表暂停浮现。"
+            ),
+        )
+        care_min_idle_minutes: int = Field(
+            default=30, ge=0, strict=True,
+            description="启用在意点每日时间段后，距最近一条真实消息至少安静的分钟数。",
+        )
         care_pool_capacity: int = Field(
             default=5, ge=1, le=64,
             description="两个会话共享的当前在意点池容量。",
@@ -785,6 +805,26 @@ class LifeEngineConfig(BaseConfig):
             default=60, ge=1,
             description="随机在意点涌现区间的最长全域安静分钟数。",
         )
+
+        @field_validator("schedule_timezone", "care_windows", mode="before")
+        @classmethod
+        def _parse_optional_schedule_setting(cls, value: object) -> object:
+            # The TOML generator uses an empty string to represent no value.
+            # An empty list is a valid setting with a different meaning.
+            return None if value == "" else value
+
+        @model_validator(mode="after")
+        def _validate_schedule_windows(self) -> LifeEngineConfig.OpportunitySection:
+            from ..service.opportunity_windows import DailyWindows
+
+            timezone = self.schedule_timezone or self.appointment_timezone
+            if self.schedule_timezone is not None or self.revisit_blocked_windows:
+                DailyWindows(timezone, self.revisit_blocked_windows)
+            if self.care_windows is not None:
+                DailyWindows(
+                    timezone, self.care_windows, allow_full_day=True, reject_overlap=True,
+                )
+            return self
 
     @config_section("learning")
     class LearningSection(SectionBase):

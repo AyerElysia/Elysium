@@ -7867,11 +7867,14 @@ class LifeChatter(BaseChatter):
                                     ):
                                         decision_error = "这段静默回望已失效，未设定下一次回望。"
                                     elif delay is not None:
-                                        pass_result = f"已登记本轮决定，将在 {delay} 分钟后再次回望。"
+                                        pass_result = (
+                                            f"已登记本轮决定，预计 {delay} 分钟后再次回望。"
+                                            "到期若遇静默时段，会顺延到开放时。"
+                                        )
                                     else:
                                         pass_result = (
-                                            f"已登记本轮等待，将在默认的 {revisit.default_delay_minutes} "
-                                            "分钟后再次回望。"
+                                            f"已登记本轮等待，预计在默认的 {revisit.default_delay_minutes} "
+                                            "分钟后再次回望。到期若遇静默时段，会顺延到开放时。"
                                         )
                                 except ValueError as error:
                                     decision_error = str(error)

@@ -24,6 +24,7 @@ from plugins.life_engine.service.care_pool import (
     CarePoolOperationConflict,
 )
 from plugins.life_engine.service.event_bus import LifeEvent
+from plugins.life_engine.service.opportunity_windows import DailyWindows
 from plugins.life_engine.service.personal_opportunities import (
     DELIVERY_NAMESPACE,
     PersonalOpportunities,
@@ -648,3 +649,120 @@ async def test_care_renewal_respects_new_silence_and_item_removal(
         assert (await pool.manage(actor="chat_global", action="list"))["items"] == [
             second["item"]
         ]
+
+
+
+async def test_calendar_resamples_after_inbound_but_preserves_draw_across_restart(
+    tmp_path: Path,
+) -> None:
+    async with _local_store(tmp_path) as (runtime, store):
+        events = await open_life_event_store(runtime, initialize_schema=True)
+        start = datetime(2026, 11, 23, 12, tzinfo=UTC)
+        clock = start
+        windows = DailyWindows("UTC", ["12:00-12:08", "12:10-12:18"])
+        samples = []
+
+        def sample(low: int, high: int) -> int:
+            samples.append((low, high))
+            return 60 if len(samples) == 1 else 120
+
+        def restart() -> CarePool:
+            return CarePool(
+                store, event_store=events, schedule=windows, window_idle_minutes=2,
+                now=lambda: clock, sample_window_offset=sample,
+            )
+
+        pool = restart()
+        await _manage(pool, "calendar-item", action="add", content="note", reason="my note")
+        first = await events.append(_inbound("calendar-first", start - timedelta(minutes=10)))
+        assert await pool.reserve_window_emergence(first) is None
+        assert samples == [(0, 479)]
+        clock += timedelta(seconds=30)
+        assert await restart().reserve_window_emergence(first) is None
+        assert samples == [(0, 479)]
+
+        second = await events.append(_inbound("calendar-second", clock))
+        assert await restart().reserve_window_emergence(second) is None
+        assert len(samples) == 2
+        clock = start + timedelta(minutes=2, seconds=30)
+        assert await restart().reserve_window_emergence(second) is None
+        clock = start + timedelta(minutes=4, seconds=30)
+        selected = await restart().reserve_window_emergence(second)
+        assert selected is not None and selected.causation_id == second.occurrence_id
+        assert datetime.fromisoformat(selected.timestamp) == clock
+        assert await restart().reserve_window_emergence(second) == selected
+        assert len(samples) == 2
+        assert await restart().current_emergence(selected, second, first_delivery=True)
+        selected = await events.append(selected)
+        await _mark_emergence_seen(store, selected)
+        for claim in pool.delivery_receipt_writes(selected, target="heartbeat"):
+            await store.put_state(**claim)
+        assert await restart().reserve_window_emergence(second) is None
+
+        clock = start + timedelta(minutes=10)
+        assert await restart().reserve_window_emergence(second) is None
+        clock += timedelta(minutes=2)
+        next_slot = await restart().reserve_window_emergence(second)
+        assert next_slot is not None and next_slot.occurrence_id != selected.occurrence_id
+        assert next_slot.causation_id == second.occurrence_id
+        assert len(samples) == 3
+        assert not await restart().current_emergence(selected, second, first_delivery=True)
+        assert await restart().current_emergence(selected, second)
+        assert not await restart().current_emergence(replace(selected, content="changed"), second)
+
+
+async def test_calendar_renewal_survives_missed_slot_and_new_inbound(tmp_path: Path) -> None:
+    async with _local_store(tmp_path) as (runtime, store):
+        events = await open_life_event_store(runtime, initialize_schema=True)
+        start = datetime(2026, 11, 23, 12, tzinfo=UTC)
+        clock = start
+        windows = DailyWindows("UTC", [
+            "12:00-12:08", "12:10-12:18", "12:20-12:28", "12:30-12:38",
+        ])
+
+        def restart() -> CarePool:
+            return CarePool(
+                store, event_store=events, schedule=windows, window_idle_minutes=2,
+                now=lambda: clock, sample_window_offset=lambda low, high: low,
+                pick=lambda items: items[0],
+            )
+
+        async def delivered(event: LifeEvent) -> None:
+            await _mark_emergence_seen(store, event)
+            for claim in restart().delivery_receipt_writes(event, target="heartbeat"):
+                await store.put_state(**claim)
+
+        pool = restart()
+        kept = await _manage(pool, "kept-calendar", action="add", content="kept", reason="my note")
+        await _manage(pool, "second-calendar", action="add", content="other", reason="my note")
+        first = await events.append(_inbound("keep-calendar-first", start - timedelta(minutes=10)))
+        origin = await pool.reserve_window_emergence(first)
+        assert origin is not None
+        origin = await events.append(origin)
+        item_id = kept["item"]["item_id"]
+        receipt = await _renew(pool, "calendar-keep", item_id=item_id, emergence_id=origin.occurrence_id)
+        assert receipt["status"] == "pending_appearance_window"
+        reserved = await restart().reserve_window_emergence(first)
+        assert reserved is not None and reserved.occurrence_id == origin.occurrence_id
+        await delivered(origin)
+
+        clock = start + timedelta(minutes=10)
+        missed = await restart().reserve_window_emergence(first)
+        assert missed is not None and missed.metadata["care_item_id"] == item_id
+        missed = await events.append(missed)
+        clock = start + timedelta(minutes=18)
+        second = await events.append(_inbound("keep-calendar-second", clock))
+        assert await restart().reserve_window_emergence(second) is None
+        assert not await restart().current_emergence(missed, second, first_delivery=True)
+
+        clock = start + timedelta(minutes=20)
+        retry = await restart().reserve_window_emergence(second)
+        assert retry is not None and retry.occurrence_id != missed.occurrence_id
+        assert retry.metadata["care_renewal_id"] == missed.metadata["care_renewal_id"]
+        assert retry.causation_id == origin.occurrence_id
+        retry = await events.append(retry)
+        await delivered(retry)
+
+        clock = start + timedelta(minutes=30)
+        natural = await restart().reserve_window_emergence(second)
+        assert natural is not None and "care_renewal_id" not in natural.metadata
