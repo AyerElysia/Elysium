@@ -25,6 +25,39 @@ from src.kernel.llm import ToolCall, ToolResult
 from test.plugins.life_engine.test_chatter_qq_delivery_review import driver as driver
 
 
+async def test_opportunity_startup_uses_life_engine_workspace_template(tmp_path) -> None:
+    from plugins.life_engine.service.core import LifeEngineService
+
+    workspace = tmp_path / "configured-workspace"
+    workspace.mkdir()
+    (workspace / "REVISIT.md").write_text("workspace fixture", encoding="utf-8")
+
+    runtime = object()
+
+    class StartupService:
+        workspace_directory = LifeEngineService.workspace_directory
+
+        def _workspace_dir(self):
+            return workspace
+
+        def runtime_state_store(self):
+            return SimpleNamespace(runtime=runtime)
+
+        def _get_life_event_store(self):
+            return SimpleNamespace(runtime=runtime)
+
+        def _cfg(self):
+            return SimpleNamespace(opportunity=SimpleNamespace(
+                silence_revisit_enabled=True, silence_revisit_minutes=30,
+                revisit_default_delay_minutes=60, revisit_delay_min_minutes=5,
+                revisit_delay_max_minutes=120, care_pool_capacity=5,
+                care_quiet_min_minutes=30, care_quiet_max_minutes=60,
+            ))
+
+    personal = PersonalOpportunities(StartupService())
+    assert await personal.revisit._prompt_template() == "workspace fixture"
+
+
 def _event(kind: str, occurrence_id: str, stream_id: str = "") -> LifeEvent:
     return LifeEvent(
         event_id=occurrence_id,
