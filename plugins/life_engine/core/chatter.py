@@ -46,6 +46,7 @@ from src.kernel.llm import (
     Content,
     Image,
     LLMPayload,
+    LLMTimeoutError,
     ReasoningText,
     Text,
     ToolCall,
@@ -385,6 +386,14 @@ class _QQDeliveryReview:
     queried: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _RevisitWait:
+    occurrence_id: str
+    action_id: str
+    reason: str
+    delay_minutes: int | None
+
+
 @dataclass
 class _WorkflowRuntime:
     """enhanced 模式运行时状态。"""
@@ -401,6 +410,9 @@ class _WorkflowRuntime:
     maintenance_rounds: int = 0
     seen_personal_opportunities: set[str] = field(default_factory=set)
     revisit_reply_followup: bool = False
+    revisit_reflection_id: str = ""
+    revisit_reflection_retry_id: str = ""
+    deferred_revisit_wait: _RevisitWait | None = None
     qq_delivery_review: _QQDeliveryReview | None = None
     pending_life_context_high_water: int = 0
     # 接收一批未读前的 payload 快照，用于初次模型请求失败时完整回滚。
@@ -1193,7 +1205,8 @@ class LifePassAndWaitAction(BaseAction):
         "跳过本次动作，不进行任何操作，但保持对话继续，等待用户新消息。"
         "若当前不需要回复，就使用本工具等待用户的下一条消息。"
         "用 reason 说明为什么选择等待。静默回望中可另填 delay（整数分钟）指定下次"
-        "唤醒，也可以先行动再设置。省略 delay 时按默认间隔再次回望。"
+        "唤醒。回望时提交 revisit_monologue，可选填下次想留意的 next_focus。"
+        "你可以在同一轮提交其他动作和这个等待决定。"
     )
 
     chatter_allow: list[str] = ["life_chatter"]
@@ -1202,6 +1215,10 @@ class LifePassAndWaitAction(BaseAction):
         self,
         reason: str,
         delay: Annotated[int | None, "仅静默回望可用，下次回望间隔（整数分钟）"] = None,
+        revisit_monologue: Annotated[
+            str | None, "回望时必填，你亲自写的第一人称私人短独白",
+        ] = None,
+        next_focus: Annotated[str | None, "回望时可填，下次想继续留意的一件事"] = None,
     ) -> tuple[bool, str]:
         """跳过本轮动作并等待新消息。
 
@@ -1211,8 +1228,8 @@ class LifePassAndWaitAction(BaseAction):
                 "上一轮已回应完整，没有新的信息差"、"当前情绪状态更想
                 安静陪伴"）。原因会原样记录，作为主体决策的留痕。
         """
-        if delay is not None:
-            return False, "回望延时必须在当前主意识回望轮次提交。"
+        if delay is not None or revisit_monologue is not None or next_focus is not None:
+            return False, "回望参数必须在当前主意识回望轮次提交。"
         logger.info(
             f"life_pass_and_wait 调用，原因: {reason}"
         )
@@ -4917,6 +4934,9 @@ class LifeChatter(BaseChatter):
             rt.active_unread_turn_key = ""
             rt.seen_personal_opportunities.clear()
             rt.revisit_reply_followup = False
+            rt.revisit_reflection_id = ""
+            rt.revisit_reflection_retry_id = ""
+            rt.deferred_revisit_wait = None
             rt.qq_delivery_review = None
         if rt.phase == to_phase:
             return
@@ -5077,6 +5097,7 @@ class LifeChatter(BaseChatter):
         # （路由只在 WAIT_USER 跑过一次；新消息可能改变"必须回复"判定）
         has_real_unread = self._should_force_reply_for_unread_batch(delta)
         if has_real_unread and rt.qq_delivery_review:
+            rt.deferred_revisit_wait = None
             rt.qq_delivery_review = None
             rt.unreads = list(delta)
             rt.active_unread_turn_key = self._unread_turn_key(rt.unreads, chat_stream.stream_id)
@@ -5674,6 +5695,47 @@ class LifeChatter(BaseChatter):
         if not cls._message_flag(message, "is_personal_opportunity_trigger"):
             return ""
         return str(message.extra.get("personal_opportunity_occurrence_id") or "").strip()
+
+    @classmethod
+    def _revisit_wake_id(cls, rt: _WorkflowRuntime, *, seen_only: bool = True) -> str:
+        for message in reversed(rt.unreads):
+            if message.extra.get("personal_opportunity_kind") != "revisit":
+                continue
+            wake_id = cls._personal_opportunity_id(message)
+            if wake_id and (not seen_only or wake_id in rt.seen_personal_opportunities):
+                return wake_id
+        return ""
+
+    @classmethod
+    async def _audit_missing_revisit_reflection(
+        cls, rt: _WorkflowRuntime, service: Any, stream_id: str, reason: str,
+    ) -> None:
+        wake_id = cls._revisit_wake_id(rt, seen_only=False)
+        store = getattr(service, "_revisit_store", None)
+        if not wake_id or not store or rt.revisit_reflection_id == wake_id:
+            return
+        try:
+            await store.record_missing_reflection(wake_id, stream_id=stream_id, reason=reason)
+        except Exception as error:  # noqa: BLE001 - keep the original failure visible
+            logger.warning(f"回望未生成独白的状态落账失败: error_type={type(error).__name__}")
+
+    @staticmethod
+    async def _finish_deferred_revisit_wait(rt: _WorkflowRuntime, store: Any) -> None:
+        pending = rt.deferred_revisit_wait
+        if pending is None:
+            return
+        if store is None:
+            raise RuntimeError("RevisitStoreUnavailable")
+        try:
+            await store.decide(
+                pending.occurrence_id,
+                delay_minutes=pending.delay_minutes,
+                action_id=pending.action_id,
+                reason=pending.reason,
+            )
+        except ValueError as error:
+            logger.warning(f"回望复核结束后无法登记等待决定: error_type={type(error).__name__}")
+        rt.deferred_revisit_wait = None
 
     @staticmethod
     def _personal_opportunity_part_id(part: Content) -> str:
@@ -6815,6 +6877,13 @@ class LifeChatter(BaseChatter):
                             )
                             raise
                         except Exception as fallback_error:
+                            await self._audit_missing_revisit_reflection(
+                                rt, service, stream_id, "model_request_failed",
+                            )
+                            if rt.qq_delivery_review is not None:
+                                await self._finish_deferred_revisit_wait(
+                                    rt, getattr(service, "_revisit_store", None),
+                                )
                             self._discard_pending_memory_recall_deliveries(
                                 pending_memory_recall_delivery_ids
                             )
@@ -6839,6 +6908,14 @@ class LifeChatter(BaseChatter):
                                 await complete_active_initiative_outreach("failed")
                             return Failure("LLM 请求失败", fallback_error)
                     else:
+                        if not is_subject_window_overflow_error(error):
+                            await self._audit_missing_revisit_reflection(
+                                rt, service, stream_id, "model_request_failed",
+                            )
+                            if rt.qq_delivery_review is not None:
+                                await self._finish_deferred_revisit_wait(
+                                    rt, getattr(service, "_revisit_store", None),
+                                )
                         self._discard_pending_memory_recall_deliveries(
                             pending_memory_recall_delivery_ids
                         )
@@ -6882,6 +6959,13 @@ class LifeChatter(BaseChatter):
                                     f"({error.timeout_seconds:.0f}s)，"
                                     "当前任务已明确标记失败"
                                 )
+                        elif isinstance(error, (TimeoutError, LLMTimeoutError)):
+                            failure_message = (
+                                "候选模型请求超时，待处理消息已保留"
+                                if initial_turn else "后续候选模型请求超时，当前任务已标记失败"
+                            )
+                            logger.warning(f"life_chatter {failure_message}")
+                            logger.debug("life_chatter 候选模型超时详情", exc_info=True)
                         else:
                             logger.error(f"LLM 请求失败: {error}", exc_info=True)
                             failure_message = "LLM 请求失败"
@@ -7034,6 +7118,81 @@ class LifeChatter(BaseChatter):
                     list(getattr(llm_response, "payloads", None) or [])
                 )
 
+                revisit_occurrence = self._revisit_wake_id(rt)
+                revisit = getattr(service, "_revisit_store", None)
+                if revisit_occurrence and not compression_turn_required:
+                    if revisit is None:
+                        raise RuntimeError("RevisitStoreUnavailable")
+                    current = await service.personal_opportunity_current(
+                        revisit_occurrence, stream_id=stream_id, already_delivered=True,
+                    )
+                    if rt.revisit_reflection_id != revisit_occurrence and rt.qq_delivery_review is None:
+                        closing_calls = [call for call in call_list if call.name == _PASS_AND_WAIT]
+                        if len(closing_calls) == 1:
+                            closing = closing_calls[0]
+                            args = closing.args if isinstance(closing.args, dict) else {}
+                            monologue = args.get("revisit_monologue")
+                            if isinstance(monologue, str) and monologue.strip():
+                                try:
+                                    if await revisit.record_reflection(
+                                        revisit_occurrence,
+                                        stream_id=stream_id,
+                                        action_id=str(closing.id),
+                                        monologue=monologue,
+                                        next_focus=args.get("next_focus"),
+                                    ):
+                                        rt.revisit_reflection_id = revisit_occurrence
+                                except ValueError:
+                                    pass  # The bounded correction below lets the subject resubmit.
+
+                        if current and rt.revisit_reflection_id != revisit_occurrence:
+                            for call in call_list:
+                                llm_response.add_payload(LLMPayload(
+                                    ROLE.TOOL_RESULT,
+                                    ToolResult(
+                                        value="本轮动作尚未执行。请先提交回望独白。",
+                                        call_id=call.id,
+                                        name=call.name,
+                                    ),
+                                ))
+                            await self._record_conscious_tool_results(
+                                service, call_list, llm_response,
+                                stream_id=stream_id,
+                                turn_occurrence_id=rt.active_unread_turn_key,
+                                source_instance_id=source_instance_id,
+                                activity_ids=activity_ids,
+                                outcomes={
+                                    str(call.id): {
+                                        "success": False,
+                                        "technical_outcome": "revisit_reflection_required",
+                                    }
+                                    for call in call_list
+                                },
+                            )
+                            if rt.revisit_reflection_retry_id == revisit_occurrence:
+                                await self._audit_missing_revisit_reflection(
+                                    rt, service, stream_id, "reflection_not_submitted",
+                                )
+                                if self._has_tool_result_tail(llm_response):
+                                    llm_response.add_payload(
+                                        LLMPayload(ROLE.ASSISTANT, Text(_SUSPEND_TEXT))
+                                    )
+                                self._transition(rt, _Phase.WAIT_USER, "revisit reflection missing")
+                                await self._save_rolling_context_snapshot(llm_response)
+                                return Wait()
+                            rt.revisit_reflection_retry_id = revisit_occurrence
+                            self._append_follow_up_user_instruction(
+                                llm_response,
+                                f"（本次回望需要一个 `{_PASS_AND_WAIT}` 调用。"
+                                "请将你自己的一两句独白填入 revisit_monologue，"
+                                "reason 写收尾的理由。如你仍决定行动，可同轮重新提交所选动作。）",
+                            )
+                            self._transition(rt, _Phase.FOLLOW_UP, "revisit reflection correction")
+                            await self._save_rolling_context_snapshot(llm_response)
+                            return Success("revisit reflection correction")
+                    if not current:
+                        revisit_occurrence = ""
+
                 # 空 call_list：纯文本是内心独白；空响应继续 loop（当作模型在想）。
                 if not call_list:
                     response_text = str(response_msg or "").strip()
@@ -7064,6 +7223,7 @@ class LifeChatter(BaseChatter):
                         logger.debug("life_chatter 本轮空响应，继续 loop")
 
                     if rt.qq_delivery_review is not None:
+                        await self._finish_deferred_revisit_wait(rt, revisit)
                         self._transition(rt, _Phase.WAIT_USER, "QQ delivery review ended")
                         await self._save_rolling_context_snapshot(llm_response)
                         return Wait()
@@ -7131,14 +7291,6 @@ class LifeChatter(BaseChatter):
                 personal_occurrences = {
                     self._personal_opportunity_id(msg) for msg in rt.unreads
                 } - {""}
-                revisit_occurrence = next(
-                    (
-                        self._personal_opportunity_id(msg) for msg in rt.unreads
-                        if msg.extra.get("personal_opportunity_kind") == "revisit"
-                        and self._personal_opportunity_id(msg)
-                    ),
-                    "",
-                )
                 personal_only = bool(personal_occurrences) and all(
                     self._personal_opportunity_id(msg) for msg in rt.unreads
                 )
@@ -7418,6 +7570,10 @@ class LifeChatter(BaseChatter):
                         else {}
                     )
                     reason = log_args.pop("reason", "未提供原因")
+                    monologue = next_focus = None
+                    if call_name == _PASS_AND_WAIT:
+                        monologue = log_args.pop("revisit_monologue", None)
+                        next_focus = log_args.pop("next_focus", None)
                     logger.debug(
                         f"LLM 调用 {call_name}，原因: {reason}，参数: {log_args}"
                     )
@@ -7688,27 +7844,39 @@ class LifeChatter(BaseChatter):
                         pass_result = "ok"
                         decision_error = ""
                         if revisit_occurrence:
-                            revisit = getattr(service, "_revisit_store", None)
-                            try:
-                                if revisit is None or not await revisit.decide(
-                                    revisit_occurrence,
-                                    delay_minutes=delay,
-                                    action_id=str(call.id),
-                                    reason=reason if isinstance(reason, str)
-                                    and isinstance(call.args, dict) and "reason" in call.args else "",
-                                ):
-                                    decision_error = "这段静默回望已失效，未设定下一次回望。"
-                                elif delay is not None:
-                                    pass_result = f"已登记本轮决定，将在 {delay} 分钟后再次回望。"
+                            wait_reason = (
+                                reason if isinstance(reason, str)
+                                and isinstance(call.args, dict) and "reason" in call.args else ""
+                            )
+                            if qq_delivery_issue or (qq_review is not None and rt.deferred_revisit_wait):
+                                if not wait_reason.strip() or (delay is not None and type(delay) is not int):
+                                    decision_error = "回望等待需要理由，delay 须为整数分钟。"
                                 else:
-                                    pass_result = (
-                                        f"已登记本轮等待，将在默认的 {revisit.default_delay_minutes} "
-                                        "分钟后再次回望。"
-                                    )
-                            except ValueError as error:
-                                decision_error = str(error)
-                        elif delay is not None:
-                            decision_error = "只有当前静默回望轮次可以设定 delay。"
+                                    if qq_delivery_issue or delay is not None:
+                                        rt.deferred_revisit_wait = _RevisitWait(
+                                            revisit_occurrence, str(call.id), wait_reason, delay,
+                                        )
+                                    pass_result = "独白已保存，等待决定将在 QQ 发送复核结束后登记。"
+                            else:
+                                try:
+                                    if not await revisit.decide(
+                                        revisit_occurrence,
+                                        delay_minutes=delay,
+                                        action_id=str(call.id),
+                                        reason=wait_reason,
+                                    ):
+                                        decision_error = "这段静默回望已失效，未设定下一次回望。"
+                                    elif delay is not None:
+                                        pass_result = f"已登记本轮决定，将在 {delay} 分钟后再次回望。"
+                                    else:
+                                        pass_result = (
+                                            f"已登记本轮等待，将在默认的 {revisit.default_delay_minutes} "
+                                            "分钟后再次回望。"
+                                        )
+                                except ValueError as error:
+                                    decision_error = str(error)
+                        elif delay is not None or monologue is not None or next_focus is not None:
+                            decision_error = "只有当前静默回望轮次可以提交回望参数。"
                         if decision_error:
                             llm_response.add_payload(LLMPayload(
                                 ROLE.TOOL_RESULT,
@@ -7721,8 +7889,14 @@ class LifeChatter(BaseChatter):
                             continue
                         activity_outcomes[str(getattr(call, "id", "") or "")] = {
                             "success": True,
-                            "technical_outcome": "passed",
+                            "technical_outcome": "revisit_wait_deferred" if qq_delivery_issue and revisit_occurrence else "passed",
                         }
+                        if qq_delivery_issue and revisit_occurrence:
+                            llm_response.add_payload(LLMPayload(
+                                ROLE.TOOL_RESULT,
+                                ToolResult(value=pass_result, call_id=call.id, name=call_name),
+                            ))
+                            continue
                         if service is not None and autonomy_occurrences:
                             await service.complete_autonomy_occurrences(
                                 autonomy_occurrences,
@@ -7987,6 +8161,7 @@ class LifeChatter(BaseChatter):
                         llm_response.add_payload(
                             LLMPayload(ROLE.ASSISTANT, Text(_SUSPEND_TEXT))
                         )
+                    await self._finish_deferred_revisit_wait(rt, revisit)
                     self._transition(rt, _Phase.WAIT_USER, "QQ delivery review ended")
                     await self._save_rolling_context_snapshot(llm_response)
                     return Wait()

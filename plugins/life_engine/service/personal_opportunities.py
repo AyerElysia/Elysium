@@ -48,6 +48,7 @@ class PersonalOpportunities:
                 default_delay_minutes=config.revisit_default_delay_minutes,
                 delay_min_minutes=config.revisit_delay_min_minutes,
                 delay_max_minutes=config.revisit_delay_max_minutes,
+                prompt_path=service.workspace_directory() / "REVISIT.md",
             )
             if config.silence_revisit_enabled else None
         )

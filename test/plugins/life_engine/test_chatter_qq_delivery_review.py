@@ -35,7 +35,7 @@ def driver(monkeypatch):
         stream_id=_SOURCE,
         content="fixture replay marker",
         is_personal_opportunity_trigger=True,
-        personal_opportunity_kind="revisit",
+        personal_opportunity_kind="appointment",
         personal_opportunity_occurrence_id="fixture-quiet",
     )
 
@@ -98,7 +98,7 @@ def driver(monkeypatch):
 
     yield SimpleNamespace(
         drive=drive, executions=executions, outputs=outputs, response=response,
-        stream=stream, runtime=runtime, reach=reach, chatter=chatter, service=service,
+        stream=stream, runtime=runtime, reach=reach, chatter=chatter, service=service, unread=unread,
     )
     LifeChatter.reset_global_runtime()
 
@@ -238,3 +238,55 @@ async def test_file_action_only_tags_concrete_qq_outcomes(
     success, detail = await action.execute(str(file))
     assert not success
     assert getattr(detail, "technical_outcome", "") == technical
+
+
+
+def _enable_revisit(driver):
+    driver.unread.extra["personal_opportunity_kind"] = "revisit"
+    driver.service._revisit_store = SimpleNamespace(
+        record_reflection=AsyncMock(return_value=True),
+        record_missing_reflection=AsyncMock(return_value=True),
+        decide=AsyncMock(return_value=True),
+        default_delay_minutes=60,
+    )
+    return driver.service._revisit_store
+
+
+async def test_revisit_records_note_and_reviews_failed_send_before_scheduling(driver):
+    store = _enable_revisit(driver)
+    close = ToolCall("close", "action-life_pass_and_wait", {
+        "reason": "等她忙完",
+        "revisit_monologue": "我还记得那扇亮着灯的窗。",
+        "next_focus": "问问她看到的月亮",
+        "delay": 15,
+    })
+    driver.outputs["first"] = ToolCallExecutionResult(
+        True, False, technical_outcome="delivery_unknown",
+    )
+    assert isinstance(await driver.drive(close, _speech("first")), Success)
+    store.record_reflection.assert_awaited_once_with(
+        "fixture-quiet", stream_id=_SOURCE, action_id="close",
+        monologue=close.args["revisit_monologue"], next_focus=close.args["next_focus"],
+    )
+    assert driver.executions == ["first"]
+    assert len(_notices(driver.response)) == 1
+    store.decide.assert_not_awaited()
+
+    assert isinstance(await driver.drive(), Wait)
+    store.decide.assert_awaited_once_with(
+        "fixture-quiet", delay_minutes=15, action_id="close", reason="等她忙完",
+    )
+    store.record_missing_reflection.assert_not_awaited()
+
+
+async def test_revisit_allows_one_correction_then_records_missing_without_sending(driver):
+    store = _enable_revisit(driver)
+    assert isinstance(await driver.drive(_speech("withheld-first")), Success)
+    store.record_missing_reflection.assert_not_awaited()
+    assert isinstance(await driver.drive(_speech("withheld-second")), Wait)
+    assert not driver.executions
+    store.record_reflection.assert_not_awaited()
+    store.decide.assert_not_awaited()
+    store.record_missing_reflection.assert_awaited_once_with(
+        "fixture-quiet", stream_id=_SOURCE, reason="reflection_not_submitted",
+    )

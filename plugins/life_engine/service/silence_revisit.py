@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+from sqlalchemy import text
 
 from .event_bus import LifeEvent, LifeEventChannel, LifeEventPriority
 
@@ -17,8 +22,11 @@ if TYPE_CHECKING:
 SILENCE_REVISIT_EVENT = "chat.silence_revisit.available"
 _SILENCE_REVISIT_SEEN = "chat.silence_revisit.seen"
 _SILENCE_REVISIT_DECIDED = "chat.silence_revisit.decided"
+_SILENCE_REVISIT_REFLECTED = "chat.silence_revisit.reflected"
+_SILENCE_REVISIT_REFLECTION_MISSING = "chat.silence_revisit.reflection_missing"
 _SILENCE_REVISIT_SOURCE = "infrastructure:chat-global-silence-revisit"
 _PREFIX = "chat:silence-revisit:v2:"
+_DEFAULT_PROMPT_PATH = Path(__file__).resolve().parents[1] / "templates" / "REVISIT.md"
 
 
 def _identity(kind: str, *parts: str) -> str:
@@ -43,6 +51,7 @@ def _event(
     cause: str,
     content: str,
     metadata: dict[str, object],
+    source_instance_id: str = _SILENCE_REVISIT_SOURCE,
 ) -> LifeEvent:
     return LifeEvent(
         event_id=identity,
@@ -50,7 +59,7 @@ def _event(
         sequence=0,
         timestamp=when.astimezone(UTC).isoformat(),
         source=_SILENCE_REVISIT_SOURCE,
-        source_instance_id=_SILENCE_REVISIT_SOURCE,
+        source_instance_id=source_instance_id,
         channel=LifeEventChannel.PROACTIVE.value,
         event_type=kind,
         stream_id=stream_id,
@@ -73,6 +82,7 @@ class RevisitStore:
         default_delay_minutes: int,
         delay_min_minutes: int = 1,
         delay_max_minutes: int = 1440,
+        prompt_path: Path | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if (
@@ -87,6 +97,7 @@ class RevisitStore:
         self._delay_min = delay_min_minutes
         self._delay_max = delay_max_minutes
         self._now = now
+        self._prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
 
     @property
     def default_delay_minutes(self) -> int:
@@ -117,6 +128,39 @@ class RevisitStore:
             )
         return row
 
+    async def _last_next_focus(self, session: AsyncSession) -> str:
+        prefix = f"{_PREFIX}reflection"
+        result = await session.execute(
+            text(
+                """SELECT ingest_position, occurrence_id, source_sequence,
+                    recorded_at, payload_json FROM raw_life_events
+                    WHERE source_event_id >= :prefix AND source_event_id < :prefix_end
+                    ORDER BY ingest_position DESC LIMIT 1"""
+            ),
+            {"prefix": f"{prefix}:", "prefix_end": f"{prefix};"},
+        )
+        row = result.mappings().first()
+        if row is None:
+            return "无"
+        note = self._ledger._decode_event(row)
+        focus = note.metadata.get("next_focus")
+        if (
+            note.event_type != _SILENCE_REVISIT_REFLECTED
+            or note.source_instance_id != "chat_global"
+            or not isinstance(focus, str) or not focus
+        ):
+            return "无"
+        # Quote authored text as data within the personal-opportunity wrapper.
+        return json.dumps(focus, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
+
+    async def _prompt_template(self) -> str:
+        try:
+            return await asyncio.to_thread(self._prompt_path.read_text, encoding="utf-8")
+        except FileNotFoundError:
+            if self._prompt_path == _DEFAULT_PROMPT_PATH:
+                raise
+            return await asyncio.to_thread(_DEFAULT_PROMPT_PATH.read_text, encoding="utf-8")
+
     async def poll(self) -> LifeEvent | None:
         """Publish a unique due occurrence, or return the same unacknowledged one."""
         async def operation(session: AsyncSession) -> LifeEvent | None:
@@ -130,7 +174,6 @@ class RevisitStore:
             # so late provider delivery and replay cannot move it backwards.
             inbound_at = _time(inbound.recorded_at or inbound.timestamp)
             due = inbound_at + self._first_delay
-            reason = ""
             if head is not None:
                 if head.event_type == SILENCE_REVISIT_EVENT:
                     return head
@@ -149,24 +192,19 @@ class RevisitStore:
                     raise ValueError("SilenceRevisitNextDueInvalid")
                 ordinal = int(head.metadata["ordinal"]) + 1
                 cause = head.occurrence_id
-                if head.event_type == _SILENCE_REVISIT_DECIDED:
-                    reason = head.content
 
             now = self._now()
             if now < due:
                 return None
             identity = _identity("wake", inbound.occurrence_id, str(ordinal))
             quiet_minutes = (now - inbound_at) // timedelta(minutes=1)
-            created_at = now.astimezone(UTC).isoformat(timespec="seconds")
-            content = (
-                f"这是一次系统回望机会，生成时间 {created_at}，"
-                f"距上条真实消息进入主会话已过约 {quiet_minutes} 分钟。"
-                "你可以查看主会话历史，选择行动或安静等待。"
-                f"没有指定 delay 时，默认 {self.default_delay_minutes} 分钟后再次回望。"
+            template = await self._prompt_template()
+            content = template.strip().format(
+                current_time=now.astimezone(UTC).isoformat(timespec="seconds"),
+                elapsed_since_inbound=quiet_minutes,
+                inbound_occurrence_ref=f"life-event-occurrence:{inbound.occurrence_id}",
+                last_next_focus=await self._last_next_focus(session),
             )
-            content += f"\n最近真实消息引用 `life-event-occurrence:{inbound.occurrence_id}`"
-            if reason:
-                content += f"\n你上次记录的回望原因\n{reason}"
             return await self._append(
                 session,
                 _event(
@@ -209,6 +247,19 @@ class RevisitStore:
 
         return await self._ledger._write(operation)
 
+    async def _get_wake(
+        self, session: AsyncSession, occurrence_id: str, stream_id: str,
+    ) -> LifeEvent | None:
+        wake = await self._ledger.get_by_occurrence_id(occurrence_id, session=session)
+        if (
+            wake is not None
+            and wake.event_type == SILENCE_REVISIT_EVENT
+            and wake.source == _SILENCE_REVISIT_SOURCE
+            and wake.stream_id == stream_id
+        ):
+            return wake
+        return None
+
     async def record_seen(self, occurrence_id: str, *, stream_id: str) -> bool:
         """Record an exact delivery, without resurrecting a stale generation."""
         if not occurrence_id.startswith(f"{_PREFIX}wake:"):
@@ -216,10 +267,8 @@ class RevisitStore:
 
         async def operation(session: AsyncSession) -> bool:
             inbound, head = await self._frontier(session)
-            wake = await self._ledger.get_by_occurrence_id(occurrence_id, session=session)
-            if wake is None or wake.event_type != SILENCE_REVISIT_EVENT:
-                return False
-            if wake.stream_id != stream_id:
+            wake = await self._get_wake(session, occurrence_id, stream_id)
+            if wake is None:
                 return False
             identity = _identity("seen", occurrence_id)
             if await self._ledger.get_by_occurrence_id(identity, session=session):
@@ -243,6 +292,108 @@ class RevisitStore:
                     self._is_current(inbound, head, occurrence_id, stream_id)
                     and head is not None and head.event_type == SILENCE_REVISIT_EVENT
                 ),
+            )
+            return True
+
+        return await self._ledger._write(operation)
+
+    async def record_reflection(
+        self,
+        occurrence_id: str,
+        *,
+        stream_id: str,
+        action_id: str,
+        monologue: str,
+        next_focus: str | None = None,
+    ) -> bool:
+        """Persist one authored note on a verified wake without moving its head."""
+        if not isinstance(monologue, str) or not monologue.strip() or not action_id.strip():
+            raise ValueError("SilenceRevisitReflectionRequiresMonologueAndAction")
+        if next_focus is not None and not isinstance(next_focus, str):
+            raise ValueError("SilenceRevisitNextFocusInvalid")
+        focus = next_focus if next_focus and next_focus.strip() else None
+        if not occurrence_id.startswith(f"{_PREFIX}wake:"):
+            return False
+
+        async def operation(session: AsyncSession) -> bool:
+            await self._ledger.lock_chat_global_silence(session)
+            wake = await self._get_wake(session, occurrence_id, stream_id)
+            if wake is None:
+                return False
+            seen = await self._ledger.get_by_occurrence_id(
+                _identity("seen", occurrence_id), session=session,
+            )
+            if (
+                seen is None or seen.event_type != _SILENCE_REVISIT_SEEN
+                or seen.source != _SILENCE_REVISIT_SOURCE or seen.stream_id != stream_id
+            ):
+                return False
+            identity = _identity("reflection", occurrence_id)
+            existing = await self._ledger.get_by_occurrence_id(identity, session=session)
+            if existing is not None:
+                if existing.content != monologue or existing.metadata.get("next_focus") != focus:
+                    raise ValueError("SilenceRevisitReflectionConflict")
+                return True
+            await self._append(
+                session,
+                _event(
+                    identity=identity,
+                    kind=_SILENCE_REVISIT_REFLECTED,
+                    when=self._now(),
+                    stream_id=stream_id,
+                    generation=wake.correlation_id,
+                    cause=occurrence_id,
+                    content=monologue,
+                    metadata={
+                        "actor_instance_id": "chat_global",
+                        "action_id": action_id,
+                        "ordinal": wake.metadata["ordinal"],
+                        "opportunity_id": occurrence_id,
+                        "next_focus": focus,
+                    },
+                    source_instance_id="chat_global",
+                ),
+                advance=False,
+            )
+            return True
+
+        return await self._ledger._write(operation)
+
+    async def record_missing_reflection(
+        self, occurrence_id: str, *, stream_id: str, reason: str,
+    ) -> bool:
+        """Record a technical outcome without impersonating the actor."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("SilenceRevisitReflectionMissingRequiresReason")
+        if not occurrence_id.startswith(f"{_PREFIX}wake:"):
+            return False
+
+        async def operation(session: AsyncSession) -> bool:
+            await self._ledger.lock_chat_global_silence(session)
+            wake = await self._get_wake(session, occurrence_id, stream_id)
+            reflection_id = _identity("reflection", occurrence_id)
+            if wake is None or await self._ledger.get_by_occurrence_id(reflection_id, session=session):
+                return False
+            identity = _identity("reflection-missing", occurrence_id)
+            if await self._ledger.get_by_occurrence_id(identity, session=session):
+                return True
+            await self._append(
+                session,
+                _event(
+                    identity=identity,
+                    kind=_SILENCE_REVISIT_REFLECTION_MISSING,
+                    when=self._now(),
+                    stream_id=stream_id,
+                    generation=wake.correlation_id,
+                    cause=occurrence_id,
+                    content="本次未生成独白。",
+                    metadata={
+                        "ordinal": wake.metadata["ordinal"],
+                        "opportunity_id": occurrence_id,
+                        "reason": reason,
+                    },
+                ),
+                advance=False,
             )
             return True
 

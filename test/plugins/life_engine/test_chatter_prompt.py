@@ -3989,7 +3989,8 @@ async def test_life_chatter_model_turn_preserves_inner_timeout(monkeypatch) -> N
     assert "总预算" not in str(caught.value)
 
 
-async def test_life_chatter_model_turn_timeout_releases_runtime_owner(monkeypatch) -> None:
+@pytest.mark.parametrize("provider_timeout", [False, True])
+async def test_life_chatter_model_turn_timeout_releases_runtime_owner(monkeypatch, provider_timeout) -> None:
     LifeChatter.reset_global_runtime()
 
     class DummyWatchDog:
@@ -4005,6 +4006,8 @@ async def test_life_chatter_model_turn_timeout_releases_runtime_owner(monkeypatc
 
         async def send(self, *, stream: bool = False):
             del stream
+            if provider_timeout:
+                raise TimeoutError("candidate deadline")
             await asyncio.sleep(1.0)
             return self
 
@@ -4049,6 +4052,7 @@ async def test_life_chatter_model_turn_timeout_releases_runtime_owner(monkeypatc
 
     assert isinstance(result, Failure)
     assert "待处理消息已保留" in result.error
+    assert ("候选模型请求超时" in result.error) == provider_timeout
     assert rt.phase == _Phase.WAIT_USER
     assert rt.active_stream_id == ""
     assert rt.active_unread_turn_key == ""
@@ -4902,7 +4906,7 @@ async def test_life_chatter_revisit_orders_speech_before_wait(
         personal_opportunity_kind="revisit",
     )
     speech = ToolCall("send", "action-life_send_text", {"content": "原生工具发言"})
-    wait_args = {"reason": "等等再看"}
+    wait_args = {"reason": "等等再看", "revisit_monologue": "我还惦记她画了一半的小花。"}
     if requested_delay is not None:
         wait_args["delay"] = requested_delay
     delay = ToolCall("delay", "action-life_pass_and_wait", wait_args)
@@ -4949,9 +4953,18 @@ async def test_life_chatter_revisit_orders_speech_before_wait(
         assert (delay_minutes, reason) == (requested_delay, "等等再看")
         return True
 
+    async def record(occurrence_id, *, stream_id, action_id, monologue, next_focus):
+        actions.append("reflection")
+        assert (occurrence_id, stream_id, action_id) == ("revisit:fresh", "origin", "delay")
+        assert monologue == wait_args["revisit_monologue"]
+        assert next_focus is None
+        return True
+
     service = SimpleNamespace(
         personal_opportunity_current=AsyncMock(return_value=True),
-        _revisit_store=SimpleNamespace(decide=decide, default_delay_minutes=47),
+        _revisit_store=SimpleNamespace(
+            decide=decide, record_reflection=record, default_delay_minutes=47,
+        ),
     )
     monkeypatch.setattr(chatter, "fetch_unreads", AsyncMock(return_value=("", [])))
     monkeypatch.setattr(chatter, "run_tool_call", run_tool)
@@ -4961,7 +4974,7 @@ async def test_life_chatter_revisit_orders_speech_before_wait(
             SimpleNamespace(stream_id="origin"), service,
         )
         assert isinstance(result, Wait)
-        assert actions == ["send", "delay"]
+        assert actions == ["reflection", "send", "delay"]
         assert any(
             isinstance(part, ToolResult)
             and part.call_id == "delay"

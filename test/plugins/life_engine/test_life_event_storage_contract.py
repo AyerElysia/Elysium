@@ -539,6 +539,7 @@ async def test_silence_revisit_first_wake_is_global_exact_and_pass_rearms(tmp_pa
     from plugins.life_engine.service.silence_revisit import SILENCE_REVISIT_EVENT, RevisitStore
 
     now = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
+    wait_reason = "独立调度测试原因"
     async with _local_store(tmp_path) as (_, ledger, _, _):
         def restart() -> RevisitStore:
             return RevisitStore(ledger, silence_minutes=30, default_delay_minutes=60, now=lambda: now)
@@ -561,7 +562,12 @@ async def test_silence_revisit_first_wake_is_global_exact_and_pass_rearms(tmp_pa
         assert wake is not None and wake.event_type == SILENCE_REVISIT_EVENT
         assert wake.stream_id == "group" and wake.causation_id == inbound.occurrence_id
         assert wake.reply_target is None and "fixture-chat-body" not in wake.content
-        assert "距上条真实消息进入主会话已过约 30 分钟" in wake.content
+        assert "30 分钟" in wake.content
+        assert f"life-event-occurrence:{inbound.occurrence_id}" in wake.content
+        assert all(
+            label not in wake.content
+            for label in ("距上次实际回望", "这期间的新事件", "本次默认续醒间隔")
+        )
         assert now.astimezone(UTC).isoformat(timespec="seconds") in wake.content
         assert (await restart().poll()).occurrence_id == wake.occurrence_id
         assert not await restart().is_current(wake.occurrence_id, stream_id="qq-private")
@@ -573,12 +579,12 @@ async def test_silence_revisit_first_wake_is_global_exact_and_pass_rearms(tmp_pa
         assert await restart().record_seen(wake.occurrence_id, stream_id="group")
         now += timedelta(minutes=3)
         assert await restart().decide(
-            wake.occurrence_id, delay_minutes=None, action_id="pass", reason="等新消息",
+            wake.occurrence_id, delay_minutes=None, action_id="pass", reason=wait_reason,
         )
         due = now + timedelta(minutes=60)
         now = due - timedelta(seconds=1)
         assert await restart().decide(
-            wake.occurrence_id, delay_minutes=None, action_id="pass", reason="等新消息",
+            wake.occurrence_id, delay_minutes=None, action_id="pass", reason=wait_reason,
         )
         assert await restart().poll() is None
         now = due
@@ -587,7 +593,7 @@ async def test_silence_revisit_first_wake_is_global_exact_and_pass_rearms(tmp_pa
         assert second.correlation_id == wake.correlation_id
         assert second.stream_id == wake.stream_id
         assert datetime.fromisoformat(second.timestamp) == due
-        assert "等新消息" in second.content
+        assert wait_reason not in second.content
         turns = list(await ledger.read_tail(10))
         assert sum(event.event_type == SILENCE_REVISIT_EVENT for event in turns) == 2
         assert sum(event.event_type == "chat.silence_revisit.seen" for event in turns) == 1
@@ -620,18 +626,18 @@ async def test_silence_revisit_delay_replacement_and_new_inbound(tmp_path: Path)
         )
         now += timedelta(minutes=1)
         assert await restart().decide(
-            first.occurrence_id, delay_minutes=5, action_id="delay-last", reason="接着考虑",
+            first.occurrence_id, delay_minutes=5, action_id="delay-last", reason="已提交的新调度选择",
         )
         now += timedelta(minutes=1)
         assert await restart().decide(
-            first.occurrence_id, delay_minutes=5, action_id="delay-last", reason="接着考虑",
+            first.occurrence_id, delay_minutes=5, action_id="delay-last", reason="已提交的新调度选择",
         )
         assert await restart().poll() is None
         now += timedelta(minutes=4)
         second = await restart().poll()
         assert second is not None and second.occurrence_id != first.occurrence_id
         assert second.correlation_id == first.correlation_id
-        assert "接着考虑" in second.content
+        assert "已提交的新调度选择" not in second.content
         assert (await restart().poll()).occurrence_id == second.occurrence_id
         assert await restart().record_seen(second.occurrence_id, stream_id=second.stream_id)
         assert await restart().poll() is None  # the default wait has just started
@@ -694,9 +700,121 @@ async def test_silence_revisit_rearms_without_saved_due_after_restart(
         assert resumed.metadata["ordinal"] == 2
         assert datetime.fromisoformat(resumed.timestamp) == due
         assert now.astimezone(UTC).isoformat(timespec="seconds") in resumed.content
-        assert "默认 47 分钟" in resumed.content
+        assert "默认 47 分钟" not in resumed.content
         assert (await restart().poll()).occurrence_id == resumed.occurrence_id
         assert list(await ledger.read_tail(10)) == [*history, resumed]
+
+
+async def test_silence_revisit_reflection_is_private_and_idempotent_after_new_inbound(
+    tmp_path: Path,
+) -> None:
+    from plugins.life_engine.service.silence_revisit import RevisitStore
+
+    now = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
+    monologue = " 我留意到一件事。\n还有个问题。 "
+    focus = "下次看看这件事有没有变化。"
+
+    async with _local_store(tmp_path) as (_, ledger, _, _):
+        def restart() -> RevisitStore:
+            return RevisitStore(
+                ledger, silence_minutes=30, default_delay_minutes=60, now=lambda: now,
+            )
+
+        await ledger.append(_revisit_chat("reflection-origin", now - timedelta(minutes=30)))
+        wake = await restart().poll()
+        assert wake is not None
+        assert not await restart().record_reflection(
+            wake.occurrence_id, stream_id=wake.stream_id, action_id="before-seen",
+            monologue=monologue, next_focus=focus,
+        )
+        assert await restart().record_seen(wake.occurrence_id, stream_id=wake.stream_id)
+        assert not await restart().record_reflection(
+            wake.occurrence_id, stream_id="other-stream", action_id="wrong-stream",
+            monologue=monologue, next_focus=focus,
+        )
+
+        now += timedelta(minutes=1)
+        newer = _revisit_chat("reflection-new-inbound", now, stream_id="other-private")
+        await ledger.append(newer)
+        assert not await restart().is_current(wake.occurrence_id, stream_id=wake.stream_id)
+        assert await asyncio.gather(
+            restart().record_reflection(
+                wake.occurrence_id, stream_id=wake.stream_id, action_id="write",
+                monologue=monologue, next_focus=focus,
+            ),
+            restart().record_reflection(
+                wake.occurrence_id, stream_id=wake.stream_id, action_id="retry",
+                monologue=monologue, next_focus=focus,
+            ),
+        ) == [True, True]
+        with pytest.raises(ValueError, match="SilenceRevisitReflectionConflict"):
+            await restart().record_reflection(
+                wake.occurrence_id, stream_id=wake.stream_id, action_id="conflict",
+                monologue="尝试替换已经记录的独白。", next_focus=focus,
+            )
+        notes = [
+            event for event in await ledger.read_tail(10)
+            if event.event_type == "chat.silence_revisit.reflected"
+        ]
+        assert len(notes) == 1
+        note = notes[0]
+        assert note.content == monologue
+        assert note.source_instance_id == note.metadata["actor_instance_id"] == "chat_global"
+        assert note.causation_id == note.metadata["opportunity_id"] == wake.occurrence_id
+        assert note.correlation_id == wake.correlation_id
+        assert note.stream_id == wake.stream_id and note.reply_target is None
+        assert note.metadata["next_focus"] == focus
+        assert note.metadata["action_id"] in {"write", "retry"}
+
+        now += timedelta(minutes=29)
+        assert await restart().poll() is None
+        now += timedelta(minutes=1)
+        fresh_wake = await restart().poll()
+        assert fresh_wake is not None
+        assert fresh_wake.correlation_id == newer.occurrence_id
+        assert fresh_wake.stream_id == newer.stream_id
+        assert focus in fresh_wake.content
+        assert monologue not in fresh_wake.content
+
+
+async def test_silence_revisit_missing_reflection_records_technical_status_only(
+    tmp_path: Path,
+) -> None:
+    from plugins.life_engine.service.silence_revisit import RevisitStore
+
+    now = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
+    async with _local_store(tmp_path) as (_, ledger, _, _):
+        await ledger.append(_revisit_chat("missing-reflection", now - timedelta(minutes=30)))
+        revisit = RevisitStore(
+            ledger, silence_minutes=30, default_delay_minutes=60, now=lambda: now,
+        )
+        wake = await revisit.poll()
+        assert wake is not None
+        kwargs = {"stream_id": wake.stream_id, "reason": "provider_failed"}
+        assert await revisit.record_missing_reflection(wake.occurrence_id, **kwargs)
+        assert await revisit.record_missing_reflection(wake.occurrence_id, **kwargs)
+        assert (await revisit.poll()).occurrence_id == wake.occurrence_id
+        assert await revisit.record_seen(wake.occurrence_id, stream_id=wake.stream_id)
+        assert await revisit.record_reflection(
+            wake.occurrence_id, stream_id=wake.stream_id, action_id="retry-succeeded",
+            monologue="现在才有机会写这段独白。",
+        )
+        assert not await revisit.record_missing_reflection(wake.occurrence_id, **kwargs)
+        missing = [
+            event for event in await ledger.read_tail(10)
+            if event.event_type == "chat.silence_revisit.reflection_missing"
+        ]
+        assert len(missing) == 1
+        assert missing[0].source_instance_id != "chat_global"
+        assert missing[0].causation_id == wake.occurrence_id
+        assert missing[0].metadata["reason"] == "provider_failed"
+
+        now += timedelta(minutes=59)
+        assert await revisit.poll() is None
+        now += timedelta(minutes=1)
+        next_wake = await revisit.poll()
+        assert next_wake is not None and next_wake.metadata["ordinal"] == 2
+        assert "上次你想继续留意 无" in next_wake.content
 
 
 async def test_silence_revisit_publication_serializes_with_inbound(
