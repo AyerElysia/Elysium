@@ -32,6 +32,9 @@ class TestChatter(BaseChatter):
         """处理消息。"""
         return "Processed"
 
+    async def execute(self):
+        yield None
+
 
 class TestChatterManagerInit:
     """测试 ChatterManager 初始化。"""
@@ -230,12 +233,12 @@ class TestChatterManagerGetChatterByStream:
     def test_get_chatter_by_stream_exists(self) -> None:
         """测试获取已存在流的 Chatter。"""
         manager = ChatterManager()
-        mock_chatter = MagicMock(spec=TestChatter)
-        manager._active_chatters["stream_123"] = mock_chatter
+        chatter = TestChatter("stream_123", object())
+        manager._active_chatters["stream_123"] = chatter
         
         result = manager.get_chatter_by_stream("stream_123")
         
-        assert result == mock_chatter
+        assert result == chatter
     
     def test_get_chatter_by_stream_not_exists(self) -> None:
         """测试获取不存在流的 Chatter 返回 None。"""
@@ -252,8 +255,8 @@ class TestChatterManagerGetOrCreateChatterForStream:
     def test_get_or_create_returns_existing(self) -> None:
         """测试返回已存在的 Chatter。"""
         manager = ChatterManager()
-        mock_chatter = MagicMock(spec=TestChatter)
-        manager._active_chatters["stream_123"] = mock_chatter
+        chatter = TestChatter("stream_123", object())
+        manager._active_chatters["stream_123"] = chatter
         
         result = manager.get_or_create_chatter_for_stream(
             stream_id="stream_123",
@@ -261,7 +264,7 @@ class TestChatterManagerGetOrCreateChatterForStream:
             platform="qq"
         )
         
-        assert result == mock_chatter
+        assert result == chatter
     
     def test_get_or_create_creates_new_chatter(self) -> None:
         """测试创建新的 Chatter。"""
@@ -287,6 +290,37 @@ class TestChatterManagerGetOrCreateChatterForStream:
             assert result == mock_chatter_instance
             mock_register.assert_called_once_with("stream_new", mock_chatter_instance)
     
+    def test_get_or_create_replaces_chatter_when_plugin_reloads(self) -> None:
+        class ReloadableChatter(BaseChatter):
+            _plugin_ = "reloadable"
+            chatter_name = "reloadable_chatter"
+
+            async def execute(self):
+                yield None
+
+        manager = ChatterManager()
+        old_plugin = object()
+        new_plugin = object()
+        old_chatter = ReloadableChatter("stream", old_plugin)
+        manager.register_active_chatter("stream", old_chatter)
+
+        with patch("src.core.managers.get_plugin_manager") as get_plugin_manager, patch.object(
+            manager, "_select_chatter_class", return_value=ReloadableChatter,
+        ):
+            plugin_lookup = get_plugin_manager.return_value.get_plugin
+            plugin_lookup.return_value = old_plugin
+            assert manager.get_chatter_by_stream("stream") is old_chatter
+
+            plugin_lookup.return_value = new_plugin
+            replacement = manager.get_or_create_chatter_for_stream("stream", "private", "qq")
+            assert replacement is not old_chatter
+            assert replacement is not None
+            assert replacement.plugin is new_plugin
+
+            plugin_lookup.return_value = None
+            assert manager.get_chatter_by_stream("stream") is None
+            assert "stream" not in manager.get_active_chatters()
+
     def test_get_or_create_no_compatible_chatter(self) -> None:
         """测试无兼容 Chatter 时返回 None。"""
         manager = ChatterManager()

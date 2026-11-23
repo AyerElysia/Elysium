@@ -465,3 +465,74 @@ async def test_run_chat_stream_primes_new_generator_before_resume_event(
     assert len(received_events) == 1
     assert received_events[0] is not None
     assert received_events[0].source == "timer"
+
+
+async def test_run_chat_stream_replaces_waiting_generator_after_plugin_reload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream_id = "stream-after-plugin-reload"
+    unread = SimpleNamespace(sender_id="unread-user")
+    context = SimpleNamespace(
+        unread_messages=[unread],
+        is_chatter_processing=False,
+        triggering_user_id=None,
+        stream_loop_task=None,
+    )
+    calls = []
+
+    async def old_generator():
+        try:
+            calls.append("old started")
+            yield Wait(time=3600)
+            pytest.fail("pre-reload generator resumed")
+        finally:
+            calls.append("old closed")
+
+    async def new_generator():
+        calls.append("new started")
+        yield Success(message="handled existing unread")
+
+    current = SimpleNamespace(execute=old_generator)
+
+    async def ticks(*_args, **_kwargs):
+        nonlocal current
+        yield SimpleNamespace(stream_id=stream_id, tick_count=1)
+        assert stream_id in manager._wait_states
+        current = SimpleNamespace(execute=new_generator)
+        yield SimpleNamespace(stream_id=stream_id, tick_count=2)
+
+    async def get_context(_stream_id: str):
+        if context.stream_loop_task is None:
+            context.stream_loop_task = asyncio.current_task()
+        return context
+
+    manager = StreamLoopManager()
+    manager.is_running = True
+    manager._get_stream_context = get_context  # type: ignore[method-assign]
+    manager._flush_cached_messages_to_unread = AsyncMock(return_value=[])  # type: ignore[method-assign]
+    manager._message_buffer_check = lambda _sid, _context: True  # type: ignore[method-assign]
+
+    monkeypatch.setattr("src.core.transport.distribution.loop.conversation_loop", ticks)
+    monkeypatch.setattr(
+        "src.core.transport.distribution.loop.get_core_config",
+        lambda: SimpleNamespace(bot=SimpleNamespace(stream_step_timeout=60.0)),
+    )
+    monkeypatch.setattr(
+        "src.core.managers.get_chatter_manager",
+        lambda: SimpleNamespace(get_chatter_by_stream=lambda _sid: current),
+    )
+    monkeypatch.setattr(
+        "src.core.managers.get_event_manager",
+        lambda: SimpleNamespace(publish_event=AsyncMock(return_value={"params": {}})),
+    )
+    monkeypatch.setattr(
+        "src.core.transport.distribution.loop.get_watchdog",
+        lambda: SimpleNamespace(feed_dog=lambda **_kwargs: None, unregister_stream=lambda **_kwargs: None),
+    )
+
+    await run_chat_stream(stream_id, manager)
+
+    assert calls == ["old started", "old closed", "new started"]
+    assert context.unread_messages == [unread]
+    assert stream_id not in manager._wait_states
+    assert manager._stats["total_failures"] == 0

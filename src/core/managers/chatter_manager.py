@@ -136,7 +136,20 @@ class ChatterManager:
         Examples:
             >>> chatter = manager.get_chatter_by_stream("stream_1")
         """
-        return self._active_chatters.get(stream_id)
+        chatter = self._active_chatters.get(stream_id)
+        if chatter is None:
+            return None
+
+        plugin_name = self._get_plugin_name_from_chatter(type(chatter))
+        if plugin_name is None:
+            return chatter
+
+        from src.core.managers import get_plugin_manager
+
+        if get_plugin_manager().get_plugin(plugin_name) is chatter.plugin:
+            return chatter
+        self.unregister_active_chatter(stream_id)
+        return None
 
     def get_or_create_chatter_for_stream(
         self,

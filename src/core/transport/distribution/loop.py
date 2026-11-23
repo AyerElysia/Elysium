@@ -22,6 +22,7 @@ from src.core.components.base.chatter import Wait, WaitResumeEvent, Success, Fai
 from src.kernel.logger import get_logger, COLOR
 
 if TYPE_CHECKING:
+    from src.core.components.base.chatter import BaseChatter
     from src.core.models.stream import StreamContext
     from src.core.transport.distribution import StreamLoopManager
 
@@ -153,6 +154,8 @@ async def run_chat_stream(
             is_running_func=lambda: manager.is_running,
         )
 
+        chatter_owner: BaseChatter | None = None
+
         # 2. 消费 Tick 事件
         async for tick in tick_generator:
             try:
@@ -167,6 +170,22 @@ async def run_chat_stream(
                         f"[驱动器] stream={stream_id[:8]}, 任务ID={task_id}, 已被新任务接管，退出旧任务"
                     )
                     break
+
+                # A suspended generator still references the plugin that created it.
+                if (
+                    chatter_owner is not None
+                    and chatter_manager.get_chatter_by_stream(stream_id) is not chatter_owner
+                ):
+                    chatter_owner = None
+                    manager._wait_states.pop(stream_id, None)
+                    _take_wait_resume_event(manager, stream_id)
+                    old_gene = manager._chatter_genes.pop(stream_id, None)
+                    if old_gene is not None:
+                        await _await_stream_step(
+                            old_gene.aclose(), stream_id=stream_id, stage="关闭旧 Chatter 生成器",
+                        )
+                        if not _is_task_current(context):
+                            break
 
                 # 1. 检查并处理等待状态
                 wait_state = manager._wait_state_check(stream_id, context)
@@ -224,6 +243,7 @@ async def run_chat_stream(
                                 stage="创建 Chatter 生成器",
                             )
                         manager._chatter_genes[stream_id] = chatter_gene
+                        chatter_owner = chatter
                         chatter_gene_just_created = True
                 
                 if not chatter_gene:
@@ -251,6 +271,11 @@ async def run_chat_stream(
                         )
                         continue
                     
+                    if (
+                        chatter_owner is not None
+                        and chatter_manager.get_chatter_by_stream(stream_id) is not chatter_owner
+                    ):
+                        continue
                     # 新建的异步生成器首次只能 anext()/asend(None)，
                     # 避免 Wait 恢复事件在首次步进时触发协议错误。
                     if chatter_gene_just_created and resume_event is not None:
@@ -290,6 +315,11 @@ async def run_chat_stream(
                         break
 
                     context = refreshed_context
+                    if (
+                        chatter_owner is not None
+                        and chatter_manager.get_chatter_by_stream(stream_id) is not chatter_owner
+                    ):
+                        continue
                     
                     # 4. 根据执行结果处理状态
                     if isinstance(result, Success):
