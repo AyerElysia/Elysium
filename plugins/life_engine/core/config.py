@@ -789,9 +789,9 @@ class LifeEngineConfig(BaseConfig):
                 "留空沿用原随机间隔，空列表暂停浮现。"
             ),
         )
-        care_min_idle_minutes: int = Field(
-            default=30, ge=0, strict=True,
-            description="启用在意点每日时间段后，距最近一条真实消息至少安静的分钟数。",
+        care_max_per_window: int = Field(
+            default=1, ge=1, strict=True,
+            description="每个配置时段内最多触发的在意点浮现次数。",
         )
         care_pool_capacity: int = Field(
             default=5, ge=1, le=64,
@@ -805,6 +805,14 @@ class LifeEngineConfig(BaseConfig):
             default=60, ge=1,
             description="随机在意点涌现区间的最长全域安静分钟数。",
         )
+
+        @model_validator(mode="before")
+        @classmethod
+        def _drop_retired_care_idle_threshold(cls, value: object) -> object:
+            if isinstance(value, dict) and "care_min_idle_minutes" in value:
+                value = value.copy()
+                value.pop("care_min_idle_minutes")
+            return value
 
         @field_validator("schedule_timezone", "care_windows", mode="before")
         @classmethod

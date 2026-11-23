@@ -60,7 +60,7 @@ async def test_opportunity_startup_uses_life_engine_workspace_template(tmp_path)
                 revisit_delay_max_minutes=120, care_pool_capacity=5,
                 care_quiet_min_minutes=30, care_quiet_max_minutes=60,
                 appointment_timezone="Asia/Shanghai", schedule_timezone=None,
-                care_windows=["11:30-13:30"], care_min_idle_minutes=30,
+                care_windows=["11:30-13:30"], care_max_per_window=1,
                 revisit_blocked_windows=["00:00-08:00"],
             ))
 
@@ -119,22 +119,23 @@ def _scheduler(inbound: LifeEvent | None, care: SimpleNamespace) -> PersonalOppo
     return personal
 
 
-async def test_windowed_care_routes_and_commits_exact_and_window_receipts(tmp_path) -> None:
+@pytest.mark.parametrize("has_inbound", [True, False])
+async def test_windowed_care_routes_and_commits_exact_and_window_receipts(tmp_path, has_inbound) -> None:
     now = datetime(2026, 11, 23, 0, 45, tzinfo=UTC)
-    inbound_at = now - timedelta(hours=1)
+    inbound_at = now - timedelta(seconds=2)
     inbound = replace(
         _event("chat.message.received", "inbound-window", "origin"),
         event_id="chat_window_fixture",
         recorded_at=inbound_at.isoformat(), timestamp=inbound_at.isoformat(),
         source_instance_id="chat_global", channel="chat",
-    )
+    ) if has_inbound else None
 
     async with _local_store(tmp_path) as (runtime, store):
         events = await open_life_event_store(runtime, initialize_schema=True)
         schedule = DailyWindows("Asia/Shanghai", ["08:00-09:00", "11:30-13:30"])
         care = CarePool(
             store, event_store=events, now=lambda: now,
-            schedule=schedule, window_idle_minutes=30,
+            schedule=schedule, window_max_appearances=1,
             sample_window_offset=lambda earliest, _latest: earliest,
         )
         await care.manage(
@@ -147,23 +148,37 @@ async def test_windowed_care_routes_and_commits_exact_and_window_receipts(tmp_pa
         personal.ledger = events
         personal.state = store
         personal.latest_inbound = AsyncMock(return_value=inbound)
-        personal._active_care_stream = AsyncMock(return_value="origin")
+        personal._active_care_stream = AsyncMock(side_effect=lambda stream_id: stream_id)
         await personal.poll()
+        event, = await care.reserve_window_emergences()
+        assert await events.get_by_occurrence_id(event.occurrence_id) is not None
         wake = personal.service._wake_stream_for_personal_opportunity
-        wake.assert_awaited_once()
-        event = wake.await_args.args[0]
-        assert await personal.chatter_current(event.occurrence_id, stream_id="origin")
-        assert not await personal.heartbeat_current(event)
+        if has_inbound:
+            wake.assert_awaited_once()
+            assert wake.await_args.args[0].occurrence_id == event.occurrence_id
+            personal.latest_inbound.return_value = replace(
+                inbound, event_id="chat_new", occurrence_id="chat:new", sequence=2,
+                timestamp=now.isoformat(), recorded_at=now.isoformat(),
+            )
+        else:
+            wake.assert_not_awaited()
+            assert personal.service._opportunity_wake_event.is_set()
+        assert await personal.chatter_current(event.occurrence_id, stream_id="origin") is has_inbound
+        assert await personal.heartbeat_current(event) is not has_inbound
 
         # A request started in the slot can commit its exact delivery after close.
         now = datetime(2026, 11, 23, 1, 0, tzinfo=UTC)
         assert not await personal.chatter_current(event.occurrence_id, stream_id="origin")
-        await personal.record_chatter_seen(event.occurrence_id, stream_id="origin")
-        await personal.record_chatter_seen(event.occurrence_id, stream_id="origin")
+        assert not await personal.heartbeat_current(event)
+        if has_inbound:
+            await personal.record_chatter_seen(event.occurrence_id, stream_id="origin")
+            await personal.record_chatter_seen(event.occurrence_id, stream_id="origin")
+        else:
+            await personal._record_seen(event, target="heartbeat")
         assert await personal._has_seen(event)
 
         heart_writes = personal.heartbeat_receipt_writes((event,))
-        assert len(heart_writes) == 2
+        assert len(heart_writes) == 3
         for write in heart_writes:
             assert await store.get_state(write["namespace"], write["state_key"]) is not None
 

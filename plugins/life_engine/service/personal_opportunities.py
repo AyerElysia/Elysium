@@ -49,7 +49,7 @@ class PersonalOpportunities:
                 DailyWindows(timezone, care_windows, allow_full_day=True, reject_overlap=True)
                 if care_windows is not None else None
             ),
-            window_idle_minutes=config.care_min_idle_minutes,
+            window_max_appearances=config.care_max_per_window,
         )
         self.revisit = (
             RevisitStore(
@@ -72,7 +72,7 @@ class PersonalOpportunities:
             get_logger("life_engine").info(
                 f"主动机会时段已加载: timezone={timezone}, "
                 f"revisit_blocked={len(config.revisit_blocked_windows)}, "
-                f"care_windows={care_count}, care_idle_minutes={config.care_min_idle_minutes}"
+                f"care_windows={care_count}, care_max_per_window={config.care_max_per_window}"
             )
 
     async def latest_inbound(self) -> LifeEvent | None:
@@ -93,12 +93,15 @@ class PersonalOpportunities:
         if review is not None and await self.heartbeat_current(review):
             await self.ledger.append(review)
             self.service._opportunity_wake_event.set()
-        inbound = await self.latest_inbound()
-        if inbound is None:
-            return
+        inbound = None
         if self.care.window_scheduling_enabled:
-            appearances = (await self.care.reserve_window_emergence(inbound),)
+            # The Session suffix describes one appearance per request. Deliver
+            # overdue draws in order, waiting for the prior receipt first.
+            appearances = (await self.care.reserve_window_emergences())[:1]
         else:
+            inbound = await self.latest_inbound()
+            if inbound is None:
+                return
             natural = await self.care.reserve_emergence(inbound)
             renewals = await self.care.due_renewals(inbound)
             appearances = (*renewals, natural)
@@ -106,10 +109,14 @@ class PersonalOpportunities:
             if emergence is None or await self._has_seen(emergence):
                 continue
             latest = await self.latest_inbound()
-            if latest is None or latest.occurrence_id != inbound.occurrence_id:
+            if inbound is not None and (
+                latest is None or latest.occurrence_id != inbound.occurrence_id
+            ):
                 return
             if await self.care.current_emergence(emergence, latest, first_delivery=True):
-                stream_id = await self._bind_care_route(emergence, latest.stream_id)
+                stream_id = await self._bind_care_route(
+                    emergence, latest.stream_id if latest is not None else "",
+                )
                 await self.ledger.append(emergence)
                 if stream_id:
                     await self._enqueue_chatter(emergence, CARE_EMERGENCE_KIND, stream_id)

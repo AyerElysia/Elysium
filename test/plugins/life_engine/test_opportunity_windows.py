@@ -95,3 +95,33 @@ def test_care_windows_distinguish_omitted_from_empty_across_toml_updates(
     assert updated.appointment_timezone == "UTC"
     assert updated.revisit_blocked_windows == []
     assert LifeEngineConfig.load(path).opportunity == updated
+
+
+@pytest.mark.parametrize("cap", [0, -1, 1.5, 1.0, True, "2"])
+def test_config_rejects_nonpositive_or_noninteger_window_cap(cap: object) -> None:
+    with pytest.raises(ValueError, match="care_max_per_window"):
+        LifeEngineConfig.OpportunitySection(care_max_per_window=cap)
+
+
+def test_window_cap_default_and_configurable_value() -> None:
+    assert LifeEngineConfig.OpportunitySection().care_max_per_window == 1
+    config = LifeEngineConfig.OpportunitySection(care_windows=[], care_max_per_window=3)
+    assert config.care_max_per_window == 3
+    assert config.care_windows == []
+
+
+@pytest.mark.parametrize("auto_update", [False, True])
+def test_window_config_loads_with_retired_idle_threshold(tmp_path: Path, auto_update: bool) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[opportunity]\ncare_windows = ["09:00-10:00"]\n'
+        'care_min_idle_minutes = 300\ncare_max_per_window = 2\n',
+        encoding="utf-8",
+    )
+
+    config = LifeEngineConfig.load(path, auto_update=auto_update).opportunity
+    assert config.care_windows == ["09:00-10:00"]
+    assert config.care_max_per_window == 2
+    assert "care_min_idle_minutes" not in config.model_dump()
+    assert ("care_min_idle_minutes" not in path.read_text(encoding="utf-8")) is auto_update
+    assert LifeEngineConfig.load(path).opportunity == config
