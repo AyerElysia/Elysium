@@ -61,6 +61,7 @@ from src.kernel.logger import COLOR, get_logger
 from src.kernel.storage import canonical_json_sha256
 
 from ..constants import LIFE_CHATTER_GLOBAL_CURSOR_KEY
+from ..service.care_prompt import render_care_emergence_prompt
 from ..service.personal_opportunities import CARE_EMERGENCE_KIND
 from ..inner_dialogue.protocol import INNER_RETURN_SENDER_ID
 from ..service.activity_panel import (
@@ -5070,8 +5071,9 @@ class LifeChatter(BaseChatter):
         if not delta:
             return []
 
+        service = self._get_life_service()
         delta = await self._filter_personal_opportunity_unreads(
-            delta, chat_stream, self._get_life_service(),
+            delta, chat_stream, service,
         )
         if not delta:
             return []
@@ -5094,11 +5096,14 @@ class LifeChatter(BaseChatter):
         # 追加 / 合并到末尾的 USER 轮次（让模型在下一次请求中看到这些消息）。
         # 与首批 unread 共用原生多模态 compose 链；如果尾部已是 USER 则合并，
         # 否则（例如尾部是 ASSISTANT/SUSPEND）新建一个 USER。
+        opportunity_parts = await self._personal_opportunity_parts(
+            delta, Path(self._resolve_workspace_path(service)),
+        )
         self._upsert_pending_unread_payload(
             response=rt.response,
             formatted_content=[
                 *self._compose_unread_user_content(rt, delta, delta_text, chat_stream),
-                *self._personal_opportunity_parts(delta),
+                *opportunity_parts,
             ],
         )
 
@@ -5763,7 +5768,9 @@ class LifeChatter(BaseChatter):
         return part.text.removeprefix(_PERSONAL_OPPORTUNITY_PREFIX).split('">', 1)[0]
 
     @classmethod
-    def _personal_opportunity_parts(cls, messages: list[Message]) -> list[Content]:
+    async def _personal_opportunity_parts(
+        cls, messages: list[Message], workspace_path: Path,
+    ) -> list[Content]:
         parts: list[Content] = []
         for message in messages:
             occurrence_id = cls._personal_opportunity_id(message)
@@ -5771,17 +5778,12 @@ class LifeChatter(BaseChatter):
                 continue
             text = str(message.processed_plain_text or message.content or "")
             if message.extra.get("personal_opportunity_kind") == CARE_EMERGENCE_KIND:
-                text += (
-                    "\n这是内部在意点机会。使用 nucleus_care_pool 的 keep 保留条目，"
-                    "以后同一条会再浮现一次。想放下时用 remove。请说明理由。"
-                    "保留时的 emergence_id 使用本机会的 occurrence_id。"
+                receiver = "主意识（私聊）" if message.chat_type == "private" else "主意识（群聊）"
+                guidance = await render_care_emergence_prompt(
+                    workspace_path, occurrence_id=occurrence_id, receiver=receiver,
                 )
-                if message.chat_type == "private":
-                    text += (
-                        "如果你决定向当前已登记的私聊对象发一条文本，"
-                        "直接调用 action-life_send_text，reply_to 留空。"
-                    )
-                text += "如要选择其他对象、渠道或发送其他类型的内容，请通过主动外联登记。"
+                if guidance:
+                    text = f"{text}\n\n{guidance}"
             parts.append(Text(
                 f'{_PERSONAL_OPPORTUNITY_PREFIX}{occurrence_id}">\n'
                 f"{text}\n</personal_opportunity>"
@@ -6644,6 +6646,9 @@ class LifeChatter(BaseChatter):
 
                 rt.unread_payloads_before_turn = self._snapshot_payloads(rt.response)
                 rt.unread_history_merged_before_turn = rt.history_merged
+                opportunity_parts = await self._personal_opportunity_parts(
+                    unread_msgs, Path(self._resolve_workspace_path(service)),
+                )
                 self._upsert_pending_unread_payload(
                     response=rt.response,
                     formatted_content=[
@@ -6655,7 +6660,7 @@ class LifeChatter(BaseChatter):
                             unread_media=unread_media,
                             media_budget=unread_media_budget,
                         ),
-                        *self._personal_opportunity_parts(unread_msgs),
+                        *opportunity_parts,
                     ],
                 )
                 rt.history_merged = True

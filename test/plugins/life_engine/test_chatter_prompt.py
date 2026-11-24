@@ -4838,7 +4838,7 @@ async def test_inject_delta_unreads_handles_tool_result_tail(monkeypatch) -> Non
     LifeChatter.reset_global_runtime()
 
 
-async def test_personal_opportunity_exact_delivery_stays_in_active_chatter_only() -> None:
+async def test_personal_opportunity_exact_delivery_stays_in_active_chatter_only(tmp_path) -> None:
     from unittest.mock import AsyncMock
 
     from src.kernel.llm.context_delivery import (
@@ -4878,7 +4878,8 @@ async def test_personal_opportunity_exact_delivery_stays_in_active_chatter_only(
             delivery_id, expected_text, marker=marker,
         )
 
-    payload = LLMPayload(ROLE.USER, [Text("real input"), *chatter._personal_opportunity_parts(both)])
+    parts = await chatter._personal_opportunity_parts(both, tmp_path)
+    payload = LLMPayload(ROLE.USER, [Text("real input"), *parts])
     response = SimpleNamespace(payloads=[payload], register_context_delivery=register)
     chatter._register_personal_opportunity_deliveries(response, {"appointment:fresh"})
     receipt = build_effective_context_receipts(registered, response.payloads)["appointment:fresh"]

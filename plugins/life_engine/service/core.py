@@ -274,6 +274,7 @@ from .subconscious_context import (
     SubconsciousContextManager,
     without_exact_identity_copies,
 )
+from .care_prompt import render_care_emergence_prompt
 from .personal_opportunities import PersonalOpportunityInputChanged
 from .heartbeat_inbox import (
     HeartbeatInbox,
@@ -10673,13 +10674,21 @@ class LifeEngineService(BaseService):
             None,
         ) if personal is not None else None
 
+        care_guidance: str | None = None
+
         async def send_with_state(holder: Any, *, first_delivery: bool = False) -> Any:
+            nonlocal care_guidance
             suffix = await self.render_care_suffix(emergence)
             if first_delivery and personal is not None and personal_events:
                 await personal.require_current_heartbeat(personal_events)
-            if not suffix:
+            if emergence is not None and care_guidance is None:
+                care_guidance = await render_care_emergence_prompt(
+                    Path(workspace), occurrence_id=emergence.occurrence_id, receiver="心跳",
+                )
+            tail = "\n\n".join(part for part in (care_guidance, suffix) if part)
+            if not tail:
                 return await holder.send(stream=False)
-            return await holder.send(stream=False, tail_user_text=suffix)
+            return await holder.send(stream=False, tail_user_text=tail)
 
         async def _send_heartbeat_request() -> Any:
             return await _await_with_heartbeat_deadline(
