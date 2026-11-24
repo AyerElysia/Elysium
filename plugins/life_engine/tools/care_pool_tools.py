@@ -21,7 +21,8 @@ class LifeEngineCarePoolTool(BaseTool):
 
     tool_name = "nucleus_care_pool"
     tool_description = (
-        "查看或整理你最近在意的小事。新增时写简短内容和在意的原因，来源可选。"
+        "查看或整理你最近在意的小事。遇到你喜欢、在意、觉得有趣或以后可能想分享的东西，都可以用 add 记录。"
+        "写下简短内容和它吸引你的地方，来源可选。"
         "浮现后还想继续在意，用 keep 提交条目 ID、浮现 ID 和理由。"
         "保留后，同一条目会在后续适合浮现的时机再出现一次。"
         "想放下时，用 remove 提交条目 ID、当前版本和理由。"
