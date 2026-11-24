@@ -604,12 +604,24 @@ class LifeSendTextAction(BaseAction):
         base_delay = len(content) / chars_per_sec
         return max(min_delay, min(base_delay, max_delay))
 
+    def _care_only_text(self) -> bool:
+        trigger = getattr(self, "_trigger_message", None)
+        turn_scope = (getattr(trigger, "extra", None) or {}).get("life_turn_scope")
+        return isinstance(turn_scope, dict) and turn_scope.get("care_only") is True
+
     async def _send_one_segment(
         self,
         content: str,
         reply_to: str | None = None,
         segment_index: int = 0,
     ) -> bool:
+        if self._care_only_text():
+            if reply_to:
+                return False
+            return await BaseAction._send_to_stream(
+                self, content, segment_index=segment_index,
+                require_registered_private_target=True,
+            )
         if reply_to:
             target_stream_id = self.chat_stream.stream_id
             platform = self.chat_stream.platform
@@ -743,6 +755,8 @@ class LifeSendTextAction(BaseAction):
         self._last_delivery_receipt_sha256 = ""
         self._last_delivery_message_id = ""
         self._last_delivery_proof_status = ""
+        if reply_to and self._care_only_text():
+            return False, "在意点发给当前私聊的文本请省略 reply_to。"
         if not isinstance(thought, str) or not thought.strip():
             return (
                 False,
@@ -820,6 +834,11 @@ class LifeSendTextAction(BaseAction):
             )
             delivery_status = str(self._last_delivery_status or "").strip().lower()
             if not success:
+                if delivery_status == "registered_private_target_missing":
+                    return False, ActionResultDetail(
+                        "当前私聊的已登记账号不可用，请先通过主动外联查询可达渠道。",
+                        technical_outcome="care_private_target_unavailable",
+                    )
                 if delivery_status == "unknown":
                     return False, ActionResultDetail(
                         f"第{index + 1}条消息投递状态未知；为避免重复，系统不会自动重发",
@@ -5756,8 +5775,13 @@ class LifeChatter(BaseChatter):
                     "\n这是内部在意点机会。使用 nucleus_care_pool 的 keep 保留条目，"
                     "以后同一条会再浮现一次。想放下时用 remove。请说明理由。"
                     "保留时的 emergence_id 使用本机会的 occurrence_id。"
-                    "若想主动联系，请通过已有授权登记联系对象和渠道。"
                 )
+                if message.chat_type == "private":
+                    text += (
+                        "如果你决定向当前已登记的私聊对象发一条文本，"
+                        "直接调用 action-life_send_text，reply_to 留空。"
+                    )
+                text += "如要选择其他对象、渠道或发送其他类型的内容，请通过主动外联登记。"
             parts.append(Text(
                 f'{_PERSONAL_OPPORTUNITY_PREFIX}{occurrence_id}">\n'
                 f"{text}\n</personal_opportunity>"
@@ -7340,6 +7364,7 @@ class LifeChatter(BaseChatter):
                         "consciousness_instance_id": source_instance_id,
                         "source_instance_id": source_instance_id,
                         "conscious_activity_ids": dict(activity_ids),
+                        "care_only": care_only,
                         "autonomy_occurrences": autonomy_occurrences,
                         "initiative_outreach_occurrences": (
                             initiative_outreach_occurrences
@@ -7555,9 +7580,10 @@ class LifeChatter(BaseChatter):
                             execution_result,
                         )
 
-                if revisit_occurrence and any(item.name == _PASS_AND_WAIT for item in call_list):
-                    # In a combined decision, carry out any selected work before
-                    # accepting the time for the next visit.
+                if (revisit_occurrence or care_only) and any(
+                    item.name == _PASS_AND_WAIT for item in call_list
+                ):
+                    # Carry out requested work before accepting a combined wait.
                     call_list = sorted(call_list, key=lambda item: item.name == _PASS_AND_WAIT)
 
                 for call in call_list:
@@ -7686,14 +7712,20 @@ class LifeChatter(BaseChatter):
 
                     if care_only and (
                         self._is_visible_reply_action(call_name) or call_name == "tool-platform_action"
+                    ) and not (
+                        call_name == _SEND_TEXT
+                        and getattr(chat_stream, "chat_type", None) == "private"
+                        and bool(personal_occurrences & rt.seen_personal_opportunities)
+                        and not log_args.get("target_key")
+                        and not log_args.get("reply_to")
                     ):
                         await flush_parallel_calls()
                         llm_response.add_payload(LLMPayload(
                             ROLE.TOOL_RESULT,
                             ToolResult(
                                 value=(
-                                    "这次在意点属于内部机会，当前聊天对象没有被选为联系对象。"
-                                    "如果想联系，请用主动外联工具明确选择已授权的对象和渠道。"
+                                    "在意点只允许向已接收机会的当前已登记私聊发送不带引用的文本。"
+                                    "如需其他对象、渠道或操作，请用主动外联工具明确选择已授权的对象和渠道。"
                                 ),
                                 call_id=call.id, name=call_name,
                             ),
@@ -7708,7 +7740,11 @@ class LifeChatter(BaseChatter):
                         await flush_parallel_calls()
                         current = service.personal_opportunity_current
                         still_current = False
-                        for occurrence_id in sorted(personal_occurrences):
+                        candidates = (
+                            personal_occurrences & rt.seen_personal_opportunities
+                            if care_only else personal_occurrences
+                        )
+                        for occurrence_id in sorted(candidates):
                             if await current(
                                 occurrence_id,
                                 stream_id=stream_id,
@@ -8169,7 +8205,7 @@ class LifeChatter(BaseChatter):
                     await self._save_rolling_context_snapshot(llm_response)
                     return Wait()
 
-                if qq_delivery_issue and not should_wait:
+                if qq_delivery_issue and (not should_wait or care_only):
                     rt.must_reply = False
                     rt.qq_delivery_review = await self._open_qq_delivery_review(
                         llm_response, stream_id=stream_id, outcome=qq_delivery_issue,

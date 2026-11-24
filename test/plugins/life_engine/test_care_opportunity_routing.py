@@ -26,8 +26,9 @@ from plugins.life_engine.service.personal_opportunities import (
 from plugins.life_engine.storage.event_factory import open_life_event_store
 from plugins.life_engine.storage.runtime_contracts import RuntimeStateConflict
 from src.core import managers
+from src.core.components.base.chatter import Success, Wait
 from src.core.utils.llm_tool_call import ToolCallExecutionResult
-from src.kernel.llm import ToolCall, ToolResult
+from src.kernel.llm import Text, ToolCall, ToolResult
 from test.plugins.life_engine.test_chatter_qq_delivery_review import driver as driver
 from test.plugins.life_engine.test_runtime_state_storage_contract import _local_store
 
@@ -248,20 +249,125 @@ async def test_capacity_review_wakes_only_heartbeat_without_any_inbound() -> Non
     assert not await personal.heartbeat_current(review)
 
 
-async def test_care_only_turn_can_remove_but_cannot_default_to_recent_chat_outreach(driver) -> None:
-    driver.runtime.unreads[0].extra["personal_opportunity_kind"] = CARE_EMERGENCE_KIND
-    driver.outputs["remove"] = ToolCallExecutionResult(True, True)
-    await driver.drive(
-        ToolCall("text", "action-life_send_text", {"content": "internal concern"}),
-        ToolCall("platform", "tool-platform_action", {}),
-        ToolCall("remove", "tool-nucleus_care_pool", {"action": "remove", "item_id": "care"}),
-    )
-    assert driver.executions == ["remove"]
-    results = {
+def _care_turn(driver, *, chat_type: str = "private") -> str:
+    driver.stream.chat_type = chat_type
+    driver.unread.extra["personal_opportunity_kind"] = CARE_EMERGENCE_KIND
+    return driver.unread.extra["personal_opportunity_occurrence_id"]
+
+
+def _tool_results(driver) -> dict[str, object]:
+    return {
         part.call_id: part.value
         for payload in driver.response.payloads
         for part in payload.content
         if isinstance(part, ToolResult)
     }
-    assert "没有被选为联系对象" in results["text"]
-    assert "没有被选为联系对象" in results["platform"]
+
+
+@pytest.mark.parametrize("platform", ["qq", "feishu"])
+async def test_seen_current_care_can_send_native_text_on_its_private_stream(
+    driver, platform,
+) -> None:
+    occurrence_id = _care_turn(driver)
+    driver.stream.platform = platform
+    driver.outputs["text"] = ToolCallExecutionResult(True, True)
+
+    await driver.drive(ToolCall(
+        "text",
+        "action-life_send_text",
+        {"content": "fixture check-in", "thought": "fixture reason"},
+    ))
+
+    assert driver.executions == ["text"]
+    driver.service.personal_opportunity_current.assert_awaited_with(
+        occurrence_id, stream_id=driver.stream.stream_id, already_delivered=True,
+    )
+    assert driver.unread.extra["life_turn_scope"]["care_only"] is True
+    assert _tool_results(driver)["text"] == "fixture result"
+
+
+@pytest.mark.parametrize(
+    "chat_type,seen,current,extra_args",
+    [
+        pytest.param("group", True, True, {}, id="group"),
+        pytest.param("private", False, True, {}, id="unseen"),
+        pytest.param("private", True, False, {}, id="stale"),
+        pytest.param("private", True, True, {"reply_to": "quote"}, id="explicit-quote"),
+        pytest.param("private", True, True, {"target_key": "alternate"}, id="explicit-target"),
+    ],
+)
+async def test_care_native_text_requires_current_exact_private_stream(
+    driver, chat_type, seen, current, extra_args,
+) -> None:
+    occurrence_id = _care_turn(driver, chat_type=chat_type)
+    if not seen:
+        driver.runtime.seen_personal_opportunities.remove(occurrence_id)
+    driver.service.personal_opportunity_current.return_value = current
+    driver.outputs["text"] = ToolCallExecutionResult(True, True)
+
+    await driver.drive(ToolCall(
+        "text",
+        "action-life_send_text",
+        {"content": "fixture check-in", "thought": "fixture reason", **extra_args},
+    ))
+
+    assert driver.executions == []
+    assert _tool_results(driver)["text"] != "fixture result"
+
+
+async def test_care_only_turn_can_remove_but_cannot_use_generic_platform_send(driver) -> None:
+    _care_turn(driver)
+    driver.outputs["platform"] = ToolCallExecutionResult(True, True)
+    driver.outputs["remove"] = ToolCallExecutionResult(True, True)
+    await driver.drive(
+        ToolCall("platform", "tool-platform_action", {}),
+        ToolCall("remove", "tool-nucleus_care_pool", {"action": "remove", "item_id": "care"}),
+    )
+    assert driver.executions == ["remove"]
+    results = _tool_results(driver)
+    assert results["platform"] != "fixture result"
+    assert results["remove"] == "fixture result"
+
+
+async def test_same_turn_care_pass_does_not_preempt_authorized_text(driver) -> None:
+    _care_turn(driver)
+    driver.outputs["text"] = ToolCallExecutionResult(True, True)
+
+    outcome = await driver.drive(
+        ToolCall("wait", "action-life_pass_and_wait", {"reason": "done"}),
+        ToolCall(
+            "text",
+            "action-life_send_text",
+            {"content": "fixture check-in", "thought": "fixture reason"},
+        ),
+    )
+
+    assert isinstance(outcome, Wait)
+    assert driver.executions == ["text"]
+    results = _tool_results(driver)
+    assert list(results) == ["text", "wait"]
+    assert results["text"] == "fixture result"
+
+
+@pytest.mark.parametrize("status", ["delivery_failed", "delivery_unknown"])
+async def test_same_turn_care_pass_preserves_qq_delivery_review(driver, status) -> None:
+    _care_turn(driver)
+    driver.outputs["text"] = ToolCallExecutionResult(True, False, technical_outcome=status)
+
+    outcome = await driver.drive(
+        ToolCall("wait", "action-life_pass_and_wait", {"reason": "done"}),
+        ToolCall(
+            "text",
+            "action-life_send_text",
+            {"content": "fixture check-in", "thought": "fixture reason"},
+        ),
+    )
+
+    assert isinstance(outcome, Success)
+    assert driver.executions == ["text"]
+    assert driver.runtime.qq_delivery_review is not None
+    assert any(
+        isinstance(part, Text) and part.text.startswith(f'<qq_delivery_review outcome="{status}">')
+        for payload in driver.response.payloads
+        for part in payload.content
+    )

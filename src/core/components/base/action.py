@@ -505,15 +505,10 @@ class BaseAction(ABC, LLMUsable):
             return True
         return cls._is_internal_sender_id(getattr(message, "sender_id", None))
 
-    async def _resolve_private_target_from_context(
-        self,
-        context: Any,
-        last_msg: "Message | None",
+    async def _resolve_registered_private_target(
+        self, *, require_current_platform: bool = False,
     ) -> tuple[str | None, str | None]:
-        """解析私聊真正的目标用户，避免内部 sender_id 污染发送目标。"""
-        target_user_id: str | None = None
-        target_user_name: str | None = None
-
+        """Read the current private stream's registered platform account."""
         try:
             from src.core.managers.stream_manager import get_stream_manager
             from src.core.utils.user_query_helper import get_user_query_helper
@@ -521,23 +516,35 @@ class BaseAction(ABC, LLMUsable):
             stream_info = await get_stream_manager().get_stream_info(
                 self.chat_stream.stream_id
             )
-            if stream_info and stream_info.get("chat_type") == "private":
-                person_id = stream_info.get("person_id")
-                if person_id:
-                    person = await get_user_query_helper().person_crud.get_by(
-                        person_id=person_id
-                    )
-                    if person and person.user_id:
-                        target_user_id = str(person.user_id)
-                    nickname = (
-                        str(getattr(person, "nickname", "") or "").strip()
-                        if person
-                        else ""
-                    )
-                    if nickname:
-                        target_user_name = nickname
+            if not stream_info or stream_info.get("chat_type") != "private":
+                return None, None
+            if require_current_platform and (
+                stream_info.get("platform") != self.chat_stream.platform
+            ):
+                return None, None
+            person_id = stream_info.get("person_id")
+            if not person_id:
+                return None, None
+            person = await get_user_query_helper().person_crud.get_by(
+                person_id=person_id
+            )
+            if person is None or (
+                require_current_platform and person.platform != self.chat_stream.platform
+            ):
+                return None, None
+            user_id = str(person.user_id) if person.user_id else None
+            user_name = str(getattr(person, "nickname", "") or "").strip() or None
+            return user_id, user_name
         except Exception:
-            pass
+            return None, None
+
+    async def _resolve_private_target_from_context(
+        self,
+        context: Any,
+        last_msg: "Message | None",
+    ) -> tuple[str | None, str | None]:
+        """解析私聊真正的目标用户，避免内部 sender_id 污染发送目标。"""
+        target_user_id, target_user_name = await self._resolve_registered_private_target()
 
         context_target_user_id = (
             str(getattr(context, "triggering_user_id", "") or "").strip() or None
@@ -586,6 +593,8 @@ class BaseAction(ABC, LLMUsable):
         content: Message | str,
         stream_id: str | None = None,
         segment_index: int = 0,
+        *,
+        require_registered_private_target: bool = False,
     ) -> bool:
         """发送任意内容到指定聊天流。
 
@@ -593,6 +602,7 @@ class BaseAction(ABC, LLMUsable):
             content: 要发送的内容（支持 Message 对象、字符串、或其他类型）
             stream_id: 要发送的聊天流 ID，留空则使用当前聊天流
             segment_index: 同一动作中的分段序号，用于稳定幂等身份
+            require_registered_private_target: 只发送到当前私聊已登记的账号。
 
         Returns:
             bool: 发送是否成功
@@ -613,6 +623,13 @@ class BaseAction(ABC, LLMUsable):
         """
         from src.core.managers.adapter_manager import get_adapter_manager
         from src.core.transport.message_send import get_message_sender
+
+        if require_registered_private_target and (
+            isinstance(content, Message)
+            or self.chat_stream.chat_type != "private"
+            or (stream_id is not None and stream_id != self.chat_stream.stream_id)
+        ):
+            return False
 
         try:
             # 如果传入的是 Message 对象，直接发送
@@ -638,9 +655,17 @@ class BaseAction(ABC, LLMUsable):
                 target_group_id = None
                 target_group_name = None
 
-                last_msg = self._get_context_message_for_target()
-
-                if chat_type == "group":
+                if require_registered_private_target:
+                    (
+                        target_user_id,
+                        target_user_name,
+                    ) = await self._resolve_registered_private_target(require_current_platform=True)
+                    target_user_id = str(target_user_id or "").strip()
+                    if not target_user_id or self._is_internal_sender_id(target_user_id):
+                        self._last_delivery_status = "registered_private_target_missing"
+                        return False
+                elif chat_type == "group":
+                    last_msg = self._get_context_message_for_target()
                     if last_msg:
                         target_group_id = last_msg.extra.get(
                             "group_id"
@@ -651,8 +676,7 @@ class BaseAction(ABC, LLMUsable):
                         target_user_id,
                         target_user_name,
                     ) = await self._resolve_private_target_from_context(
-                        context,
-                        last_msg,
+                        context, self._get_context_message_for_target(),
                     )
 
                 extra: dict[str, Any] = {}
