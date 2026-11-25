@@ -255,6 +255,61 @@ class InitiativeReencounterReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class InitiativeDirectDelivery:
+    """Text approved for one exact registered platform destination."""
+
+    content: str
+    stream_id: str
+    platform: str
+    recipient_sha256: str
+    origin_tool_call_id: str = ""
+    origin_stream_id: str = ""
+    origin_turn_key: str = ""
+    origin_conscious_activity_id: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.content, str) or not self.content.strip():
+            raise ValueError("outreach content must not be empty")
+        if len(self.content) > 4096 or len(self.content.encode()) > 16 * 1024:
+            raise ValueError("outreach content exceeds its size limit")
+        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id", 128))
+        object.__setattr__(
+            self, "platform", _text(self.platform, "platform", 50).lower(),
+        )
+        if len(self.recipient_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in self.recipient_sha256
+        ):
+            raise ValueError("outreach recipient digest is invalid")
+        for key in (
+            "origin_tool_call_id",
+            "origin_stream_id",
+            "origin_turn_key",
+            "origin_conscious_activity_id",
+        ):
+            value = getattr(self, key)
+            if value:
+                object.__setattr__(self, key, _text(value, key))
+
+    def material(self) -> dict[str, str]:
+        material = {
+            "content": self.content,
+            "stream_id": self.stream_id,
+            "platform": self.platform,
+            "recipient_sha256": self.recipient_sha256,
+        }
+        for key in (
+            "origin_tool_call_id",
+            "origin_stream_id",
+            "origin_turn_key",
+            "origin_conscious_activity_id",
+        ):
+            value = getattr(self, key)
+            if value:
+                material[key] = value
+        return material
+
+
+@dataclass(frozen=True, slots=True)
 class InitiativeOutreachCommand:
     """Explicit audience and physical-surface choice made at action time."""
 
@@ -269,6 +324,7 @@ class InitiativeOutreachCommand:
     occurred_at: str
     seed_id: str = ""
     seed_revision: int = 0
+    direct_delivery: InitiativeDirectDelivery | None = None
 
     def __post_init__(self) -> None:
         for field, value in (
@@ -306,21 +362,22 @@ class InitiativeOutreachCommand:
         object.__setattr__(self, "seed_revision", seed_revision)
 
     def canonical_sha256(self) -> str:
-        return _digest(
-            {
-                "occurrence_id": self.occurrence_id,
-                "actor": self.actor_consciousness_instance_id,
-                "source_instance_id": self.source_instance_id,
-                "source_occurrence_ids": list(self.source_occurrence_ids),
-                "causation_occurrence_id": self.causation_occurrence_id,
-                "audience_ref": self.audience_ref,
-                "surface_ref": self.surface_ref,
-                "public_intention": self.public_intention,
-                "occurred_at": self.occurred_at,
-                "seed_id": self.seed_id,
-                "seed_revision": self.seed_revision,
-            }
-        )
+        material: dict[str, object] = {
+            "occurrence_id": self.occurrence_id,
+            "actor": self.actor_consciousness_instance_id,
+            "source_instance_id": self.source_instance_id,
+            "source_occurrence_ids": list(self.source_occurrence_ids),
+            "causation_occurrence_id": self.causation_occurrence_id,
+            "audience_ref": self.audience_ref,
+            "surface_ref": self.surface_ref,
+            "public_intention": self.public_intention,
+            "occurred_at": self.occurred_at,
+            "seed_id": self.seed_id,
+            "seed_revision": self.seed_revision,
+        }
+        if self.direct_delivery is not None:
+            material["direct_delivery"] = self.direct_delivery.material()
+        return _digest(material)
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,6 +414,8 @@ class InitiativeOutreachDeliveryReceipt:
     inbox_payload_sha256: str = ""
     expression_resolved: bool = False
     expression_outcome: InitiativeOutreachOutcome | None = None
+    delivery_receipt_sha256: str = ""
+    delivery_message_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

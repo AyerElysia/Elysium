@@ -1450,12 +1450,12 @@ async def test_enqueue_direct_message_rejects_when_disabled(tmp_path: Path) -> N
 async def test_web_search_accepts_empty_time_range_as_unset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """旧调用传入 time_range='' 时不应把空值发送给 Tavily。"""
+    """旧调用传入 time_range='' 时应保持原搜索词。"""
     from plugins.life_engine.tools.web_tools import LifeEngineWebSearchTool
 
     captured: dict[str, object] = {}
 
-    async def _fake_tavily_post(
+    async def _fake_deepseek_post(
         plugin: object,
         endpoint: str,
         payload: dict[str, object],
@@ -1466,8 +1466,8 @@ async def test_web_search_accepts_empty_time_range_as_unset(
         return {"results": []}
 
     monkeypatch.setattr(
-        "plugins.life_engine.tools.web_tools._tavily_post_json",
-        _fake_tavily_post,
+        "plugins.life_engine.tools.web_tools._deepseek_post_json",
+        _fake_deepseek_post,
     )
 
     tool = LifeEngineWebSearchTool(plugin=SimpleNamespace(config=LifeEngineConfig()))
@@ -1475,7 +1475,8 @@ async def test_web_search_accepts_empty_time_range_as_unset(
 
     assert ok is True
     assert result["action"] == "web_search"
-    assert captured["endpoint"] == "/search"
+    assert captured["endpoint"] == "/v1/tools/search"
+    assert captured["payload"]["query"] == "测试"
     assert "time_range" not in captured["payload"]
 
 

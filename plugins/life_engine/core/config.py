@@ -120,10 +120,10 @@ class LifeEngineConfig(BaseConfig):
             "adapter_signature",
         },
         "web": {
-            "tavily_api_key",
-            "tavily_api_keys",
-            "tavily_base_url",
-            "trust_env",
+            "deepseek_api_key_env",
+            "deepseek_api_key_file",
+            "search_timeout_seconds",
+            "extract_timeout_seconds",
         },
         "chatter": {
             "enabled",
@@ -1121,31 +1121,16 @@ class LifeEngineConfig(BaseConfig):
 
     @config_section("web")
     class WebSection(SectionBase):
-        """网络搜索与网页提取能力配置（Tavily）。"""
+        """DeepSeek 官方搜索与网页提取配置。"""
 
-        tavily_api_key: str = Field(
+        deepseek_api_key_env: str = Field(
+            default="DEEPSEEK_WEB_API_KEY",
+            description="优先读取的 DeepSeek 搜索密钥环境变量名。",
+        )
+
+        deepseek_api_key_file: str = Field(
             default="",
-            description="Tavily API Key。请在 config/plugins/life_engine/config.toml 的 [web] 中配置。",
-        )
-
-        tavily_api_keys: list[str] = Field(
-            default_factory=list,
-            description="多个 Tavily API Key。配置后 web_tools 会按轮询方式选择，用于负载均衡。",
-        )
-
-        tavily_base_url: str = Field(
-            default="https://api.tavily.com",
-            description="Tavily API 基础地址。",
-        )
-
-        tavily_base_urls: list[str] = Field(
-            default_factory=list,
-            description="多个 Tavily API 基础地址。配置后 web_tools 会按轮询方式选择，用于负载均衡。",
-        )
-
-        trust_env: bool = Field(
-            default=True,
-            description="是否信任系统代理环境变量（HTTP_PROXY/HTTPS_PROXY）。关闭后 Tavily 请求始终直连。",
+            description="环境变量未设置时使用的本地密钥文件路径。支持 ~。",
         )
 
         search_timeout_seconds: int = Field(

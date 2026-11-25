@@ -132,6 +132,9 @@ class NoticeEventHandler:
                 if str(user_id) == str(self_id):
                     logger.debug("忽略 Bot 自己贴表情的回声")
                     return None
+                reaction = self._provider_reaction(raw)
+                if reaction is not None:
+                    notice_config["provider_reaction"] = reaction
                 handled_segment, user_info = await self._handle_emoji_like(raw)
 
             # ---- 精华消息 ----
@@ -695,6 +698,46 @@ class NoticeEventHandler:
     # ------------------------------------------------------------------
     # 辅助方法
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _provider_reaction(raw: dict[str, Any]) -> dict[str, Any] | None:
+        """Keep every provider reaction entry for replay-safe fact identity.
+
+        Older notices without ``likes`` carry no structured reaction evidence.
+        Malformed supplied evidence fails explicitly instead of collapsing
+        different provider events into the same partial identity.
+        """
+
+        if "likes" not in raw:
+            return None
+        raw_likes = raw["likes"]
+        if not isinstance(raw_likes, list):
+            raise ValueError("NapCatReactionLikesNotList")
+        likes: list[dict[str, Any]] = []
+        for item in raw_likes:
+            if not isinstance(item, dict):
+                raise ValueError("NapCatReactionLikeNotObject")
+            emoji_id = item.get("emoji_id")
+            if (
+                isinstance(emoji_id, bool)
+                or not isinstance(emoji_id, (str, int))
+                or not str(emoji_id).strip()
+            ):
+                raise ValueError("NapCatReactionEmojiIdInvalid")
+            entry: dict[str, Any] = {"emoji_id": str(emoji_id)}
+            if "count" in item:
+                count = item["count"]
+                if count is not None and not isinstance(count, (str, int, float, bool)):
+                    raise ValueError("NapCatReactionCountNotScalar")
+                entry["count"] = count
+            likes.append(entry)
+        reaction: dict[str, Any] = {"likes": likes}
+        if "is_add" in raw:
+            is_add = raw["is_add"]
+            if is_add is not None and not isinstance(is_add, (str, int, float, bool)):
+                raise ValueError("NapCatReactionIsAddNotScalar")
+            reaction["is_add"] = is_add
+        return reaction
 
     @staticmethod
     def _provider_raw_identity(raw: dict[str, Any]) -> dict[str, Any]:

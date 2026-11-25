@@ -376,6 +376,23 @@ def build_chat_provider_notice_event(
         extra=extra,
         adapter_signature=adapter_signature,
     )
+    reaction_value = extra.get("provider_reaction")
+    reaction = (
+        dict(reaction_value)
+        if provider == "qq" and notice_kind == "group_msg_emoji_like"
+        and isinstance(reaction_value, Mapping)
+        and isinstance(reaction_value.get("likes"), list)
+        else None
+    )
+    if reaction is not None:
+        reaction_payload = json.dumps(
+            reaction, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+        )
+        provider_identity["provider_reaction_sha256"] = hashlib.sha256(
+            reaction_payload.encode()
+        ).hexdigest()
+        if reaction.get("is_add") is False:
+            event_type = "chat.reaction.removed"
     stable_identity = {
         "provider": provider,
         "event_type": event_type,
@@ -396,11 +413,13 @@ def build_chat_provider_notice_event(
     user_info_value = info.get("user_info")
     user_info = user_info_value if isinstance(user_info_value, Mapping) else {}
     actor_id = str(user_info.get("user_id") or extra.get("user_id") or "unknown")
-    occurred_at = info.get("time") or extra.get("time") or datetime.now(UTC)
     raw_identity_value = extra.get("provider_raw_identity")
     raw_identity = raw_identity_value if isinstance(raw_identity_value, Mapping) else {}
+    provider_time = raw_identity.get("time") if reaction is not None else None
+    occurred_at = provider_time or info.get("time") or extra.get("time") or datetime.now(UTC)
+    envelope_id = info.get("message_id") if reaction is None else None
     chat = {
-        "message_id": str(info.get("message_id") or f"notice_{digest}"),
+        "message_id": str(envelope_id or f"notice_{digest}"),
         "stream_id": stream_id,
         "direction": "received",
         "platform": provider,
@@ -445,7 +464,8 @@ def build_chat_provider_notice_event(
             "provider_notice": {
                 "kind": notice_kind,
                 "sub_type": sub_type or None,
-                "raw_identity": dict(extra.get("provider_raw_identity") or {}),
+                "raw_identity": dict(raw_identity),
+                **({"reaction": reaction} if reaction is not None else {}),
             },
         },
         occurrence_id=f"chat-notice:{digest}",
@@ -453,6 +473,42 @@ def build_chat_provider_notice_event(
         correlation_id=str(extra.get("correlation_id") or ""),
         causation_id=str(extra.get("causation_id") or ""),
     )
+
+
+def same_napcat_notice_evidence(stored: LifeEvent, incoming: LifeEvent) -> bool:
+    """Ignore only the transport wrapper and derived reaction display fields."""
+    if incoming.source != "napcat_adapter:adapter:napcat_adapter":
+        return False
+
+    def evidence(event: LifeEvent) -> LifeEvent:
+        metadata = dict(event.metadata)
+        chat = dict(metadata.get("chat") or {})
+        chat.pop("message_id", None)
+        notice = metadata.get("provider_notice") or {}
+        reaction = notice.get("reaction")
+        content = event.content
+        # The actor and the full reaction evidence remain in the comparison.
+        # A fresh QQ member lookup or quoted-message preview can change the display.
+        if isinstance(reaction, dict):
+            content = ""
+            chat.pop("parts", None)
+            sender = dict(chat.get("sender") or {})
+            sender.pop("name", None)
+            sender.pop("card_name", None)
+            chat["sender"] = sender
+            metadata.pop("actor_display_name", None)
+        metadata["chat"] = chat
+        return replace(
+            event,
+            content=content,
+            timestamp="",
+            sequence=0,
+            source_sequence=0,
+            recorded_at="",
+            metadata=metadata,
+        )
+
+    return evidence(stored) == evidence(incoming)
 
 
 def _notice_stream_id(info: Mapping[str, Any]) -> str:
@@ -496,4 +552,5 @@ __all__ = [
     "build_chat_message_event",
     "build_chat_provider_notice_event",
     "same_chat_message_evidence",
+    "same_napcat_notice_evidence",
 ]

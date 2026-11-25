@@ -173,8 +173,10 @@ from ..core.tool_parallel import (
 )
 from ..curiosity import CuriosityEngine
 from ..initiative.contracts import (
+    InitiativeDirectDelivery,
     InitiativeOutreachCommand,
     InitiativeOutreachOutcome,
+    InitiativeSurfaceUnavailable,
     InitiativeSeedCommand,
     InitiativeSeedCommit,
     InitiativeSeedView,
@@ -215,7 +217,11 @@ from .audit import (
 from .audit import (
     log_heartbeat as log_heartbeat_event,
 )
-from .chat_events import build_chat_message_event, build_chat_provider_notice_event
+from .chat_events import (
+    build_chat_message_event,
+    build_chat_provider_notice_event,
+    same_napcat_notice_evidence,
+)
 from .consciousness import ConsciousnessInstance, ConsciousnessRegistry
 from .event_builder import (
     INTERNAL_STREAM_ID,
@@ -1825,6 +1831,9 @@ class LifeEngineService(BaseService):
                             action_id=item.claimed_action_id,
                         )
                         continue
+                    if item.command.direct_delivery is not None:
+                        await self._continue_initiative_direct_outreach(item.command)
+                        continue
                     await self._wake_stream_for_initiative(
                         stream_id=item.stream_id,
                         platform=item.platform,
@@ -2099,6 +2108,8 @@ class LifeEngineService(BaseService):
     ) -> dict[str, Any]:
         """Commit an explicit audience/surface choice, then wake that surface."""
 
+        if command.direct_delivery is not None:
+            raise ValueError("prepared outreach must use send_initiative_outreach")
         from ..initiative.reachability import resolve_reachable_surface
 
         surface = await resolve_reachable_surface(
@@ -2158,12 +2169,169 @@ class LifeEngineService(BaseService):
             )
         return result
 
+    async def send_initiative_outreach(
+        self,
+        command: InitiativeOutreachCommand,
+        *,
+        content: str,
+        origin_tool_call_id: str = "",
+        origin_stream_id: str = "",
+        origin_turn_key: str = "",
+        origin_conscious_activity_id: str = "",
+    ) -> dict[str, Any]:
+        """Authorize and send prepared text without creating another model turn."""
+        from ..initiative.direct_delivery import resolve_direct_recipient
+        from ..initiative.reachability import resolve_reachable_surface
+
+        if command.actor_consciousness_instance_id != "chat_global":
+            raise PermissionError("DirectOutreachRequiresMainConsciousness")
+
+        surface = await resolve_reachable_surface(
+            audience_ref=command.audience_ref,
+            surface_ref=command.surface_ref,
+        )
+        recipient = await resolve_direct_recipient(
+            audience_ref=command.audience_ref,
+            surface_ref=command.surface_ref,
+            stream_id=surface.stream_id,
+        )
+        command = replace(
+            command,
+            direct_delivery=InitiativeDirectDelivery(
+                content=content,
+                stream_id=recipient.surface.stream_id,
+                platform=recipient.surface.platform,
+                recipient_sha256=recipient.recipient_sha256,
+                origin_tool_call_id=origin_tool_call_id,
+                origin_stream_id=origin_stream_id,
+                origin_turn_key=origin_turn_key,
+                origin_conscious_activity_id=origin_conscious_activity_id,
+            ),
+        )
+        receipt = await self.proactive_authority.begin_outreach(command)
+        result: dict[str, Any] = {
+            "authority_committed": True,
+            "inbox_committed": False,
+            "message_sent": False,
+            "delivery_pending": True,
+            "expression_pending": True,
+            "expression_wake_enqueued": False,
+            "event_id": receipt.event_id,
+            "occurrence_id": receipt.occurrence_id,
+            "audience_ref": receipt.audience_ref,
+            "surface_ref": receipt.surface_ref,
+            "platform": recipient.surface.platform,
+            "idempotent_replay": receipt.idempotent_replay,
+        }
+        try:
+            await self._continue_initiative_direct_outreach(command, result=result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the durable decision is already committed
+            result["delivery_error_type"] = type(exc).__name__
+            logger.warning(
+                "主动文本投递状态暂未确认，等待持久账本核对: "
+                f"error_type={type(exc).__name__}"
+            )
+        return result
+
+    async def _continue_initiative_direct_outreach(
+        self,
+        command: InitiativeOutreachCommand,
+        *,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        """Use the durable expression claim as the at-most-once platform fence."""
+        from ..initiative.direct_delivery import (
+            DirectDeliveryResult,
+            resolve_direct_recipient,
+            send_direct_text,
+        )
+
+        direct = command.direct_delivery
+        if direct is None:
+            raise ValueError("prepared outreach is required")
+        occurrence_id = command.occurrence_id
+        delivery_args = {
+            "outreach_occurrence_id": occurrence_id,
+            "stream_id": direct.stream_id,
+            "platform": direct.platform,
+            "trigger_message_id": self._initiative_outreach_trigger_message_id(
+                occurrence_id
+            ),
+        }
+        delivery = await self.proactive_authority.record_outreach_delivery(
+            **delivery_args, occurred_at=_now_iso(),
+        )
+        if result is not None:
+            result.update(
+                inbox_committed=True,
+                delivery_event_id=delivery.event_id,
+                delivery_idempotent_replay=delivery.idempotent_replay,
+            )
+        if not delivery.expression_resolved:
+            action_digest = hashlib.sha256(occurrence_id.encode()).hexdigest()
+            action_id = f"initiative:direct-text:{action_digest}"
+            claim = await self.claim_initiative_outreach_expressions(
+                (occurrence_id,), action_id=action_id,
+            )
+            if claim["execute_allowed"]:
+                try:
+                    try:
+                        recipient = await resolve_direct_recipient(
+                            audience_ref=command.audience_ref,
+                            surface_ref=command.surface_ref,
+                            stream_id=direct.stream_id,
+                        )
+                        if recipient.recipient_sha256 != direct.recipient_sha256:
+                            raise InitiativeSurfaceUnavailable(
+                                "direct outreach recipient binding changed"
+                            )
+                    except InitiativeSurfaceUnavailable as exc:
+                        send = DirectDeliveryResult("failed")
+                        if result is not None:
+                            result["delivery_error_type"] = type(exc).__name__
+                    else:
+                        send = await send_direct_text(
+                            command, recipient, action_id=action_id,
+                        )
+                    await self.resolve_initiative_outreach_expressions(
+                        (occurrence_id,),
+                        outcome=send.outcome,
+                        action_id=action_id,
+                        delivery_receipt_sha256=send.receipt_sha256,
+                        delivery_message_id=send.message_id,
+                    )
+                finally:
+                    # On cancellation or unexpected error, only the persisted
+                    # claim lease may recover this action. It cannot send again.
+                    self._active_initiative_expression_claims.discard(occurrence_id)
+            if result is not None:
+                delivery = await self.proactive_authority.record_outreach_delivery(
+                    **delivery_args, occurred_at=_now_iso(),
+                )
+        if result is not None and delivery.expression_resolved:
+            result.update(
+                expression_outcome=delivery.expression_outcome,
+                expression_pending=False,
+                delivery_pending=False,
+                message_sent=delivery.expression_outcome == "spoke",
+            )
+            if delivery.expression_outcome == "spoke":
+                result.update(
+                    delivery_receipt_sha256=delivery.delivery_receipt_sha256,
+                    delivery_message_id=delivery.delivery_message_id,
+                )
+
     async def _deliver_pending_initiative_outreach(
         self,
         command: InitiativeOutreachCommand,
     ) -> None:
-        """Idempotently hand one committed outreach to the expression inbox."""
+        """Continue the delivery mode chosen by the committed outreach."""
 
+        if command.direct_delivery is not None:
+            await self._continue_initiative_direct_outreach(command)
+            return
         from ..initiative.reachability import resolve_reachable_surface
 
         surface = await resolve_reachable_surface(
@@ -2379,7 +2547,9 @@ class LifeEngineService(BaseService):
                 if str(item or "").strip()
             )
         )
-        action_id = str(extra.get("tool_call_id") or "").strip()
+        action_id = str(
+            extra.get("initiative_outreach_action_id") or extra.get("tool_call_id") or ""
+        ).strip()
         if not occurrences or not action_id:
             raise RuntimeError("ProactiveDeliveryProofIdentityIncomplete")
         authority = self._proactive_authority
@@ -5216,11 +5386,25 @@ class LifeEngineService(BaseService):
 
         if not self._is_enabled():
             return
+        from ..storage.event_contracts import LifeEventOccurrenceConflict
+
         event = build_chat_provider_notice_event(
             raw,
             adapter_signature=adapter_signature,
         )
-        await self._get_event_bus().publish(event)
+        bus = self._get_event_bus()
+        try:
+            await bus.publish(event)
+        except (LifeEventOccurrenceConflict, ValueError) as error:
+            # The compatibility SQLite store predates the typed port error.
+            if not isinstance(error, LifeEventOccurrenceConflict) and not (
+                isinstance(bus.store, RawEventStore)
+                and error.args == (f"RawEventOccurrenceConflict:{event.occurrence_id}",)
+            ):
+                raise
+            previous = await bus.store.get_by_occurrence_id(event.occurrence_id)
+            if previous is None or not same_napcat_notice_evidence(previous, event):
+                raise LifeEventOccurrenceConflict(event.occurrence_id) from error
         if self._world_projection is not None:
             await self.catch_up_world_projection()
 

@@ -51,8 +51,10 @@ def test_heartbeat_pool_matches_allowlist_exactly() -> None:
     assert names == HEARTBEAT_TOOL_NAMES
     assert "nucleus_learn" in names
     assert "nucleus_write_narrative" in names
-    assert "author_self_continuity_checkpoint" not in names
-    assert "read_context_group" not in names
+    assert "author_self_continuity_checkpoint" in names
+    assert "read_context_group" in names
+    assert "nucleus_web_search" in names
+    assert "nucleus_browser_fetch" in names
     banned = {
         "nucleus_reflect_now",
         "nucleus_review_subject_document",
@@ -60,8 +62,8 @@ def test_heartbeat_pool_matches_allowlist_exactly() -> None:
         "nucleus_bash",
         "nucleus_run_agent",
         "nucleus_view_screen",
-        "nucleus_web_search",
-        "nucleus_browser_fetch",
+        "nucleus_batch_fetch",
+        "nucleus_deep_research",
         "platform_action",
         "nucleus_trace",
         "nucleus_relations",
@@ -73,8 +75,10 @@ def test_heartbeat_pool_matches_allowlist_exactly() -> None:
     assert banned.isdisjoint(names)
     schema_names = [tool.to_schema()["function"]["name"] for tool in tools]
     assert "tool-nucleus_learn" in schema_names
-    assert "action-author_self_continuity_checkpoint" not in schema_names
-    assert "tool-read_context_group" not in schema_names
+    assert "action-author_self_continuity_checkpoint" in schema_names
+    assert "tool-read_context_group" in schema_names
+    assert "tool-nucleus_web_search" in schema_names
+    assert "tool-nucleus_browser_fetch" in schema_names
     assert "tool-nucleus_reflect_now" not in schema_names
 
 

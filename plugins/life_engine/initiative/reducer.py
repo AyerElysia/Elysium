@@ -15,6 +15,7 @@ from typing import Any
 from ..storage.runtime_contracts import RuntimeEventRecord
 from .contracts import (
     InitiativeConflict,
+    InitiativeDirectDelivery,
     InitiativeOutreachCommand,
     InitiativeSeedCommand,
     InitiativeSeedView,
@@ -196,7 +197,7 @@ def apply_seed_event(
 
 
 def outreach_command_payload(command: InitiativeOutreachCommand) -> dict[str, Any]:
-    return {
+    payload = {
         "schema_version": 1,
         "command_sha256": command.canonical_sha256(),
         "occurrence_id": command.occurrence_id,
@@ -211,11 +212,19 @@ def outreach_command_payload(command: InitiativeOutreachCommand) -> dict[str, An
         "seed_id": command.seed_id,
         "seed_revision": command.seed_revision,
     }
+    if command.direct_delivery is not None:
+        payload["direct_delivery"] = command.direct_delivery.material()
+    return payload
 
 
 def outreach_command_from_payload(
     payload: dict[str, Any],
 ) -> InitiativeOutreachCommand:
+    direct_delivery = (
+        InitiativeDirectDelivery(**payload["direct_delivery"])
+        if "direct_delivery" in payload
+        else None
+    )
     return InitiativeOutreachCommand(
         occurrence_id=str(payload["occurrence_id"]),
         actor_consciousness_instance_id=str(payload["actor"]),
@@ -228,6 +237,7 @@ def outreach_command_from_payload(
         occurred_at=str(payload["occurred_at"]),
         seed_id=str(payload.get("seed_id") or ""),
         seed_revision=int(payload.get("seed_revision") or 0),
+        direct_delivery=direct_delivery,
     )
 
 

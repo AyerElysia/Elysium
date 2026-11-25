@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 
@@ -85,6 +86,7 @@ class RevisitStore:
         delay_max_minutes: int = 1440,
         prompt_path: Path | None = None,
         blocked_windows: DailyWindows | None = None,
+        timezone: str = "UTC",
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if (
@@ -101,6 +103,7 @@ class RevisitStore:
         self._now = now
         self._prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
         self._blocked_windows = blocked_windows
+        self._timezone = ZoneInfo(timezone)
 
     @property
     def default_delay_minutes(self) -> int:
@@ -208,7 +211,7 @@ class RevisitStore:
             quiet_minutes = (now - inbound_at) // timedelta(minutes=1)
             template = await self._prompt_template()
             content = template.strip().format(
-                current_time=now.astimezone(UTC).isoformat(timespec="seconds"),
+                current_time=now.astimezone(self._timezone).isoformat(timespec="seconds"),
                 elapsed_since_inbound=quiet_minutes,
                 inbound_occurrence_ref=f"life-event-occurrence:{inbound.occurrence_id}",
                 last_next_focus=await self._last_next_focus(session),
@@ -219,6 +222,7 @@ class RevisitStore:
                     identity=identity,
                     kind=SILENCE_REVISIT_EVENT,
                     when=due,
+                    # Preserve wake provenance independently of any outbound target.
                     stream_id=inbound.stream_id,
                     generation=inbound.occurrence_id,
                     cause=cause,

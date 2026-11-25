@@ -59,6 +59,7 @@ class PersonalOpportunities:
                 delay_min_minutes=config.revisit_delay_min_minutes,
                 delay_max_minutes=config.revisit_delay_max_minutes,
                 prompt_path=service.workspace_directory / "REVISIT.md",
+                timezone=timezone,
                 blocked_windows=(
                     DailyWindows(timezone, config.revisit_blocked_windows)
                     if config.revisit_blocked_windows else None

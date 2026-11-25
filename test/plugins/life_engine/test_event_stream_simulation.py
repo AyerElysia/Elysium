@@ -20,7 +20,10 @@ from typing import Any
 
 import pytest
 
-from plugins.life_engine.service.chat_events import build_chat_message_event
+from plugins.life_engine.service.chat_events import (
+    build_chat_message_event,
+    build_chat_provider_notice_event,
+)
 from plugins.life_engine.service.event_builder import EventBuilder, EventType
 from plugins.life_engine.service.event_handler import (
     LifeEngineMessageCollectorHandler,
@@ -457,6 +460,161 @@ async def test_real_transport_handler_does_not_return_success_for_failed_append(
         )
     assert str(failed.value) == "OSError"
     assert len(lab.service._pending_events) == 1
+
+
+def _napcat_notice_params(
+    envelope_id: str,
+    received_at: float,
+    description: str,
+    *,
+    nickname: str = "Original nickname",
+    reaction: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    notice_type = "group_msg_emoji_like" if reaction is not None else "group_recall"
+    extra = {
+        "is_notice": True,
+        "notice_type": notice_type,
+        "text_description": description,
+        "provider_raw_identity": {
+            "post_type": "notice",
+            "notice_type": notice_type,
+            "time": 1788566400,
+            "self_id": 10000,
+            "group_id": 20000,
+            "user_id": 30000,
+            "message_id": 40000,
+        },
+    }
+    if reaction is not None:
+        extra["provider_reaction"] = reaction
+    return {
+        "raw": {
+            "message_info": {
+                "message_id": envelope_id,
+                "message_type": "notice",
+                "platform": "qq",
+                "time": received_at,
+                "group_info": {"group_id": "20000"},
+                "user_info": {"user_id": "30000", "user_nickname": nickname},
+                "extra": extra,
+            },
+        },
+        "adapter_signature": "napcat_adapter:adapter:napcat_adapter",
+    }
+
+
+async def test_qq_reaction_replay_preserves_first_fact_and_distinguishes_changes(
+    lab: InteractionLab,
+) -> None:
+    handler = LifeEngineMessageCollectorHandler(
+        SimpleNamespace(plugin_name="life_engine", service=lab.service)
+    )
+    event_type = TransportEventType.ON_RECEIVED_OTHER_MESSAGE.value
+    original_reaction = {"likes": [{"emoji_id": "1", "count": 1}], "is_add": True}
+    original = _napcat_notice_params(
+        "transport-original",
+        1788566400.1,
+        "Original nickname reacted to the first preview",
+        reaction=original_reaction,
+    )
+
+    decision, _ = await handler.execute(event_type, original)
+    assert decision is EventDecision.PASS
+    (first,) = await lab.store.read_since(0)
+    assert first.event_type == "chat.reaction.added"
+    assert first.content == "Original nickname reacted to the first preview"
+
+    replays = [
+        _napcat_notice_params(
+            f"transport-replay-{index}",
+            1788566401.0 + index,
+            "Updated nickname reacted to an unavailable preview",
+            nickname="Updated nickname",
+            reaction=original_reaction,
+        )
+        for index in range(3)
+    ]
+    results = await asyncio.gather(
+        *(handler.execute(event_type, params) for params in replays)
+    )
+    assert all(decision is EventDecision.PASS for decision, _ in results)
+    assert await lab.store.read_since(0) == [first]
+
+    for index, reaction in enumerate(
+        [
+            {"likes": [{"emoji_id": "2", "count": 1}], "is_add": True},
+            {"likes": [{"emoji_id": "1", "count": 1}], "is_add": False},
+        ]
+    ):
+        # The provider may emit several reactions to one message in one second.
+        # The semantic reaction data must keep them separate even if their
+        # presentation text is identical.
+        other = _napcat_notice_params(
+            f"transport-other-{index}",
+            1788566400.2 + index / 10,
+            first.content,
+            reaction=reaction,
+        )
+        decision, _ = await handler.execute(event_type, other)
+        assert decision is EventDecision.PASS
+
+    rows = await lab.store.read_since(0)
+    assert len(rows) == 3
+    assert rows[0] == first
+    assert len({row.occurrence_id for row in rows}) == 3
+    assert [row.event_type for row in rows] == [
+        "chat.reaction.added",
+        "chat.reaction.added",
+        "chat.reaction.removed",
+    ]
+    assert [row.metadata["provider_notice"]["reaction"] for row in rows] == [
+        original_reaction,
+        {"likes": [{"emoji_id": "2", "count": 1}], "is_add": True},
+        {"likes": [{"emoji_id": "1", "count": 1}], "is_add": False},
+    ]
+    reaction_digests = {
+        row.metadata["provider_identity"]["provider_reaction_sha256"]
+        for row in rows
+    }
+    assert len(reaction_digests) == 3
+    assert lab.service._pending_events == []
+
+
+async def test_legacy_qq_notice_replay_keeps_history_and_rejects_changed_evidence(
+    lab: InteractionLab,
+) -> None:
+    original = _napcat_notice_params(
+        "legacy-wrapper", 1788566400.1, "A message was recalled"
+    )
+    event = build_chat_provider_notice_event(
+        original["raw"], adapter_signature=original["adapter_signature"]
+    )
+    # Seed the historical shape directly. The original receive timestamp and
+    # wrapper ID must remain readable even after the replay-normalization fix.
+    event.timestamp = "2026-09-05T08:00:00.100000+00:00"
+    event.metadata["chat"]["message_id"] = "legacy-wrapper"
+    first = await lab.store.append(event)
+    assert first.metadata["chat"]["message_id"] == "legacy-wrapper"
+    assert "provider_reaction_sha256" not in first.metadata["provider_identity"]
+
+    handler = LifeEngineMessageCollectorHandler(
+        SimpleNamespace(plugin_name="life_engine", service=lab.service)
+    )
+    event_type = TransportEventType.ON_RECEIVED_OTHER_MESSAGE.value
+    replay = _napcat_notice_params(
+        "replayed-wrapper", 1788566401.2, "A message was recalled"
+    )
+    decision, _ = await handler.execute(event_type, replay)
+    assert decision is EventDecision.PASS
+    assert await lab.store.read_since(0) == [first]
+
+    changed = _napcat_notice_params(
+        "conflicting-wrapper", 1788566402.3, "Different recall evidence"
+    )
+    with pytest.raises(LifeEventCollectionFailed, match="^LifeEventOccurrenceConflict$"):
+        await handler.execute(event_type, changed)
+    assert await lab.store.read_since(0) == [first]
+    assert lab.service._pending_events == []
 
 
 async def test_local_cursor_upgrade_preserves_old_state(tmp_path: Path) -> None:

@@ -1303,6 +1303,11 @@ class SQLInitiativeRecordStore:
             command = outreach_command_from_payload(outreach.payload)
             if outreach.payload.get("command_sha256") != command.canonical_sha256():
                 raise InitiativeConflict("outreach event digest mismatch")
+            direct = command.direct_delivery
+            if direct is not None and (
+                direct.stream_id != exact_stream or direct.platform != exact_platform
+            ):
+                raise InitiativeConflict("direct outreach destination binding changed")
             database_now = await self._database_now(session)
             turn_id, inbox_payload_sha256 = await self._ensure_outreach_inbox(
                 session,
@@ -1361,6 +1366,16 @@ class SQLInitiativeRecordStore:
                     inbox_payload_sha256=inbox_payload_sha256,
                     expression_resolved=resolution is not None,
                     expression_outcome=resolution_outcome,
+                    delivery_receipt_sha256=(
+                        str(resolution.payload.get("delivery_receipt_sha256") or "")
+                        if resolution is not None
+                        else ""
+                    ),
+                    delivery_message_id=(
+                        str(resolution.payload.get("delivery_message_id") or "")
+                        if resolution is not None
+                        else ""
+                    ),
                 )
             payload = {
                 "schema_version": 2,

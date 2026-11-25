@@ -56,6 +56,7 @@ ProactiveCommandAction = Literal[
     "initiative.reencounter",
     "initiative.release",
     "outreach.begin",
+    "outreach.send",
     "inner.return",
 ]
 
@@ -78,12 +79,18 @@ def _service_actor(tool: BaseTool):
     return service, str(instance.instance_id)
 
 
-def _source_occurrence(tool: BaseTool) -> str:
+def _source_occurrence(tool: BaseTool, *, personal_opportunity: bool = False) -> str:
     bound = str(
         getattr(tool, "_life_source_occurrence_id", "") or ""
     ).strip()
     if bound:
         return bound
+    if personal_opportunity:
+        extra = getattr(tool.trigger_message, "extra", None)
+        if isinstance(extra, dict):
+            occurrence = str(extra.get("personal_opportunity_occurrence_id") or "").strip()
+            if occurrence:
+                return occurrence
     message_id = str(getattr(tool.trigger_message, "message_id", "") or "").strip()
     if message_id:
         return f"message:{message_id}"
@@ -132,11 +139,12 @@ def _source_instance(tool: BaseTool, actor: str) -> str:
     raise RuntimeError("ProactiveSourceInstanceRequired")
 
 
-def _decision_occurrence(tool: BaseTool) -> str:
+def _decision_occurrence(tool: BaseTool, source: str | None = None) -> str:
     tool_call_id = str(getattr(tool, "_tool_call_id", "") or "").strip()
     if not tool_call_id:
         raise RuntimeError("ProactiveToolCallIdentityRequired")
-    source = _source_occurrence(tool)
+    if source is None:
+        source = _source_occurrence(tool)
     digest = hashlib.sha256(
         f"{tool_call_id}\0{tool.get_current_stream_id()}\0{source}".encode()
     ).hexdigest()
@@ -367,13 +375,42 @@ class LifeEngineProactiveQueryTool(BaseTool):
             }
 
 
+class _DirectOutreachToolResult(dict[str, object]):
+    """Expose transport truth to Chatter while preserving structured tool output."""
+
+    @property
+    def technical_outcome(self) -> str:
+        status = self.get("expression_outcome")
+        return {
+            "spoke": "delivered",
+            "failed": "delivery_failed",
+            "suppressed": "suppressed",
+            "delivery_unknown": "delivery_unknown",
+        }.get(status, "delivery_pending")
+
+    @property
+    def delivery_receipt_sha256(self) -> str:
+        return str(self.get("delivery_receipt_sha256") or "")
+
+    @property
+    def delivery_message_id(self) -> str:
+        return str(self.get("delivery_message_id") or "")
+
+    @property
+    def delivery_proof_status(self) -> str:
+        return "durable" if self.delivery_receipt_sha256 else ""
+
+
 class LifeEngineProactiveCommandTool(BaseTool):
     """Commit one explicit subject decision and return its durable receipt."""
 
     tool_name = "nucleus_proactive_command"
     tool_description = (
         "统一主动系统的唯一写入口。attention.* 管理持续关注；initiative.* 管理"
-        "未来可能行动的公开意向；outreach.begin 明确选择对象和物理表面；"
+        "未来可能行动的公开意向；outreach.begin 选择对象和物理表面并唤醒表达；"
+        "outreach.send 由主意识直接向已登记会话发送一次独立文本，使用真实的"
+        " audience_ref、surface_ref，填写缘由 statement 与最终正文 content。"
+        "只有 message_sent=true 表示已确认送达。"
         "inner.return 把一条内心对话回声交还给沉下去的那个表达窗口。"
         "所有写入都要求活跃意识、稳定来源、expected_revision 和不可变事件回执。"
         "基础设施不会按分数、时间、容量或最近聊天替你创建、推进或发送。"
@@ -394,7 +431,7 @@ class LifeEngineProactiveCommandTool(BaseTool):
         statement: Annotated[
             str,
             "愿意让未来意识实例看到的公开表述；inner.return 写给表达层的第一人称回声；"
-            "pause/resume/reencounter 留空",
+            "outreach 填写为什么联系对方；pause/resume/reencounter 留空",
         ] = "",
         related_entity_refs: Annotated[
             list[str] | None,
@@ -406,14 +443,15 @@ class LifeEngineProactiveCommandTool(BaseTool):
         ] = 0,
         audience_ref: Annotated[
             str,
-            "outreach.begin 使用 query 返回的完整对象引用",
+            "outreach 使用主动会话列表或 query 返回的完整对象引用",
         ] = "",
         surface_ref: Annotated[
             str,
-            "outreach.begin 使用 query 返回的完整物理表面引用",
+            "outreach 使用同一会话返回的完整表面引用",
         ] = "",
         seed_id: Annotated[str, "outreach.begin 可选承接的 InitiativeSeed ID"] = "",
         seed_revision: Annotated[int, "承接 seed 时的准确 revision"] = 0,
+        content: Annotated[str, "outreach.send 要发送的准确正文，无引用回复"] = "",
     ) -> tuple[bool, str | dict[str, object]]:
         try:
             service, actor = _service_actor(self)
@@ -428,6 +466,7 @@ class LifeEngineProactiveCommandTool(BaseTool):
                 "initiative.reencounter",
                 "initiative.release",
                 "outreach.begin",
+                "outreach.send",
                 "inner.return",
             }:
                 raise ValueError("unsupported proactive command action")
@@ -437,8 +476,15 @@ class LifeEngineProactiveCommandTool(BaseTool):
                 await require_optional_capability(service, "life.initiative_reencounter")
             elif action == "inner.return":
                 await require_optional_capability(service, "life.inner_return")
-            source = _source_occurrence(self)
-            occurrence = _decision_occurrence(self)
+            is_direct_outreach = action == "outreach.send"
+            if is_direct_outreach:
+                task_name = str(getattr(self, "_runtime_task_name", "") or "").strip()
+                if actor != "chat_global" or task_name == "core":
+                    raise PermissionError("DirectOutreachRequiresMainConsciousness")
+            elif content:
+                raise ValueError("content is only accepted for outreach.send")
+            source = _source_occurrence(self, personal_opportunity=is_direct_outreach)
+            occurrence = _decision_occurrence(self, source)
             occurred_at = _occurred_at(self)
             source_instance = _source_instance(self, actor)
 
@@ -527,6 +573,28 @@ class LifeEngineProactiveCommandTool(BaseTool):
                 seed_id=seed_id,
                 seed_revision=int(seed_revision),
             )
+            if is_direct_outreach:
+                extra = getattr(self.trigger_message, "extra", None) or {}
+                scope = extra.get("life_turn_scope")
+                if not isinstance(scope, dict):
+                    scope = {}
+                activity_ids = scope.get("conscious_activity_ids")
+                tool_call_id = str(self._tool_call_id)
+                result = await service.send_initiative_outreach(
+                    command,
+                    content=content,
+                    origin_tool_call_id=tool_call_id,
+                    origin_stream_id=str(
+                        scope.get("stream_id") or self.get_current_stream_id() or ""
+                    ),
+                    origin_turn_key=str(scope.get("turn_key") or ""),
+                    origin_conscious_activity_id=(
+                        str(activity_ids.get(tool_call_id) or "")
+                        if isinstance(activity_ids, dict)
+                        else ""
+                    ),
+                )
+                return True, _DirectOutreachToolResult(result)
             return True, await service.begin_initiative_outreach(command)
         except InnerDialogueConflict as exc:
             return False, {

@@ -14,6 +14,7 @@ import plugins.life_engine.core.chatter as chatter_module
 from plugins.life_engine.constants import LIFE_CHATTER_GLOBAL_CURSOR_KEY
 from plugins.life_engine.core.chatter import (
     _GLOBAL_RUNTIME_BUSY_RETRY_SECONDS,
+    _SUBJECT_MAINTENANCE_MAX_ROUNDS,
     LifeChatter,
     _Phase,
     _WorkflowRuntime,
@@ -31,6 +32,7 @@ from plugins.life_engine.core.context_stewardship import (
     ensure_compression_required_appended,
     has_compression_required_payload,
     install_fail_closed_context_hook,
+    PRESSURE_OPEN,
     is_compression_required_part,
     is_compression_required_payload,
     is_subject_window_overflow_error,
@@ -58,6 +60,7 @@ from src.kernel.llm import (
     ToolCall,
     ToolRegistry,
     ToolResult,
+    UnsupportedModalityError,
 )
 from src.kernel.llm.exceptions import LLMContextError
 from src.kernel.storage import canonical_json_sha256
@@ -182,7 +185,7 @@ async def test_life_chatter_system_prompt_includes_memory_and_chatter_tools_not_
     assert "nucleus_apply_patch" in LifeChatter._build_primary_tool_guide()
     assert "nucleus_glob_file" in LifeChatter._build_primary_tool_guide()
     assert "需要的轻量思考应在当前模型决策内完成" in prompt
-    assert "普通回复直接调用 `life_send_text`" in prompt
+    assert "普通回复直接调用 `action-life_send_text`" in prompt
     assert "一次能完成的事拆成两次模型调用" in prompt
     assert "多个互不依赖的工具调用" in prompt
     assert "安全、无副作用" in prompt
@@ -224,6 +227,299 @@ def test_life_chatter_persistent_user_prompt_excludes_dynamic_context() -> None:
     assert "<inner_state>" not in prompt
     assert "<recent_context>" not in prompt
     assert "<runtime_assistant_context>" not in prompt
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_chatter_soft_pressure_is_transient_and_keeps_exact_user_parts(
+    monkeypatch, failure,
+) -> None:
+    LifeChatter.reset_global_runtime()
+    chatter = LifeChatter.__new__(LifeChatter)
+    cfg = LifeEngineConfig()
+    cfg.chatter.context_pressure_ratio = 0.75
+    cfg.chatter.context_compaction_trigger_chars = 1000
+    chatter.plugin = SimpleNamespace(config=cfg)
+    monkeypatch.setattr(chatter, "_register_chatter_live_context", lambda _: None)
+    token_usage = 74
+    counted = []
+
+    def count(items, **_kwargs):
+        counted.append(tuple(part for item in items for part in item.content))
+        return token_usage
+
+    monkeypatch.setattr(
+        "plugins.life_engine.core.context_stewardship.count_payload_tokens", count
+    )
+    ordinary = Text(PRESSURE_OPEN + " this is fixture user text")
+    user = LLMPayload(ROLE.USER, [ordinary, Text("x" * 2000)])
+    response = SimpleNamespace(
+        payloads=[
+            LLMPayload(ROLE.USER, Text("old exact user input")),
+            LLMPayload(ROLE.ASSISTANT, Text("old exact response")),
+            user,
+        ],
+        model_set=[{"model_identifier": "fixture", "max_context": 100}],
+    )
+    prior = chatter._snapshot_payloads(response)
+    chatter._append_suffix_context(response, "public exact request-only suffix")
+    suffix = user.content[-1]
+    chatter._append_context_pressure_notice(response)
+    assert user.content[-1] is suffix
+    assert not has_compression_required_payload(response.payloads)
+
+    token_usage = 75
+    chatter._append_context_pressure_notice(response)
+    first_notice = user.content[-1]
+    assert first_notice.text.startswith(PRESSURE_OPEN)
+    assert suffix in counted[-1]
+    chatter._append_context_pressure_notice(response)
+    assert all(part is not first_notice for part in user.content)
+    assert len(user.content) == 4
+    assert user.content[0] is ordinary
+    assert not has_compression_required_payload(response.payloads)
+
+    if failure:
+        rt = _WorkflowRuntime(
+            response=response, phase=_Phase.MODEL_TURN, history_merged=True,
+            unreads=[], cross_round_seen_signatures=set(), unread_msgs_to_flush=[],
+        )
+        chatter._recover_failed_model_turn(rt, prior, initial_turn=False)
+    else:
+        chatter._strip_suffix_context(response)
+    assert [payload.content for payload in response.payloads] == [
+        payload.content for payload in prior
+    ]
+    assert response.payloads[-1].content[0] is ordinary
+    LifeChatter.reset_global_runtime()
+
+
+async def test_chatter_provider_media_failure_retries_without_stale_pressure_or_suffix(
+    monkeypatch,
+) -> None:
+    LifeChatter.reset_global_runtime()
+    ordinary = Text(PRESSURE_OPEN + " fixture user-owned bytes")
+
+    class Request:
+        model_set = [{"model_identifier": "fixture", "max_context": 100}]
+        call_list = []
+        message = "public fixture completion"
+
+        def __init__(self):
+            self.payloads = [LLMPayload(ROLE.USER, [ordinary, Image(_TEST_PNG_B64)])]
+            self.requests = 0
+            self.pressure_part = None
+
+        async def send(self, *, stream):
+            assert stream is False
+            self.requests += 1
+            parts = self.payloads[-1].content
+            assert ordinary is parts[0]
+            assert sum("public fallback suffix" in str(part) for part in parts) == 1
+            if self.requests == 1:
+                self.pressure_part = parts[-1]
+                assert self.pressure_part is not ordinary
+                assert self.pressure_part.text.startswith(PRESSURE_OPEN)
+                raise UnsupportedModalityError("fixture provider rejects image")
+            assert all(part is not self.pressure_part for part in parts)
+            assert any("public fixture image description" in str(part) for part in parts)
+            return self
+
+        def __await__(self):
+            async def collect():
+                self.payloads.append(LLMPayload(ROLE.ASSISTANT, Text(self.message)))
+                return self
+            return collect().__await__()
+
+    request = Request()
+    unread = Message(message_id="fixture-fallback", content="public fixture", stream_id="stream-a")
+    rt = _WorkflowRuntime(
+        response=request, phase=_Phase.MODEL_TURN, history_merged=True,
+        unreads=[unread], cross_round_seen_signatures=set(), unread_msgs_to_flush=[unread],
+        pending_transient_context_text="public fallback suffix",
+        active_stream_id="stream-a", active_unread_turn_key="turn-a",
+    )
+    LifeChatter._GLOBAL_RUNTIME = rt
+    LifeChatter._GLOBAL_USABLE_MAP = {}
+    chatter = LifeChatter.__new__(LifeChatter)
+    chatter.plugin = SimpleNamespace(config=LifeEngineConfig())
+    chatter.stream_id = "stream-a"
+    chatter.instance_id = "chat_global"
+    chatter.instance_kind = "chat"
+    flushes = []
+
+    async def fetch():
+        return [], [unread]
+
+    async def flush(messages):
+        flushes.extend(messages)
+
+    async def describe_media(*_args, **_kwargs):
+        return "public fixture image description"
+
+    monkeypatch.setattr(chatter, "fetch_unreads", fetch)
+    monkeypatch.setattr(chatter, "flush_unreads", flush)
+    monkeypatch.setattr(chatter, "_save_rolling_context_snapshot", _skip_snapshot_save)
+    monkeypatch.setattr(chatter, "_register_chatter_live_context", lambda _: None)
+    monkeypatch.setattr(LifeChatter, "_describe_native_media_for_fallback", describe_media)
+    monkeypatch.setattr(
+        "plugins.life_engine.core.context_stewardship.count_payload_tokens",
+        lambda *_args, **_kwargs: 75,
+    )
+    monkeypatch.setattr(
+        "src.kernel.concurrency.get_watchdog",
+        lambda: SimpleNamespace(feed_dog=lambda _: None),
+    )
+    _bind_synthetic_subject_prefix(monkeypatch, chatter, request)
+
+    result = await chatter._drive_global_runtime_until_yield(
+        SimpleNamespace(stream_id="stream-a"), service=None,
+    )
+
+    assert isinstance(result, Success)
+    assert request.requests == 2
+    assert flushes == [unread]
+    assert all(
+        part is not request.pressure_part and "public fallback suffix" not in str(part)
+        for payload in request.payloads for part in payload.content
+    )
+    assert any(part is ordinary for payload in request.payloads for part in payload.content)
+    assert not has_compression_required_payload(request.payloads)
+    LifeChatter.reset_global_runtime()
+
+
+async def test_chatter_hard_window_uses_clean_checkpoint_manifest_and_bounds_empty_rounds(
+    monkeypatch,
+) -> None:
+    LifeChatter.reset_global_runtime()
+    from plugins.life_engine.core.context_stewardship import (
+        SubjectCheckpointCommand,
+        prepare_subject_checkpoint,
+    )
+
+    class Request:
+        def __init__(self):
+            self.context_manager = LLMContextManager()
+            self.model_set = [{"model_identifier": "fixture", "max_context": 100}]
+            self.payloads = [
+                LLMPayload(ROLE.USER, Text("old exact user")),
+                LLMPayload(ROLE.ASSISTANT, Text("old exact response")),
+                LLMPayload(ROLE.USER, Text("new exact unread")),
+            ]
+            self.sent_controls = []
+
+        async def send(self, *, stream):
+            assert stream is False
+            if not self.sent_controls:
+                assert self.payloads[-1].content[-1].text.startswith(PRESSURE_OPEN)
+                self.context_manager.compression_hook(
+                    [self.payloads[:2]], self.payloads[2:]
+                )
+            else:
+                self.sent_controls.append(next(
+                    part.text for payload in self.payloads for part in payload.content
+                    if is_compression_required_part(part)
+                ))
+            return self
+
+        def __await__(self):
+            async def collect():
+                control = next(
+                    part.text for payload in self.payloads for part in payload.content
+                    if is_compression_required_part(part)
+                )
+                if not self.sent_controls:
+                    self.sent_controls.append(control)
+                assert all(
+                    "public transient suffix" not in part.text
+                    and not part.text.startswith(PRESSURE_OPEN)
+                    for payload in self.payloads for part in payload.content
+                )
+                self.payloads.append(LLMPayload(ROLE.ASSISTANT, Text(self.message)))
+                return self
+            return collect().__await__()
+
+        call_list = []
+        message = "public maintenance output, not a checkpoint"
+
+    request = Request()
+    LifeChatter._install_context_compression_hook(request)
+    original = build_group_manifest(request.payloads)
+    unread = Message(message_id="kept", content="new exact unread", stream_id="stream-a")
+    rt = _WorkflowRuntime(
+        response=request, phase=_Phase.MODEL_TURN, history_merged=True,
+        unreads=[unread], cross_round_seen_signatures=set(), unread_msgs_to_flush=[unread],
+        pending_transient_context_text="public transient suffix",
+        active_stream_id="stream-a", active_unread_turn_key="turn-a",
+    )
+    LifeChatter._GLOBAL_RUNTIME = rt
+    LifeChatter._GLOBAL_USABLE_MAP = {}
+    chatter = LifeChatter.__new__(LifeChatter)
+    cfg = LifeEngineConfig()
+    assert cfg.chatter.max_rounds_per_chat == 0
+    chatter.plugin = SimpleNamespace(config=cfg)
+    chatter.stream_id = "stream-a"
+    chatter.instance_id = "chat_global"
+    chatter.instance_kind = "chat"
+
+    async def fetch():
+        return [], [unread]
+
+    async def forbidden(*_args, **_kwargs):
+        pytest.fail("maintenance cannot consume ordinary input or execute ordinary actions")
+
+    snapshots = []
+
+    async def save(response):
+        snapshots.append(LifeChatter._snapshot_payloads(response))
+
+    monkeypatch.setattr(chatter, "fetch_unreads", fetch)
+    monkeypatch.setattr(chatter, "flush_unreads", forbidden)
+    monkeypatch.setattr(chatter, "run_tool_call", forbidden)
+    monkeypatch.setattr(chatter, "_commit_memory_recall_deliveries", forbidden)
+    monkeypatch.setattr(chatter, "_commit_continuity_candidate_deliveries", forbidden)
+    monkeypatch.setattr(chatter, "_save_rolling_context_snapshot", save)
+    monkeypatch.setattr(chatter, "_register_chatter_live_context", lambda _: None)
+    monkeypatch.setattr(
+        "plugins.life_engine.core.context_stewardship.count_payload_tokens",
+        lambda *_args, **_kwargs: 75,
+    )
+    monkeypatch.setattr(
+        "src.kernel.concurrency.get_watchdog",
+        lambda: SimpleNamespace(feed_dog=lambda _: None),
+    )
+    _bind_synthetic_subject_prefix(monkeypatch, chatter, request)
+
+    for index in range(_SUBJECT_MAINTENANCE_MAX_ROUNDS):
+        result = await chatter._drive_global_runtime_until_yield(
+            SimpleNamespace(stream_id="stream-a"), service=None,
+        )
+        if index + 1 == _SUBJECT_MAINTENANCE_MAX_ROUNDS:
+            assert isinstance(result, Wait) and result.time is None
+        else:
+            assert isinstance(result, Success)
+
+    assert rt.phase == _Phase.WAIT_USER
+    assert rt.unreads == [unread]
+    assert rt.unread_msgs_to_flush == [unread]
+    assert rt.follow_up_rounds == 0
+    assert len(request.sent_controls) == _SUBJECT_MAINTENANCE_MAX_ROUNDS
+    assert len(set(request.sent_controls)) == 1
+    assert len(snapshots) == _SUBJECT_MAINTENANCE_MAX_ROUNDS
+    assert all("public maintenance output" not in str(snapshot) for snapshot in snapshots)
+    assert all("public transient suffix" not in str(snapshot) for snapshot in snapshots)
+    assert all("old exact user" in str(snapshot) for snapshot in snapshots)
+    command = SubjectCheckpointCommand(
+        actor_consciousness_instance_id="chat_global", thought="public fixture reason",
+        continuity_text="public fixture author text",
+        source_manifest_sha256=original.source_manifest_sha256,
+        expected_revision=original.current_checkpoint_revision,
+        release_through_group_ref=original.groups[0].group_ref,
+        retain_exact_group_refs=(),
+    )
+    prepared = prepare_subject_checkpoint(request.payloads, command)
+    assert len(prepared.released_groups) == 1
+    assert "new exact unread" in str(prepared.payloads)
+    LifeChatter.reset_global_runtime()
 
 
 def test_life_chatter_context_hook_opens_bounded_subject_recovery_turn() -> None:
@@ -575,9 +871,9 @@ def test_snapshot_restore_drops_orphaned_maintenance_and_keeps_new_users() -> No
     manager.validate_for_send(restored)
 
 
-@pytest.mark.parametrize("rounds", [0, 4, 99])
+@pytest.mark.parametrize("rounds,at_limit", [(0, False), (4, False), (99, False), (0, True)])
 async def test_context_recovery_turn_blocks_visible_action_side_effect(
-    monkeypatch, rounds,
+    monkeypatch, rounds, at_limit,
 ) -> None:
     LifeChatter.reset_global_runtime()
 
@@ -640,6 +936,8 @@ async def test_context_recovery_turn_blocks_visible_action_side_effect(
         raise AssertionError("maintenance turn must not execute visible actions")
 
     rt.follow_up_rounds = rounds
+    if at_limit:
+        rt.maintenance_rounds = _SUBJECT_MAINTENANCE_MAX_ROUNDS - 1
     monkeypatch.setattr(chatter, "fetch_unreads", fake_fetch_unreads)
     monkeypatch.setattr(chatter, "run_tool_call", fail_run_tool_call)
     monkeypatch.setattr(chatter, "_save_rolling_context_snapshot", _skip_snapshot_save)
@@ -653,11 +951,16 @@ async def test_context_recovery_turn_blocks_visible_action_side_effect(
         service=None,
     )
 
-    assert isinstance(result, Success)
-    assert rt.phase == _Phase.MODEL_TURN
+    if at_limit:
+        assert isinstance(result, Wait) and result.time is None
+        assert rt.phase == _Phase.WAIT_USER
+        assert response.payloads[-1].role == ROLE.ASSISTANT
+    else:
+        assert isinstance(result, Success)
+        assert rt.phase == _Phase.MODEL_TURN
+        assert response.payloads[-1].role == ROLE.TOOL_RESULT
     assert rt.sent_visible_reply is False
     assert rt.must_reply is True
-    assert response.payloads[-1].role == ROLE.TOOL_RESULT
     assert all(
         not (
             previous.role == ROLE.ASSISTANT
@@ -673,6 +976,10 @@ async def test_context_recovery_turn_blocks_visible_action_side_effect(
         for payload in response.payloads
         for part in payload.content
     )
+
+    if at_limit:
+        LifeChatter.reset_global_runtime()
+        return
 
     # A second maintenance assistant/tool-result turn must remain a valid
     # continuation.  The old branch inserted __SUSPEND__ before this turn and
@@ -3312,6 +3619,153 @@ async def test_life_chatter_empty_turn_continues_loop_until_max_rounds(
     assert rt.follow_up_rounds == rounds + 1
 
     LifeChatter.reset_global_runtime()
+
+
+@pytest.mark.parametrize("with_tool_progress", [False, True])
+async def test_life_chatter_consecutive_no_tool_rounds_release_owner(
+    monkeypatch, with_tool_progress: bool,
+) -> None:
+    """Bound consecutive model replies without a call, while allowing tool progress."""
+    LifeChatter.reset_global_runtime()
+
+    thought = ToolCall(id="think-1", name="action-think", args={"thought": "inspect"})
+    model_replies = [
+        "I will wait for new input.",
+        "",
+        *([thought] if with_tool_progress else []),
+        "__SUSPEND__",
+        *(["I still have no action.", ""] if with_tool_progress else []),
+    ]
+
+    class ScriptedResponse:
+        def __init__(self) -> None:
+            self.payloads = [LLMPayload(ROLE.USER, Text("fixture input"))]
+            self.call_list = []
+            self.message = ""
+            self.request_count = 0
+
+        async def send(self, *, stream: bool):
+            assert stream is False
+            assert self.request_count < len(model_replies), "unexpected next request"
+            self.request_count += 1
+            return self
+
+        def __await__(self):
+            async def collect():
+                reply = model_replies[self.request_count - 1]
+                self.call_list = [reply] if isinstance(reply, ToolCall) else []
+                self.message = reply if isinstance(reply, str) else ""
+                part = reply if isinstance(reply, ToolCall) else Text(reply)
+                self.add_payload(LLMPayload(ROLE.ASSISTANT, part))
+                return self
+
+            return collect().__await__()
+
+        def add_payload(self, payload: LLMPayload) -> None:
+            self.payloads.append(payload)
+
+    response = ScriptedResponse()
+    rt = _WorkflowRuntime(
+        response=response,
+        phase=_Phase.FOLLOW_UP,
+        history_merged=True,
+        unreads=[],
+        cross_round_seen_signatures=set(),
+        unread_msgs_to_flush=[],
+        active_stream_id="stream-a",
+        active_unread_turn_key="turn-a",
+        must_reply=True,
+    )
+    monkeypatch.setattr(LifeChatter, "_GLOBAL_RUNTIME", rt)
+    monkeypatch.setattr(LifeChatter, "_GLOBAL_USABLE_MAP", {})
+    chatter = LifeChatter.__new__(LifeChatter)
+    chatter.plugin = SimpleNamespace(config=LifeEngineConfig())
+    chatter.stream_id = "stream-a"
+    chatter.instance_id = "chat_global"
+    chatter.instance_kind = "chat"
+    assert chatter._get_max_rounds() == 0
+
+    events = []
+    executed_calls = []
+
+    async def fetch_unreads():
+        return [], []
+
+    async def immediate_model_turn(awaitable):
+        return await awaitable
+
+    async def record_model_turn(**event):
+        events.append(("model", event))
+        return {}
+
+    async def record_activity_state(**event):
+        events.append(("state", event))
+
+    async def run_tool(call, target, *_args):
+        assert call is thought
+        executed_calls.append(call)
+        target.add_payload(
+            LLMPayload(
+                ROLE.TOOL_RESULT,
+                ToolResult(value="Recorded", call_id=call.id, name=call.name),
+            )
+        )
+        return [(True, True)]
+
+    async def fail_send_text(*_args, **_kwargs):
+        pytest.fail("infrastructure must not author or send a fallback reply")
+
+    service = SimpleNamespace(
+        record_conscious_model_turn=record_model_turn,
+        record_conscious_activity_state=record_activity_state,
+    )
+    _bind_synthetic_subject_prefix(monkeypatch, chatter, response)
+    monkeypatch.setattr(chatter, "fetch_unreads", fetch_unreads)
+    monkeypatch.setattr(chatter, "_await_model_turn", immediate_model_turn)
+    monkeypatch.setattr(chatter, "_maybe_compact_runtime_context", _skip_snapshot_save)
+    monkeypatch.setattr(chatter, "_save_rolling_context_snapshot", _skip_snapshot_save)
+    monkeypatch.setattr(chatter, "run_tool_call", run_tool)
+    monkeypatch.setattr("src.app.plugin_system.api.send_api.send_text", fail_send_text)
+    monkeypatch.setattr(
+        "src.kernel.concurrency.get_watchdog",
+        lambda: SimpleNamespace(feed_dog=lambda _stream_id: None),
+    )
+
+    stream = SimpleNamespace(stream_id="stream-a")
+    for index in range(len(model_replies) - 1):
+        result = await chatter._drive_global_runtime_until_yield(stream, service)
+        assert isinstance(result, Success)
+        assert rt.phase == _Phase.FOLLOW_UP
+        assert rt.active_stream_id == "stream-a"
+        if index == 0:
+            assert any(
+                isinstance(part, Text) and "action-life_send_text" in part.text
+                for payload in response.payloads
+                if payload.role == ROLE.USER
+                for part in payload.content
+            )
+
+    result = await chatter._drive_global_runtime_until_yield(stream, service)
+    assert isinstance(result, Wait) and result.time is None
+    assert rt.phase == _Phase.WAIT_USER
+    assert rt.active_stream_id == ""
+    assert rt.must_reply is False
+    assert rt.sent_visible_reply is False
+    assert executed_calls == ([thought] if with_tool_progress else [])
+
+    assert [kind for kind, _ in events] == ["model"] * len(model_replies) + ["state"]
+    assert [event["assistant_message"] for _, event in events[:-1]] == [
+        reply if isinstance(reply, str) else "" for reply in model_replies
+    ]
+    assert {event["turn_occurrence_id"] for _, event in events[:-1]} == {"turn-a"}
+    state = events[-1][1]
+    assert state["state_kind"] == "chatter_no_tool_round_limit"
+    assert state["payload"]["consecutive_no_tool_rounds"] == 3
+
+    result = await chatter._drive_global_runtime_until_yield(stream, service)
+    assert isinstance(result, Wait) and result.time is None
+    assert response.request_count == len(model_replies)
+    assert len(events) == len(model_replies) + 1
 
 
 def test_life_chatter_external_media_uses_same_reply_commitment_as_text() -> None:

@@ -1,27 +1,27 @@
-"""life_engine web_tools 测试。"""
+"""Verify the registered web tools against mocked DeepSeek HTTP responses."""
 
 from __future__ import annotations
 
-import asyncio
 import json
-import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import pytest
-import requests
 
 from plugins.life_engine.core.config import LifeEngineConfig
+from plugins.life_engine.tools import web_tools
 from plugins.life_engine.tools.web_tools import (
     WEB_TOOLS,
     LifeEngineBrowserFetchTool,
     LifeEngineWebSearchTool,
     NucleusWebTool,
-    _pick_tavily_target,
-    _resolve_tavily_trust_env,
-    _sync_post_json,
-    _tavily_selector,
 )
+
+_FIXTURE_TOKEN = "fixture-deepseek-authorization"
+_FIXTURE_ENV = "ELYSIUM_TEST_DEEPSEEK_WEB_API_KEY"
+_API = "https://api.deepseek.com/v1/tools"
 
 
 @dataclass
@@ -29,507 +29,337 @@ class _DummyPlugin:
     config: LifeEngineConfig
 
 
-def _make_plugin(tmp_path: Path) -> _DummyPlugin:
-    cfg = LifeEngineConfig()
-    cfg.settings.workspace_path = str(tmp_path)
-    return _DummyPlugin(config=cfg)
+@pytest.fixture
+def plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _DummyPlugin:
+    config = LifeEngineConfig()
+    config.settings.workspace_path = str(tmp_path)
+    config.web.deepseek_api_key_env = _FIXTURE_ENV
+    monkeypatch.setenv(_FIXTURE_ENV, _FIXTURE_TOKEN)
+    return _DummyPlugin(config=config)
 
 
-class _FakeTavilyResponse:
-    status_code = 200
-    text = '{"results": []}'
+@pytest.fixture
+def http_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]]:
+    original_client = httpx.AsyncClient
 
-    def json(self) -> dict:
-        return {"results": [], "query": "test"}
+    def install(handler: Callable[[httpx.Request], httpx.Response]) -> list[httpx.Request]:
+        requests: list[httpx.Request] = []
+
+        def send(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            assert request.headers["Authorization"] == f"Bearer {_FIXTURE_TOKEN}"
+            assert request.headers["Content-Type"] == "application/json"
+            assert _FIXTURE_TOKEN not in str(request.url)
+            assert _FIXTURE_TOKEN.encode() not in request.content
+            return handler(request)
+
+        def client(*args, **kwargs) -> httpx.AsyncClient:
+            assert kwargs["trust_env"] is False
+            assert kwargs.get("follow_redirects", False) is False
+            return original_client(*args, **kwargs, transport=httpx.MockTransport(send))
+
+        monkeypatch.setattr(web_tools.httpx, "AsyncClient", client)
+        return requests
+
+    return install
 
 
-def test_web_search_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """web_search 应返回 Tavily 结果并完成字段规范化。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
+async def test_key_file_fallback_and_environment_precedence(
+    plugin, http_backend, monkeypatch, tmp_path,
+) -> None:
+    path = tmp_path / "application.key"
+    path.write_text("different-fixture-token\n", encoding="utf-8")
+    plugin.config.web.deepseek_api_key_file = str(path)
+    requests = http_backend(lambda _: httpx.Response(200, json={"results": []}))
+    search = LifeEngineWebSearchTool(plugin=plugin)
 
-    async def _fake_post(_plugin, endpoint: str, payload: dict, _timeout: int) -> dict:
-        assert endpoint == "/search"
-        assert payload["query"] == "最新 AI 新闻"
-        return {
-            "answer": "这里是摘要",
-            "results": [
-                {
-                    "title": "T1",
-                    "url": "https://example.com/a",
-                    "content": "snippet-a",
-                    "score": 0.91,
-                    "published_date": "2026-04-09",
-                }
-            ],
-        }
+    # Environment wins while set; once removed the file is read on the next call.
+    first, _ = await search.execute(query="environment test")
+    monkeypatch.delenv(_FIXTURE_ENV)
+    path.write_text(f"  {_FIXTURE_TOKEN}\n", encoding="utf-8")
+    second, _ = await search.execute(query="credential file test")
 
-    monkeypatch.setattr("plugins.life_engine.tools.web_tools._tavily_post_json", _fake_post)
+    assert first is second is True
+    assert len(requests) == 2
 
-    tool = LifeEngineWebSearchTool(plugin=plugin)
-    ok, data = asyncio.run(
-        tool.execute(
-            query="最新 AI 新闻",
-            search_depth="advanced",
-            topic="news",
-            max_results=3,
-            include_answer=True,
+
+async def test_missing_key_does_not_make_an_http_request(plugin, http_backend, monkeypatch) -> None:
+    monkeypatch.delenv(_FIXTURE_ENV)
+    requests = http_backend(lambda _: pytest.fail("missing key reached HTTP"))
+    ok, data = await LifeEngineWebSearchTool(plugin=plugin).execute(query="public query")
+    assert ok is False
+    assert "DeepSeek" in data["error"]
+    assert requests == []
+
+
+async def test_provider_reports_legacy_options_it_cannot_apply(plugin, http_backend) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/search"):
+            assert json.loads(request.content) == {"query": "public query", "count": 5, "need_content": False}
+            return httpx.Response(200, json={"results": []})
+        assert json.loads(request.content) == {"url": "https://example.com"}
+        return httpx.Response(200, json={"title": "Example", "content": "正文"})
+
+    http_backend(respond)
+    search_ok, search = await LifeEngineWebSearchTool(plugin=plugin).execute(
+        query="public query",
+        include_answer=True,
+        topic="news",
+    )
+    fetch_ok, fetch = await LifeEngineBrowserFetchTool(plugin=plugin).execute(
+        url="https://example.com",
+        extract_depth="advanced",
+        query="meaning",
+        chunks_per_source=3,
+        include_images=True,
+    )
+    assert search_ok is fetch_ok is True
+    assert set(search["unsupported_options"]) == {"include_answer", "topic"}
+    assert set(fetch["unsupported_options"]) == {
+        "extract_depth", "query", "chunks_per_source", "include_images",
+    }
+
+
+async def test_deepseek_search_request_and_normalized_results(plugin, http_backend) -> None:
+    result_url = "https://example.com/article"
+    raw_page = "# 正文\n" + ("原始段落。" * 4000)
+    published = "2026-11-24T08:00:00Z"
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": [{
+                    "title": "新闻标题",
+                    "url": result_url,
+                    "snippet": "简短说明",
+                    "summary": "这里是较完整的搜索摘要。",
+                    "rerank_score": 2.4523,
+                    "date": published,
+                    "content": raw_page,
+                    "site_name": "Example",
+                    "site_icon": None,
+                    "authority": 3,
+                }],
+            },
         )
+
+    requests = http_backend(respond)
+    plugin.config.web.search_timeout_seconds = 17
+    ok, data = await LifeEngineWebSearchTool(plugin=plugin).execute(
+        query="  今日技术新闻  ", max_results=3, include_raw_content=True,
     )
 
+    request, = requests
+    assert request.method == "POST"
+    assert str(request.url) == f"{_API}/search"
+    assert request.extensions["timeout"]["read"] == 17
+    assert json.loads(request.content) == {
+        "query": "今日技术新闻", "count": 3, "need_content": True,
+    }
     assert ok is True
     assert data["action"] == "web_search"
-    assert data["provider"] == "tavily"
+    assert data["provider"] == "deepseek"
     assert data["total_results"] == 1
-    assert data["results"][0]["title"] == "T1"
-    assert data["answer"] == "这里是摘要"
+    result, = data["results"]
+    assert result["url"] == result_url
+    assert result["title"] == "新闻标题"
+    assert result["published"] == published
+    assert result["score"] == pytest.approx(2.4523)
+    assert result["snippet"] == "简短说明"
+    assert result["raw_content"] == raw_page[:3997] + "..."
 
 
-def test_web_search_requires_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """未配置 Tavily key 时应给出明确错误。"""
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = ""
-
-    tool = LifeEngineWebSearchTool(plugin=plugin)
-    ok, data = asyncio.run(tool.execute(query="test query"))
-
-    assert ok is False
-    assert "Tavily API Key" in data["error"]
-
-
-def test_web_search_does_not_use_env_api_key(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """仅设置环境变量时不应生效，必须从 toml 配置读取 key。"""
-    monkeypatch.setenv("TAVILY_API_KEY", "tvly-env-only")
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = ""
-
-    tool = LifeEngineWebSearchTool(plugin=plugin)
-    ok, data = asyncio.run(tool.execute(query="test query"))
-
-    assert ok is False
-    assert "config/plugins/life_engine/config.toml" in data["error"]
-
-
-def test_sync_post_json_retries_direct_when_proxy_tls_eof(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """系统代理 TLS EOF 时，应绕过代理直连重试一次。"""
-    calls: list[bool] = []
-
-    def _fake_post(*_args, trust_env: bool = True, **_kwargs) -> _FakeTavilyResponse:
-        calls.append(trust_env)
-        if trust_env:
-            raise requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING")
-        return _FakeTavilyResponse()
-
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
-    monkeypatch.setattr("plugins.life_engine.tools.web_tools._requests_post_json", _fake_post)
-
-    data = _sync_post_json(
-        "https://api.tavily.com/search",
-        {"query": "test", "api_key": "tvly-test"},
-        5,
+async def test_deepseek_search_empty_results_and_filter_operators(plugin, http_backend) -> None:
+    requests = http_backend(lambda _: httpx.Response(200, json={"results": []}))
+    ok, data = await LifeEngineWebSearchTool(plugin=plugin).execute(
+        query='模型 "开源发布"',
+        include_domains=["example.com", "example.org"],
+        time_range="week",
     )
 
-    assert data["query"] == "test"
-    assert calls == [True, False]
+    request, = requests
+    payload = json.loads(request.content)
+    assert payload["query"].startswith('模型 "开源发布"')
+    assert "site:example.com" in payload["query"]
+    assert "site:example.org" in payload["query"]
+    assert " OR " in payload["query"]
+    assert "after:" in payload["query"]
+    assert "include_domains" not in payload and "time_range" not in payload
+    assert payload.get("need_content", False) is False
+    assert ok is True
+    assert data["results"] == []
+    assert data["total_results"] == 0
 
 
-def test_sync_post_json_skips_proxy_when_trust_env_disabled() -> None:
-    """禁用 trust_env 后，应直接绕过系统代理。"""
-    calls: list[bool] = []
-
-    def _fake_post(*_args, trust_env: bool = True, **_kwargs) -> _FakeTavilyResponse:
-        calls.append(trust_env)
-        return _FakeTavilyResponse()
-
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
-        monkeypatch.setattr("plugins.life_engine.tools.web_tools._requests_post_json", _fake_post)
-
-        data = _sync_post_json(
-            "https://api.tavily.com/search",
-            {"query": "test", "api_key": "tvly-test"},
-            5,
-            trust_env=False,
-        )
-
-    assert data["query"] == "test"
-    assert calls == [False]
+@pytest.mark.parametrize(
+    ("query", "options"),
+    [
+        ("", {}),
+        ("  ", {}),
+        ("字" * 129, {}),
+        ("搜索", {"include_domains": ["example.com"], "exclude_domains": ["example.org"]}),
+    ],
+)
+async def test_invalid_search_is_rejected_before_http(plugin, http_backend, query, options) -> None:
+    requests = http_backend(lambda _: pytest.fail("invalid search reached HTTP"))
+    ok, data = await LifeEngineWebSearchTool(plugin=plugin).execute(query=query, **options)
+    assert ok is False
+    assert data["error"]
+    assert requests == []
 
 
-def test_resolve_tavily_trust_env_reads_config(tmp_path: Path) -> None:
-    """应从 life_engine web 配置读取 trust_env。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.trust_env = False
-
-    assert _resolve_tavily_trust_env(plugin) is False
-
-
-def test_pick_tavily_target_supports_round_robin_lists(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """配置多个 key/base_url 时应按轮询方式选择。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_keys = ["key-a", "key-b"]
-    plugin.config.web.tavily_base_urls = [
-        "https://api-1.example.com",
-        "https://api-2.example.com",
-        "https://api-3.example.com",
-    ]
-    monkeypatch.setattr(_tavily_selector, "_cursor", 0)
-
-    picks = [_pick_tavily_target(plugin) for _ in range(5)]
-
-    assert picks == [
-        ("key-a", "https://api-1.example.com"),
-        ("key-b", "https://api-2.example.com"),
-        ("key-a", "https://api-3.example.com"),
-        ("key-b", "https://api-1.example.com"),
-        ("key-a", "https://api-2.example.com"),
-    ]
-
-
-def test_pick_tavily_target_keeps_legacy_single_value_compatible(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """旧的单 key / 单 base_url 配置仍应可正常工作。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "legacy-key"
-    plugin.config.web.tavily_base_url = "https://legacy.example.com"
-    monkeypatch.setattr(_tavily_selector, "_cursor", 0)
-
-    first = _pick_tavily_target(plugin)
-    second = _pick_tavily_target(plugin)
-
-    assert first == ("legacy-key", "https://legacy.example.com")
-    assert second == ("legacy-key", "https://legacy.example.com")
-
-
-def test_web_tools_allow_default_and_life_chatter() -> None:
-    """网络工具应允许 life_engine_internal、life_chatter 调用，不再包含已退役的 default_chatter。"""
-    assert "life_engine_internal" in LifeEngineWebSearchTool.chatter_allow
-    assert "default_chatter" not in LifeEngineWebSearchTool.chatter_allow
-    assert "life_chatter" in LifeEngineWebSearchTool.chatter_allow
-    assert "life_engine_internal" in LifeEngineBrowserFetchTool.chatter_allow
-    assert "default_chatter" not in LifeEngineBrowserFetchTool.chatter_allow
-    assert "life_chatter" in LifeEngineBrowserFetchTool.chatter_allow
-
-
-def test_web_search_rejects_conflicting_domains(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """include_domains 与 exclude_domains 同时设置应被拒绝。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
-
-    tool = LifeEngineWebSearchTool(plugin=plugin)
-    ok, data = asyncio.run(
-        tool.execute(
-            query="test",
-            include_domains=["example.com"],
-            exclude_domains=["foo.com"],
-        )
+async def test_fetch_sends_single_url_and_returns_truncated_markdown(plugin, http_backend) -> None:
+    url = "https://example.com/article?q=hello"
+    markdown = "# Example\n\n" + ("可阅读的 Markdown。\n" * 10)
+    requests = http_backend(
+        lambda _: httpx.Response(200, json={"title": "Example", "content": markdown}),
     )
+    plugin.config.web.extract_timeout_seconds = 29
+    ok, data = await LifeEngineBrowserFetchTool(plugin=plugin).execute(url=url, max_chars=21)
 
+    request, = requests
+    assert request.method == "POST"
+    assert str(request.url) == f"{_API}/fetch"
+    assert request.extensions["timeout"]["read"] == 29
+    assert json.loads(request.content) == {"url": url}
+    assert ok is True
+    assert data["action"] == "browser_fetch"
+    assert data["provider"] == "deepseek"
+    assert data["url"] == data["result_url"] == url
+    assert data["title"] == "Example"
+    assert data["content"] == markdown[:18] + "..."
+    assert data["content_length"] == 21
+    assert data["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8080/admin",
+        "http://[::1]/",
+        "https://name:fixture-password@example.com/",
+        "https://example.com/" + ("p" * 8192),
+    ],
+)
+async def test_fetch_rejects_unacceptable_targets_before_http(plugin, http_backend, url) -> None:
+    requests = http_backend(lambda _: pytest.fail("invalid fetch reached HTTP"))
+    ok, data = await LifeEngineBrowserFetchTool(plugin=plugin).execute(url=url)
     assert ok is False
-    assert "不能同时设置" in data["error"]
+    assert data["error"]
+    assert "fixture-password" not in json.dumps(data)
+    assert requests == []
 
 
-def test_browser_fetch_blocks_private_url(tmp_path: Path) -> None:
-    """浏览工具应阻止访问本地/内网地址。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
+@pytest.mark.parametrize("path", ["file://notes/promise.md", "notes/promise.md"])
+async def test_fetch_reads_workspace_files_without_http(
+    plugin, http_backend, tmp_path, path, monkeypatch,
+) -> None:
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "promise.md").write_text("承诺内容", encoding="utf-8")
+    monkeypatch.delenv(_FIXTURE_ENV)
+    requests = http_backend(lambda _: pytest.fail("local file read reached HTTP"))
 
-    tool = LifeEngineBrowserFetchTool(plugin=plugin)
-    ok, data = asyncio.run(tool.execute(url="http://127.0.0.1:8080/admin"))
-
-    assert ok is False
-    assert "禁止访问本地或内网地址" in data["error"]
-
-
-def test_browser_fetch_reads_file_url(tmp_path: Path) -> None:
-    """浏览工具应兼容读取 workspace 内的 file:// 本地文件路径。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
-    notes_dir = tmp_path / "notes"
-    notes_dir.mkdir(parents=True, exist_ok=True)
-    (notes_dir / "name_promise.md").write_text("名字承诺内容", encoding="utf-8")
-
-    tool = LifeEngineBrowserFetchTool(plugin=plugin)
-    ok, data = asyncio.run(tool.execute(url="file://notes/name_promise.md"))
+    ok, data = await LifeEngineBrowserFetchTool(plugin=plugin).execute(url=path)
 
     assert ok is True
     assert data["provider"] == "local_file"
     assert data["action"] == "browser_fetch"
-    assert "名字承诺内容" in data["content"]
-    assert data["title"] == "name_promise.md"
+    assert data["content"] == "承诺内容"
+    assert data["title"] == "promise.md"
+    assert requests == []
 
 
-def test_browser_fetch_rejects_outside_workspace_path(tmp_path: Path) -> None:
-    """浏览工具仍应拒绝 workspace 外的本地路径。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
-
-    tool = LifeEngineBrowserFetchTool(plugin=plugin)
-    ok, data = asyncio.run(tool.execute(url="file:///etc/passwd"))
-
+async def test_fetch_rejects_paths_outside_workspace(plugin, http_backend) -> None:
+    requests = http_backend(lambda _: pytest.fail("local path reached HTTP"))
+    ok, data = await LifeEngineBrowserFetchTool(plugin=plugin).execute(url="../outside.md")
     assert ok is False
     assert "超出工作空间范围" in data["error"]
+    assert requests == []
 
 
-def test_browser_fetch_success_and_truncation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("status", [401, 402, 403, 404, 429, 500, 504])
+async def test_provider_http_error_hides_raw_body_and_authorization(
+    plugin, http_backend, status, caplog,
 ) -> None:
-    """browser_fetch 应提取内容并按 max_chars 截断。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
-
-    async def _fake_post(_plugin, endpoint: str, payload: dict, _timeout: int) -> dict:
-        assert endpoint == "/extract"
-        assert payload["urls"] == ["https://example.com/post"]
-        return {
-            "results": [
-                {
-                    "url": "https://example.com/post",
-                    "title": "Example Post",
-                    "content": "abcdefghijklmnopqrstuvwxyz",
-                    "images": ["https://example.com/a.png"],
-                }
-            ]
-        }
-
-    monkeypatch.setattr("plugins.life_engine.tools.web_tools._tavily_post_json", _fake_post)
-
-    tool = LifeEngineBrowserFetchTool(plugin=plugin)
-    ok, data = asyncio.run(
-        tool.execute(
-            url="https://example.com/post",
-            extract_depth="basic",
-            max_chars=10,
-            include_images=True,
-        )
+    canary = "fixture-private-provider-error"
+    requests = http_backend(
+        lambda _: httpx.Response(
+            status,
+            json={"error": {"type": "provider_error", "message": f"{canary} {_FIXTURE_TOKEN}"}},
+        ),
     )
 
-    assert ok is True
-    assert data["action"] == "browser_fetch"
-    assert data["provider"] == "tavily"
-    assert data["title"] == "Example Post"
-    assert data["truncated"] is True
-    assert len(data["content"]) == 10
-    assert data["images"] == ["https://example.com/a.png"]
-
-
-def test_web_search_handles_timeout_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """web_search 应正确处理 asyncio.TimeoutError 而非捕获裸 Exception。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
-
-    async def _fake_post_timeout(*args, **kwargs):
-        raise asyncio.TimeoutError()
-
-    monkeypatch.setattr(
-        "plugins.life_engine.tools.web_tools._tavily_post_json", _fake_post_timeout
-    )
-
-    tool = LifeEngineWebSearchTool(plugin=plugin)
-    ok, data = asyncio.run(tool.execute(query="测试超时"))
+    ok, data = await LifeEngineBrowserFetchTool(plugin=plugin).execute(url="https://example.com")
 
     assert ok is False
-    assert "超时" in data["error"]
+    assert str(status) in json.dumps(data, ensure_ascii=False)
+    assert canary not in json.dumps(data)
+    assert _FIXTURE_TOKEN not in json.dumps(data)
+    assert canary not in caplog.text
+    assert _FIXTURE_TOKEN not in caplog.text
+    assert len(requests) == 1
 
 
-def test_web_search_handles_runtime_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """web_search 应正确处理 RuntimeError（Tavily API 错误）。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.ConnectError])
+async def test_transport_errors_are_sanitized(plugin, http_backend, error, caplog) -> None:
+    canary = "fixture-private-network-error"
 
-    async def _fake_post_runtime(*args, **kwargs):
-        raise RuntimeError("API 限额已用完")
+    def respond(request: httpx.Request) -> httpx.Response:
+        raise error(f"{canary} {_FIXTURE_TOKEN}", request=request)
 
-    monkeypatch.setattr(
-        "plugins.life_engine.tools.web_tools._tavily_post_json", _fake_post_runtime
-    )
-
-    tool = LifeEngineWebSearchTool(plugin=plugin)
-    ok, data = asyncio.run(tool.execute(query="测试 RuntimeError"))
+    requests = http_backend(respond)
+    ok, data = await LifeEngineWebSearchTool(plugin=plugin).execute(query="连接测试")
 
     assert ok is False
-    assert "API 限额已用完" in data["error"]
+    assert data["error"]
+    assert canary not in json.dumps(data)
+    assert _FIXTURE_TOKEN not in json.dumps(data)
+    assert canary not in caplog.text
+    assert _FIXTURE_TOKEN not in caplog.text
+    assert len(requests) == 1
 
 
-def test_browser_fetch_handles_timeout_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """browser_fetch 应正确处理 asyncio.TimeoutError。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
-
-    async def _fake_post_timeout(*args, **kwargs):
-        raise asyncio.TimeoutError()
-
-    monkeypatch.setattr(
-        "plugins.life_engine.tools.web_tools._tavily_post_json", _fake_post_timeout
-    )
-
-    tool = LifeEngineBrowserFetchTool(plugin=plugin)
-    ok, data = asyncio.run(tool.execute(url="https://example.com"))
-
+@pytest.mark.parametrize("response", [[], {}, {"title": "Empty", "content": ""}])
+async def test_malformed_or_empty_fetch_is_reported_as_failure(plugin, http_backend, response) -> None:
+    http_backend(lambda _: httpx.Response(200, json=response))
+    ok, data = await LifeEngineBrowserFetchTool(plugin=plugin).execute(url="https://example.com")
     assert ok is False
-    assert "超时" in data["error"]
+    assert data["error"]
 
 
-def test_browser_fetch_handles_os_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """browser_fetch 应正确处理 OSError（网络错误）。"""
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
-
-    async def _fake_post_oserror(*args, **kwargs):
-        raise OSError("网络不可达")
-
-    monkeypatch.setattr(
-        "plugins.life_engine.tools.web_tools._tavily_post_json", _fake_post_oserror
+async def test_provider_redirect_does_not_forward_bearer(plugin, http_backend) -> None:
+    requests = http_backend(
+        lambda _: httpx.Response(302, headers={"Location": "https://example.org/elsewhere"}),
     )
-
-    tool = LifeEngineBrowserFetchTool(plugin=plugin)
-    ok, data = asyncio.run(tool.execute(url="https://example.com"))
-
+    ok, data = await LifeEngineWebSearchTool(plugin=plugin).execute(query="redirect test")
     assert ok is False
-    assert "网络错误" in data["error"]
+    assert data["error"]
+    assert len(requests) == 1
 
 
-def test_registered_web_tools_expose_complete_llm_schemas() -> None:
-    """聊天/心跳必须注册带 url/query 的专用工具，而不是 schema 残缺的 dispatcher。"""
-    names = {cls.tool_name for cls in WEB_TOOLS}
-    assert names == {"nucleus_web_search", "nucleus_browser_fetch"}
-    for cls in WEB_TOOLS:
-        assert "life_chatter" in cls.chatter_allow
-        assert "life_engine_internal" in cls.chatter_allow
-    fetch_props = LifeEngineBrowserFetchTool.to_schema()["function"]["parameters"][
-        "properties"
-    ]
-    search_props = LifeEngineWebSearchTool.to_schema()["function"]["parameters"][
-        "properties"
-    ]
-    assert "url" in fetch_props
-    assert "query" in search_props
-    unified_props = NucleusWebTool.to_schema()["function"]["parameters"]["properties"]
-    assert "action" in unified_props
-    assert "url" not in unified_props
+def test_registered_web_tools_preserve_names_and_llm_schemas() -> None:
+    assert {tool.tool_name for tool in WEB_TOOLS} == {
+        "nucleus_web_search", "nucleus_browser_fetch",
+    }
+    for tool in WEB_TOOLS:
+        assert set(tool.chatter_allow) == {"life_chatter", "life_engine_internal"}
+    fetch = LifeEngineBrowserFetchTool.to_schema()["function"]["parameters"]
+    search = LifeEngineWebSearchTool.to_schema()["function"]["parameters"]
+    assert fetch["required"] == ["url"]
+    assert search["required"] == ["query"]
     assert NucleusWebTool not in WEB_TOOLS
 
 
-def test_nucleus_web_dispatches_fetch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plugin = _make_plugin(tmp_path)
-    plugin.config.web.tavily_api_key = "tvly-test-key"
+async def test_legacy_dispatcher_calls_deepseek_fetch(plugin, http_backend) -> None:
+    requests = http_backend(lambda _: httpx.Response(200, json={"content": "结果正文", "title": ""}))
+    ok, data = await NucleusWebTool(plugin=plugin).execute(action="fetch", url="https://example.com")
 
-    async def _fake_post(_plugin, endpoint: str, payload: dict, _timeout: int) -> dict:
-        assert endpoint == "/extract"
-        assert payload["urls"] == ["https://example.com"]
-        return {
-            "results": [
-                {
-                    "url": "https://example.com",
-                    "title": "Example",
-                    "content": "hello from extract",
-                }
-            ]
-        }
-
-    monkeypatch.setattr("plugins.life_engine.tools.web_tools._tavily_post_json", _fake_post)
-    ok, data = asyncio.run(
-        NucleusWebTool(plugin=plugin).execute(
-            action="fetch",
-            url="https://example.com",
-        )
-    )
     assert ok is True
     assert data["action"] == "browser_fetch"
-    assert data["content_length"] > 0
-
-
-def _configured_web_plugin() -> _DummyPlugin | None:
-    path = Path("config/plugins/life_engine/config.toml")
-    if not path.is_file():
-        return None
-    cfg = LifeEngineConfig.load(path, auto_update=False)
-    keys = [
-        str(item).strip()
-        for item in (cfg.web.tavily_api_keys or [])
-        if str(item).strip()
-    ]
-    single = str(cfg.web.tavily_api_key or "").strip()
-    if single:
-        keys.append(single)
-    if not keys:
-        return None
-    return _DummyPlugin(config=cfg)
-
-
-def _assert_no_secrets(plugin: _DummyPlugin, payload: object) -> None:
-    dumped = json.dumps(payload, ensure_ascii=False)
-    secrets = [str(plugin.config.web.tavily_api_key or "").strip()]
-    secrets.extend(
-        str(item).strip() for item in (plugin.config.web.tavily_api_keys or [])
-    )
-    for secret in secrets:
-        if secret:
-            assert secret not in dumped
-
-
-def test_live_tavily_browser_fetch_reads_public_page() -> None:
-    if os.environ.get("ELYSIUM_LIVE_TAVILY") != "1":
-        pytest.skip("set ELYSIUM_LIVE_TAVILY=1 to call Tavily")
-    plugin = _configured_web_plugin()
-    if plugin is None:
-        pytest.skip("life_engine web config has no Tavily key")
-    ok, data = asyncio.run(
-        LifeEngineBrowserFetchTool(plugin=plugin).execute(
-            url="https://example.com",
-            max_chars=2000,
-        )
-    )
-    _assert_no_secrets(plugin, data)
-    assert ok is True
-    assert data.get("action") == "browser_fetch"
-    assert data.get("provider") == "tavily"
-    assert int(data.get("content_length") or 0) > 0
-
-
-def test_live_tavily_web_search_returns_results() -> None:
-    if os.environ.get("ELYSIUM_LIVE_TAVILY") != "1":
-        pytest.skip("set ELYSIUM_LIVE_TAVILY=1 to call Tavily")
-    plugin = _configured_web_plugin()
-    if plugin is None:
-        pytest.skip("life_engine web config has no Tavily key")
-    ok, data = asyncio.run(
-        LifeEngineWebSearchTool(plugin=plugin).execute(
-            query="example domain",
-            max_results=3,
-        )
-    )
-    _assert_no_secrets(plugin, data)
-    assert ok is True
-    assert data.get("action") == "web_search"
-    assert data.get("provider") == "tavily"
-    assert int(data.get("total_results") or 0) >= 1
+    assert data["provider"] == "deepseek"
+    request, = requests
+    assert str(request.url) == f"{_API}/fetch"

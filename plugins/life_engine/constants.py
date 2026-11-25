@@ -71,11 +71,6 @@ MAX_FILE_LIST_ITEMS: int = 1000
 # 网络请求常量
 # ============================================================================
 
-# Tavily API
-DEFAULT_TAVILY_BASE_URL: str = "https://api.tavily.com"
-TAVILY_REQUEST_TIMEOUT_SECONDS: int = 30
-TAVILY_MAX_RESULTS: int = 5
-
 # HTTP 请求
 HTTP_REQUEST_TIMEOUT_SECONDS: int = 30
 HTTP_MAX_RETRIES: int = 3

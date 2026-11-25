@@ -163,6 +163,8 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "nucleus_skill",
     "nucleus_learn",
     "nucleus_write_narrative",
+    "nucleus_web_search",
+    "nucleus_browser_fetch",
 )
 
 LIFE_ENGINE_INTERNAL_MANIFEST: tuple[str, ...] = tuple(
@@ -207,6 +209,7 @@ def heartbeat_tool_classes() -> list[type[Any]]:
     from ..tools.schedule_tools import NucleusScheduleTool
     from ..tools.skill_tools import LifeEngineSkillTool
     from ..tools.todo_tools import NucleusTodoTool
+    from ..tools.web_tools import LifeEngineBrowserFetchTool, LifeEngineWebSearchTool
 
     classes: tuple[type[Any], ...] = (
         *OPPORTUNITY_TOOLS,
@@ -234,6 +237,8 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         LifeEngineSkillTool,
         NucleusLearnTool,
         LifeEngineWriteNarrativeTool,
+        LifeEngineWebSearchTool,
+        LifeEngineBrowserFetchTool,
     )
     by_name: dict[str, type[Any]] = {}
     for cls in classes:

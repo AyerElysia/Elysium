@@ -1,34 +1,30 @@
-"""life_engine 网络搜索与浏览工具。
-
-提供两类能力（均基于 Tavily API）：
-1. nucleus_web_search：联网检索最新信息
-2. nucleus_browser_fetch：像"浏览器打开页面"一样提取网页正文
-"""
+"""DeepSeek 网页搜索与读取工具。"""
 
 from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
+import math
 import os
-import threading
-import urllib.error
-import urllib.parse
-import urllib.request
+import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
+from urllib.parse import urlsplit
 
-import requests
+import httpx
 
-from src.app.plugin_system.api import log_api
 from src.app.plugin_system.base import BaseTool
 
 from ..core.config import LifeEngineConfig
 from ._utils import _get_workspace
 from .results import truncate_text as _truncate_text
 
-logger = log_api.get_logger("life_engine.web_tools")
-
-_DEFAULT_TAVILY_BASE_URL = "https://api.tavily.com"
+_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+_DEFAULT_KEY_ENV = "DEEPSEEK_WEB_API_KEY"
+_SEARCH_ENDPOINT = "/v1/tools/search"
+_FETCH_ENDPOINT = "/v1/tools/fetch"
 _DEFAULT_SEARCH_TIMEOUT_SECONDS = 30
 _DEFAULT_EXTRACT_TIMEOUT_SECONDS = 60
 _DEFAULT_SEARCH_MAX_RESULTS = 5
@@ -36,882 +32,676 @@ _DEFAULT_FETCH_MAX_CHARS = 12000
 _MAX_RESULTS = 20
 _MAX_FETCH_CHARS = 50000
 _MAX_RAW_CONTENT_CHARS = 4000
-
-_BLOCKED_HOSTS = {
-    "localhost",
-    "127.0.0.1",
-    "::1",
-}
-
-
-class TavilyTargetSelector:
-    """Tavily API 目标选择器（线程安全）。"""
-
-    def __init__(self) -> None:
-        """初始化选择器。"""
-        self._lock = threading.Lock()
-        self._cursor = 0
-
-    def next_target(
-        self, keys: list[str], base_urls: list[str]
-    ) -> tuple[str, str]:
-        """选择下一个 API key 和 base URL。
-
-        Args:
-            keys: API key 列表
-            base_urls: Base URL 列表
-
-        Returns:
-            (api_key, base_url) 元组
-        """
-        with self._lock:
-            cursor = self._cursor
-            self._cursor += 1
-            api_key = keys[cursor % len(keys)]
-            base_url = base_urls[cursor % len(base_urls)]
-            return api_key, base_url
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_FETCH_CONCURRENCY = 4
+_QUERY_MAX_CHARS = 128
+_URL_MAX_CHARS = 8192
+_TIME_RANGE_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
+_DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+_FETCH_STATUSES = {403: "网页读取被安全策略拒绝", 404: "未提取到可用网页内容"}
 
 
-_tavily_selector = TavilyTargetSelector()
+class _DeepSeekResponseError(RuntimeError):
+    """The provider returned a response outside its documented schema."""
 
 
 def _get_life_config(plugin: Any) -> LifeEngineConfig | None:
     cfg = getattr(plugin, "config", None)
-    if isinstance(cfg, LifeEngineConfig):
-        return cfg
-    return None
+    return cfg if isinstance(cfg, LifeEngineConfig) else None
 
 
-def _clean_string_list(values: list[str] | tuple[str, ...] | None) -> list[str]:
-    """清洗字符串列表，移除空白项。"""
-    if not values:
-        return []
-    cleaned: list[str] = []
-    for value in values:
-        text = str(value or "").strip()
-        if text:
-            cleaned.append(text)
-    return cleaned
+def _read_key_file(configured_path: str) -> str:
+    try:
+        path = Path(configured_path).expanduser()
+        if path.is_file():
+            with path.open(encoding="utf-8") as stream:
+                value = stream.read(8193)
+                return value.strip() if len(value) <= 8192 else ""
+    except (OSError, UnicodeError, RuntimeError, ValueError):
+        return ""
+    return ""
 
 
-def _resolve_tavily_api_keys(plugin: Any) -> list[str]:
+async def _resolve_deepseek_api_key(plugin: Any) -> str:
     cfg = _get_life_config(plugin)
-    if cfg is not None:
-        keys = _clean_string_list(getattr(cfg.web, "tavily_api_keys", []))
-        if keys:
-            return keys
-        key = str(cfg.web.tavily_api_key or "").strip()
-        if key:
-            return [key]
-    return []
-
-
-def _resolve_tavily_base_urls(plugin: Any) -> list[str]:
-    cfg = _get_life_config(plugin)
-    if cfg is not None:
-        base_urls = _clean_string_list(getattr(cfg.web, "tavily_base_urls", []))
-        if base_urls:
-            return base_urls
-        base = str(cfg.web.tavily_base_url or "").strip()
-        if base:
-            return [base]
-    env_bases = _clean_string_list(
-        [part.strip() for part in str(os.getenv("TAVILY_BASE_URLS") or "").split(",")]
-    )
-    if env_bases:
-        return env_bases
-    env_base = str(os.getenv("TAVILY_BASE_URL") or "").strip()
-    if env_base:
-        return [env_base]
-    return [_DEFAULT_TAVILY_BASE_URL]
-
-
-def _pick_tavily_target(plugin: Any) -> tuple[str, str]:
-    """选择本次 Tavily 请求要使用的 key/base_url。
-
-    兼容旧配置（单 key / 单 base_url），也支持多 key / 多 base_url 轮询。
-    当 key 与 base_url 数量不同，二者分别按自己的长度循环。
-    """
-    keys = _resolve_tavily_api_keys(plugin)
-    if not keys:
+    env_name = getattr(cfg.web, "deepseek_api_key_env", "") if cfg else ""
+    key_path = getattr(cfg.web, "deepseek_api_key_file", "") if cfg else ""
+    key = os.environ.get(env_name or _DEFAULT_KEY_ENV, "").strip()
+    if not key and key_path:
+        key = await asyncio.to_thread(_read_key_file, key_path)
+    if not key or not key.isascii() or not key.isprintable() or " " in key:
         raise RuntimeError(
-            "未配置 Tavily API Key。请在 config/plugins/life_engine/config.toml "
-            "中设置 [web].tavily_api_key，或 [web].tavily_api_keys。"
+            "DeepSeek API Key 不可用，请检查 [web].deepseek_api_key_env 或 "
+            "[web].deepseek_api_key_file。"
         )
-
-    base_urls = _resolve_tavily_base_urls(plugin)
-    if not base_urls:
-        base_urls = [_DEFAULT_TAVILY_BASE_URL]
-
-    return _tavily_selector.next_target(keys, base_urls)
+    return key
 
 
 def _resolve_search_timeout(plugin: Any) -> int:
     cfg = _get_life_config(plugin)
-    if cfg is not None:
-        return max(1, min(120, int(cfg.web.search_timeout_seconds)))
-    return _DEFAULT_SEARCH_TIMEOUT_SECONDS
+    return cfg.web.search_timeout_seconds if cfg else _DEFAULT_SEARCH_TIMEOUT_SECONDS
 
 
 def _resolve_extract_timeout(plugin: Any) -> int:
     cfg = _get_life_config(plugin)
-    if cfg is not None:
-        return max(1, min(180, int(cfg.web.extract_timeout_seconds)))
-    return _DEFAULT_EXTRACT_TIMEOUT_SECONDS
+    return cfg.web.extract_timeout_seconds if cfg else _DEFAULT_EXTRACT_TIMEOUT_SECONDS
 
 
 def _resolve_default_search_max_results(plugin: Any) -> int:
     cfg = _get_life_config(plugin)
-    if cfg is not None:
-        return max(1, min(_MAX_RESULTS, int(cfg.web.default_search_max_results)))
-    return _DEFAULT_SEARCH_MAX_RESULTS
-
-
-def _resolve_tavily_trust_env(plugin: Any) -> bool:
-    cfg = _get_life_config(plugin)
-    if cfg is not None:
-        return bool(getattr(cfg.web, "trust_env", True))
-    return True
+    return cfg.web.default_search_max_results if cfg else _DEFAULT_SEARCH_MAX_RESULTS
 
 
 def _resolve_default_fetch_max_chars(plugin: Any) -> int:
     cfg = _get_life_config(plugin)
-    if cfg is not None:
-        return max(500, min(_MAX_FETCH_CHARS, int(cfg.web.default_fetch_max_chars)))
-    return _DEFAULT_FETCH_MAX_CHARS
-
-
-def _resolve_endpoint(base_url: str, path: str) -> str:
-    base = base_url.strip() if base_url else _DEFAULT_TAVILY_BASE_URL
-    if not base:
-        base = _DEFAULT_TAVILY_BASE_URL
-    try:
-        parsed = urllib.parse.urlparse(base)
-        if parsed.scheme not in ("http", "https"):
-            logger.warning(f"Invalid URL scheme in base: {base}, using default")
-            base = _DEFAULT_TAVILY_BASE_URL
-    except ValueError as e:
-        logger.warning(f"URL parse failed for base '{base}': {e}, using default")
-        base = _DEFAULT_TAVILY_BASE_URL
-    return base.rstrip("/") + "/" + path.lstrip("/")
+    return cfg.web.default_fetch_max_chars if cfg else _DEFAULT_FETCH_MAX_CHARS
 
 
 def _resolve_local_path(plugin: Any, raw_path: str) -> tuple[bool, Path | str]:
-    """解析本地文件路径，只允许 workspace 内的文件。"""
+    """解析本地文件路径，限制在 workspace 内。"""
     workspace = _get_workspace(plugin)
-    candidate = str(raw_path or "").strip()
+    candidate = raw_path
+    if candidate.startswith("file://"):
+        parsed = urlsplit(candidate)
+        candidate = parsed.netloc + parsed.path
     if not candidate:
         return False, "路径不能为空"
 
-    if candidate.startswith("file://"):
-        parsed = urllib.parse.urlparse(candidate)
-        if parsed.netloc and parsed.path:
-            candidate = f"{parsed.netloc}{parsed.path}"
-        elif parsed.netloc:
-            candidate = parsed.netloc
-        else:
-            candidate = parsed.path
-
     try:
-        target = Path(candidate)
-        if not target.is_absolute():
-            target = (workspace / candidate).resolve()
-        else:
-            target = target.resolve()
-    except Exception as exc:  # noqa: BLE001
-        return False, f"本地路径解析失败: {exc}"
-
-    try:
+        target = (workspace / candidate).resolve()
         target.relative_to(workspace)
     except ValueError:
-        return False, f"本地路径超出工作空间范围。工作空间: {workspace}"
-
+        return False, "本地路径无效或超出工作空间范围"
+    except (OSError, RuntimeError):
+        return False, "本地路径解析失败"
     return True, target
 
 
-def _is_blocked_host(hostname: str) -> bool:
-    host = hostname.strip().strip("[]").lower()
-    if not host:
-        return True
-    if host in _BLOCKED_HOSTS or host.endswith(".local"):
-        return True
+def _read_local_page(path: Path, max_chars: int) -> str:
+    if not path.is_file():
+        raise OSError("not a regular file")
+    with path.open(encoding="utf-8") as stream:
+        return stream.read(max_chars + 1)
 
+
+def _normalize_domain(hostname: str) -> str:
+    host = hostname.strip().rstrip(".").lower()
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return ""
+    labels = ascii_host.split(".")
+    if (
+        len(ascii_host) > 253
+        or len(labels) < 2
+        or labels[-1].isdigit()
+        or not all(_DOMAIN_LABEL.fullmatch(label) for label in labels)
+    ):
+        return ""
+    return ascii_host
+
+
+def _is_blocked_host(hostname: str) -> bool:
+    host = hostname.strip().rstrip(".").lower()
+    if "%" in host or host.endswith((".localhost", ".local", ".internal")):
+        return True
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return False
-
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+        return not _normalize_domain(host)
+    return not ip.is_global or ip.is_multicast
 
 
 def _validate_public_url(url: str) -> tuple[bool, str]:
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except ValueError as e:
-        logger.debug(f"URL parse failed: {e}")
+    if len(url) > _URL_MAX_CHARS or any(
+        char.isspace() or ord(char) < 32 for char in url
+    ):
+        return False, "URL 格式无效或超过长度上限"
+    if "\\" in url or "\x7f" in url:
         return False, "URL 格式无效"
-
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return False, "URL 格式无效"
     if parsed.scheme not in ("http", "https"):
         return False, "仅支持 http/https URL"
-    if not parsed.netloc:
-        return False, "URL 缺少主机名"
-    if not parsed.hostname:
-        return False, "URL 主机名无效"
-    if _is_blocked_host(parsed.hostname):
+    if not hostname or port == 0:
+        return False, "URL 主机名或端口无效"
+    if parsed.username is not None or parsed.password is not None:
+        return False, "URL 不得包含用户名或密码"
+    if _is_blocked_host(hostname):
         return False, "出于安全原因，禁止访问本地或内网地址"
     return True, ""
 
 
-def _has_proxy_env() -> bool:
-    return any(
-        os.getenv(name)
-        for name in (
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        )
-    )
+def _provider_error(status: int) -> RuntimeError:
+    detail = {
+        400: "请求参数无效",
+        401: "API Key 无效",
+        402: "账户余额不足",
+        408: "读取请求超时",
+        413: "请求过大",
+        429: "请求频率超限",
+        504: "上游请求超时",
+        **_FETCH_STATUSES,
+    }.get(status, "请求失败")
+    return RuntimeError(f"DeepSeek {detail}（HTTP {status}）")
 
 
-def _is_retryable_proxy_tls_error(exc: requests.exceptions.RequestException) -> bool:
-    if not _has_proxy_env():
-        return False
-    message = str(exc)
-    return (
-        isinstance(exc, requests.exceptions.ProxyError)
-        or "UNEXPECTED_EOF_WHILE_READING" in message
-        or "EOF occurred in violation of protocol" in message
-        or "SSL_ERROR_SYSCALL" in message
-    )
-
-
-def _requests_post_json(
-    url: str,
-    payload: dict[str, Any],
-    timeout_seconds: int,
-    *,
-    trust_env: bool = True,
-) -> requests.Response:
-    kwargs = {
-        "url": url,
-        "json": payload,
-        "headers": {
-            "Accept": "application/json",
-            "User-Agent": "life_engine/3.3.0",
-        },
-        "timeout": timeout_seconds,
-    }
-    if trust_env:
-        return requests.post(**kwargs)
-
-    session = requests.Session()
-    session.trust_env = False
-    try:
-        return session.post(**kwargs)
-    finally:
-        session.close()
-
-
-def _sync_post_json(
-    url: str,
-    payload: dict[str, Any],
-    timeout_seconds: int,
-    trust_env: bool = True,
-) -> dict[str, Any]:
-    # 使用 requests 替代 urllib 以获得更稳健的代理 TLS 处理能力
-    if not trust_env:
-        try:
-            resp = _requests_post_json(url, payload, timeout_seconds, trust_env=False)
-        except requests.exceptions.RequestException as exc:
-            raise RuntimeError(f"Tavily 网络请求失败: {exc}") from exc
-    else:
-        try:
-            # 默认沿用系统代理；如果本地代理对 Tavily TLS 握手提前断开，再直连重试一次。
-            resp = _requests_post_json(url, payload, timeout_seconds, trust_env=True)
-        except requests.exceptions.RequestException as exc:
-            if not _is_retryable_proxy_tls_error(exc):
-                raise RuntimeError(f"Tavily 网络请求失败: {exc}") from exc
-            logger.warning(
-                "Tavily 经系统代理请求失败，尝试绕过代理直连重试: "
-                f"{type(exc).__name__}: {exc}"
-            )
-            try:
-                resp = _requests_post_json(url, payload, timeout_seconds, trust_env=False)
-            except requests.exceptions.RequestException as direct_exc:
-                raise RuntimeError(
-                    f"Tavily 网络请求失败: proxy={exc}; direct={direct_exc}"
-                ) from direct_exc
-
-    try:
-        status = resp.status_code
-        raw = resp.text
-        data = resp.json()
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"Tavily 请求异常: {exc}") from exc
-
-    if status >= 400:
-        raise RuntimeError(f"Tavily 请求失败（HTTP {status}）: {raw[:500]}")
-    if not isinstance(data, dict):
-        raise RuntimeError("Tavily 返回格式异常：顶层不是对象")
-    return data
-
-
-async def _tavily_post_json(
+async def _deepseek_post_json(
     plugin: Any,
     endpoint: str,
     payload: dict[str, Any],
     timeout_seconds: int,
 ) -> dict[str, Any]:
-    api_key, base_url = _pick_tavily_target(plugin)
-    body = dict(payload)
-    body["api_key"] = api_key
-    url = _resolve_endpoint(base_url, endpoint)
-    return await asyncio.to_thread(
-        _sync_post_json,
-        url,
-        body,
-        timeout_seconds,
-        _resolve_tavily_trust_env(plugin),
+    """请求官方 HTTPS 端点，限制响应大小并仅返回脱敏错误。"""
+    key = await _resolve_deepseek_api_key(plugin)
+    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    try:
+        async with (
+            asyncio.timeout(timeout_seconds),
+            httpx.AsyncClient(
+                timeout=timeout_seconds,
+                trust_env=False,
+                follow_redirects=False,
+            ) as client,
+            client.stream(
+                "POST",
+                _DEEPSEEK_BASE_URL + endpoint,
+                json=payload,
+                headers=headers,
+            ) as response,
+        ):
+            if response.status_code != 200:
+                raise _provider_error(response.status_code)
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
+                    raise RuntimeError("DeepSeek 响应超过大小上限")
+                body.extend(chunk)
+    except httpx.TimeoutException:
+        raise TimeoutError from None
+    except httpx.RequestError:
+        raise RuntimeError("DeepSeek 网络请求失败") from None
+
+    try:
+        data = json.loads(body)
+    except (UnicodeError, ValueError):
+        raise RuntimeError("DeepSeek 返回的 JSON 无效") from None
+    if not isinstance(data, dict):
+        raise _DeepSeekResponseError("DeepSeek 响应格式异常")
+    return data
+
+
+def _request_failure(exc: Exception, operation: str) -> str:
+    if isinstance(exc, TimeoutError):
+        return f"{operation}请求超时"
+    if isinstance(exc, OSError):
+        return f"{operation}网络错误"
+    return str(exc)
+
+
+def _build_search_query(
+    query: str,
+    time_range: str | None,
+    *,
+    include_domains: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
+) -> str:
+    q = str(query or "").strip()
+    if not q:
+        raise ValueError("query 不能为空")
+    if time_range and time_range not in _TIME_RANGE_DAYS:
+        raise ValueError("time_range 必须是 day/week/month/year 或不传")
+    if include_domains and exclude_domains:
+        raise ValueError("include_domains 和 exclude_domains 不能同时设置")
+    domains = [
+        _normalize_domain(domain)
+        for domain in (include_domains or exclude_domains or [])
+    ]
+    if "" in domains:
+        raise ValueError("域名过滤仅接受有效的域名")
+    operators = []
+    if include_domains:
+        operators.append(" OR ".join(f"site:{domain}" for domain in domains))
+    if exclude_domains:
+        operators.extend(f"-site:{domain}" for domain in domains)
+    if time_range:
+        after = datetime.now(UTC).date() - timedelta(days=_TIME_RANGE_DAYS[time_range])
+        operators.append(f"after:{after.isoformat()}")
+    provider_query = " ".join([q, *operators])
+    if len(provider_query) > _QUERY_MAX_CHARS:
+        raise ValueError("搜索查询及筛选条件合计不得超过 128 字符")
+    return provider_query
+
+
+def _limited_text(value: Any, limit: int) -> str:
+    return _truncate_text(value, limit)[0] if isinstance(value, str) else ""
+
+
+async def _search_pages(
+    plugin: Any,
+    query: str,
+    *,
+    count: int,
+    advanced: bool,
+    need_content: bool = False,
+) -> list[dict[str, Any]]:
+    response = await _deepseek_post_json(
+        plugin,
+        _SEARCH_ENDPOINT,
+        {"query": query, "count": count, "need_content": need_content},
+        _resolve_search_timeout(plugin),
+    )
+    raw_results = response.get("results")
+    if not isinstance(raw_results, list):
+        raise _DeepSeekResponseError("DeepSeek 搜索响应缺少结果列表")
+
+    results: list[dict[str, Any]] = []
+    for item in raw_results[:count]:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or not _validate_public_url(url)[0]:
+            continue
+        short = _limited_text(item.get("snippet"), 800)
+        long = _limited_text(item.get("summary"), 1200)
+        result = {
+            "title": _limited_text(item.get("title"), 512),
+            "url": url,
+            "snippet": (long or short) if advanced else (short or long),
+        }
+        score = item.get("rerank_score")
+        if type(score) in (int, float) and 0 <= score <= 3 and math.isfinite(score):
+            result["score"] = round(float(score), 4)
+        published = _limited_text(item.get("date"), 64).strip()
+        if published:
+            result["published"] = published
+        if need_content and isinstance(item.get("content"), str):
+            result["raw_content"] = _limited_text(
+                item["content"], _MAX_RAW_CONTENT_CHARS
+            )
+        results.append(result)
+    return results
+
+
+def _fetch_result(url: str, title: str, content: str, max_chars: int) -> dict[str, Any]:
+    text, truncated = _truncate_text(content, max_chars)
+    return {
+        "url": url,
+        "title": title,
+        "content": text,
+        "content_length": len(text),
+        "truncated": truncated,
+    }
+
+
+async def _fetch_page(plugin: Any, url: str, max_chars: int) -> dict[str, Any]:
+    response = await _deepseek_post_json(
+        plugin,
+        _FETCH_ENDPOINT,
+        {"url": url},
+        _resolve_extract_timeout(plugin),
+    )
+    content = response.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("未提取到可用网页内容")
+    return _fetch_result(
+        url, _limited_text(response.get("title"), 512), content, max_chars
+    )
+
+
+async def _fetch_pages(
+    plugin: Any,
+    urls: list[str],
+    max_chars: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    semaphore = asyncio.Semaphore(_MAX_FETCH_CONCURRENCY)
+
+    async def fetch(url: str) -> dict[str, Any]:
+        async with semaphore:
+            try:
+                return await _fetch_page(plugin, url, max_chars)
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                return {"url": url, "error": _request_failure(exc, "网页提取")}
+
+    results = await asyncio.gather(*(fetch(url) for url in urls))
+    return (
+        [page for page in results if "error" not in page],
+        [failure for failure in results if "error" in failure],
     )
 
 
 class LifeEngineWebSearchTool(BaseTool):
-    """网络搜索工具（Tavily）。"""
+    """使用 DeepSeek Search API 搜索公开网页。"""
 
     tool_name: str = "nucleus_web_search"
     tool_description: str = (
-        "联网搜索最新信息（基于 Tavily Search API）。\n\n"
-        "**何时使用：**\n"
-        "- ✓ 需要最新信息（新闻、近期动态、实时变化）\n"
-        "- ✓ 需要跨站点快速收集多个来源\n"
-        "- ✓ 需要按时间范围或域名过滤结果\n\n"
-        "**何时不用：**\n"
-        "- ✗ 已经有明确 URL，想直接读网页正文 → 用 nucleus_browser_fetch\n"
-        "- ✗ 想回忆自己写过的内容 → 用 nucleus_search_memory / nucleus_grep_file\n\n"
-        "**注意：** 这是外部网络信息，可能有偏差，关键事实请交叉核验。"
+        "搜索公开互联网并返回网页标题、链接和摘要。支持时间范围和域名筛选。"
+        "已有明确 URL 时，可用 nucleus_browser_fetch 读取网页正文。"
     )
-    chatter_allow: list[str] = ["life_engine_internal", "life_chatter"]
+    chatter_allow: ClassVar[list[str]] = ["life_engine_internal", "life_chatter"]
 
     async def execute(
         self,
-        query: Annotated[str, "搜索查询语句"],
-        search_depth: Annotated[Literal["basic", "advanced"], "搜索深度：basic/advanced"] = "basic",
-        topic: Annotated[Literal["general", "news", "finance"], "主题类型"] = "general",
+        query: Annotated[str, "搜索查询，含筛选条件最多 128 个字符"],
+        search_depth: Annotated[
+            Literal["basic", "advanced"], "basic 返回短摘要，advanced 返回长摘要"
+        ] = "basic",
+        topic: Annotated[
+            Literal["general", "news", "finance"],
+            "兼容字段。用 query 明确新闻或财经语境",
+        ] = "general",
         max_results: Annotated[int, "返回数量（1-20）"] = 0,
-        include_answer: Annotated[bool, "是否包含 Tavily 生成的答案摘要"] = False,
-        time_range: Annotated[Literal["day", "week", "month", "year"] | None, "时间范围过滤（None 表示不限）"] = None,
+        include_answer: Annotated[bool, "兼容字段。搜索返回来源与摘要"] = False,
+        time_range: Annotated[
+            Literal["day", "week", "month", "year"] | None, "按发布时间筛选"
+        ] = None,
         include_domains: Annotated[list[str] | None, "仅包含这些域名"] = None,
         exclude_domains: Annotated[list[str] | None, "排除这些域名"] = None,
-        include_raw_content: Annotated[bool, "是否附带较长原文片段（会截断）"] = False,
+        include_raw_content: Annotated[bool, "附加网页正文片段（有长度上限）"] = False,
     ) -> tuple[bool, dict[str, Any]]:
-        q = str(query or "").strip()
-        if not q:
-            return False, {"error": "query 不能为空"}
-
         if search_depth not in ("basic", "advanced"):
             return False, {"error": "search_depth 必须是 basic 或 advanced"}
         if topic not in ("general", "news", "finance"):
             return False, {"error": "topic 必须是 general/news/finance"}
-        normalized_time_range = (
-            None
-            if time_range is None or not str(time_range).strip()
-            else str(time_range).strip()
-        )
-        if normalized_time_range not in (None, "day", "week", "month", "year"):
-            return False, {"error": "time_range 必须是 day/week/month/year 或不传"}
-        if include_domains and exclude_domains:
-            return False, {"error": "include_domains 和 exclude_domains 不能同时设置"}
-
-        resolved_max_results = (
-            _resolve_default_search_max_results(self.plugin)
-            if max_results <= 0
-            else max(1, min(_MAX_RESULTS, int(max_results)))
-        )
-
-        payload: dict[str, Any] = {
-            "query": q,
-            "max_results": resolved_max_results,
-            "search_depth": search_depth,
-            "topic": topic,
-            "include_answer": bool(include_answer),
-        }
-        if normalized_time_range is not None:
-            payload["time_range"] = normalized_time_range
-        if include_domains:
-            payload["include_domains"] = [d.strip() for d in include_domains if str(d).strip()]
-        if exclude_domains:
-            payload["exclude_domains"] = [d.strip() for d in exclude_domains if str(d).strip()]
-
         try:
-            response = await _tavily_post_json(
-                self.plugin,
-                "/search",
-                payload,
-                _resolve_search_timeout(self.plugin),
+            provider_query = _build_search_query(
+                query,
+                time_range,
+                include_domains=include_domains,
+                exclude_domains=exclude_domains,
             )
-        except RuntimeError as exc:
-            logger.error(f"nucleus_web_search 执行失败: {exc}")
-            return False, {"error": str(exc)}
-        except asyncio.TimeoutError:
-            logger.error("nucleus_web_search 请求超时")
-            return False, {"error": "搜索请求超时"}
-        except OSError as exc:
-            logger.error(f"nucleus_web_search 网络错误: {exc}")
-            return False, {"error": f"网络错误: {exc}"}
-
-        raw_results = response.get("results")
-        if not isinstance(raw_results, list):
-            raw_results = []
-
-        results: list[dict[str, Any]] = []
-        for item in raw_results:
-            if not isinstance(item, dict):
-                continue
-            result_item: dict[str, Any] = {
-                "title": str(item.get("title") or ""),
-                "url": str(item.get("url") or ""),
-                "snippet": str(item.get("content") or ""),
-            }
-            score = item.get("score")
-            if isinstance(score, (int, float)):
-                result_item["score"] = round(float(score), 4)
-            published = item.get("published_date")
-            if isinstance(published, str) and published.strip():
-                result_item["published"] = published.strip()
-            if include_raw_content and isinstance(item.get("raw_content"), str):
-                raw_content, _ = _truncate_text(str(item.get("raw_content")), _MAX_RAW_CONTENT_CHARS)
-                result_item["raw_content"] = raw_content
-            results.append(result_item)
+            count = (
+                _resolve_default_search_max_results(self.plugin)
+                if max_results <= 0
+                else min(_MAX_RESULTS, max_results)
+            )
+            results = await _search_pages(
+                self.plugin,
+                provider_query,
+                count=count,
+                advanced=search_depth == "advanced",
+                need_content=include_raw_content,
+            )
+        except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
+            return False, {"error": _request_failure(exc, "搜索")}
 
         output: dict[str, Any] = {
             "action": "web_search",
-            "provider": "tavily",
-            "query": q,
+            "provider": "deepseek",
+            "query": query.strip(),
             "search_depth": search_depth,
             "topic": topic,
             "total_results": len(results),
             "results": results,
         }
-
-        answer = response.get("answer")
-        if isinstance(answer, str) and answer.strip():
-            output["answer"] = answer.strip()
-
+        unsupported = [
+            name
+            for name, used in (
+                ("topic", topic != "general"),
+                ("include_answer", include_answer),
+            )
+            if used
+        ]
+        if unsupported:
+            output["unsupported_options"] = unsupported
         return True, output
 
 
 class LifeEngineBrowserFetchTool(BaseTool):
-    """网页浏览/提取工具（Tavily Extract）。"""
+    """读取公开网页的 Markdown 或工作区内的 UTF-8 文件。"""
 
     tool_name: str = "nucleus_browser_fetch"
     tool_description: str = (
-        "打开网页并提取可读正文（基于 Tavily Extract API）。\n\n"
-        "**何时使用：**\n"
-        "- ✓ 手上已经有 URL，想读取网页正文\n"
-        "- ✓ 普通抓取拿不到内容，需要更稳的网页提取能力\n"
-        "- ✓ 需要从页面中提炼信息用于后续思考或记录\n\n"
-        "**何时不用：**\n"
-        "- ✗ 还没有 URL，只是想先找资料 → 用 nucleus_web_search\n"
-        "- ✗ 想处理本地文件内容 → 优先用 read/grep/memory 工具\n"
-        "- ✗ 本地文件不是网页，但本工具也兼容 workspace 内的本地路径读取\n\n"
-        "**安全约束：** 公开网页仅允许 http/https；本地路径仅允许 workspace 内文件。"
+        "打开公开网页并返回 Markdown 正文。提供目标 URL，可用 max_chars 控制正文长度。"
+        "也可读取工作区内的 UTF-8 文件。"
     )
-    chatter_allow: list[str] = ["life_engine_internal", "life_chatter"]
+    chatter_allow: ClassVar[list[str]] = ["life_engine_internal", "life_chatter"]
 
     async def execute(
         self,
-        url: Annotated[str, "目标网页 URL（http/https）"],
-        extract_depth: Annotated[Literal["basic", "advanced"], "提取深度：basic/advanced"] = "basic",
-        query: Annotated[str, "可选：按该问题重排提取内容"] = "",
-        chunks_per_source: Annotated[int, "每个来源的分块数（1-5，需配合 query）"] = 0,
-        include_images: Annotated[bool, "是否返回图片 URL"] = False,
-        max_chars: Annotated[int, "正文最大返回字符数（500-50000）"] = 0,
+        url: Annotated[str, "公开 HTTP/HTTPS 网页或工作区文件路径"],
+        extract_depth: Annotated[
+            Literal["basic", "advanced"], "兼容字段，网页读取使用固定提取方式"
+        ] = "basic",
+        query: Annotated[str, "兼容字段，返回正文供调用者查询"] = "",
+        chunks_per_source: Annotated[int, "兼容字段，正文使用 max_chars 限制"] = 0,
+        include_images: Annotated[
+            bool, "兼容字段，图片链接可能出现在 Markdown 正文"
+        ] = False,
+        max_chars: Annotated[int, "正文最大返回字符数（上限 50000）"] = 0,
     ) -> tuple[bool, dict[str, Any]]:
         target_url = str(url or "").strip()
         if not target_url:
             return False, {"error": "url 不能为空"}
-
-        resolved_max_chars = (
-            _resolve_default_fetch_max_chars(self.plugin)
-            if max_chars <= 0
-            else max(1, min(_MAX_FETCH_CHARS, int(max_chars)))
-        )
-
-        parsed = urllib.parse.urlparse(target_url)
-        local_like = parsed.scheme != "http" and parsed.scheme != "https"
-
-        if local_like:
-            ok, resolved = _resolve_local_path(self.plugin, target_url)
-            if not ok:
-                return False, {"error": str(resolved)}
-            target_path = resolved
-            try:
-                raw_content = await asyncio.to_thread(target_path.read_text, encoding="utf-8")
-            except UnicodeDecodeError:
-                return False, {"error": "文件编码错误，请尝试其他编码"}
-            except Exception as exc:  # noqa: BLE001
-                logger.error(f"nucleus_browser_fetch 读取本地文件失败: {exc}")
-                return False, {"error": f"读取本地文件失败: {exc}"}
-
-            truncated_content, truncated = _truncate_text(raw_content, resolved_max_chars)
-            return True, {
-                "action": "browser_fetch",
-                "provider": "local_file",
-                "url": target_url,
-                "result_url": str(target_path),
-                "extract_depth": extract_depth,
-                "content": truncated_content,
-                "content_length": len(truncated_content),
-                "truncated": truncated,
-                "title": target_path.name,
-            }
-
-        ok, err = _validate_public_url(target_url)
-        if not ok:
-            return False, {"error": err}
-
         if extract_depth not in ("basic", "advanced"):
             return False, {"error": "extract_depth 必须是 basic 或 advanced"}
-
-        q = str(query or "").strip()
-        if chunks_per_source > 0 and not q:
+        if not 0 <= chunks_per_source <= 5:
+            return False, {"error": "chunks_per_source 必须在 0 到 5 之间"}
+        if chunks_per_source and not query.strip():
             return False, {"error": "设置 chunks_per_source 时必须提供 query"}
-        if chunks_per_source < 0:
-            return False, {"error": "chunks_per_source 不能为负数"}
-        if chunks_per_source > 5:
-            return False, {"error": "chunks_per_source 不能超过 5"}
-
-        resolved_max_chars = (
+        limit = (
             _resolve_default_fetch_max_chars(self.plugin)
             if max_chars <= 0
-            else max(1, min(_MAX_FETCH_CHARS, int(max_chars)))
+            else min(_MAX_FETCH_CHARS, max_chars)
         )
-
-        payload: dict[str, Any] = {
-            "urls": [target_url],
-            "extract_depth": extract_depth,
-            "include_images": bool(include_images),
-        }
-        if q:
-            payload["query"] = q
-        if chunks_per_source > 0:
-            payload["chunks_per_source"] = int(chunks_per_source)
-
         try:
-            response = await _tavily_post_json(
-                self.plugin,
-                "/extract",
-                payload,
-                _resolve_extract_timeout(self.plugin),
-            )
-        except RuntimeError as exc:
-            logger.error(f"nucleus_browser_fetch 执行失败: {exc}")
-            return False, {"error": str(exc)}
-        except asyncio.TimeoutError:
-            logger.error("nucleus_browser_fetch 请求超时")
-            return False, {"error": "网页提取请求超时"}
-        except OSError as exc:
-            logger.error(f"nucleus_browser_fetch 网络错误: {exc}")
-            return False, {"error": f"网络错误: {exc}"}
+            scheme = urlsplit(target_url).scheme
+        except ValueError:
+            return False, {"error": "URL 格式无效"}
 
-        raw_results = response.get("results")
-        if not isinstance(raw_results, list):
-            raw_results = []
+        provider = "deepseek"
+        if scheme in ("http", "https") or ("://" in target_url and scheme != "file"):
+            ok, error = _validate_public_url(target_url)
+            if not ok:
+                return False, {"error": error}
+            try:
+                page = await _fetch_page(self.plugin, target_url, limit)
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                return False, {"error": _request_failure(exc, "网页提取")}
+            result_url = target_url
+        else:
+            provider = "local_file"
+            ok, path = _resolve_local_path(self.plugin, target_url)
+            if not ok:
+                return False, {"error": str(path)}
+            assert isinstance(path, Path)
+            try:
+                content = await asyncio.to_thread(_read_local_page, path, limit)
+            except UnicodeDecodeError:
+                return False, {"error": "文件编码错误，需要 UTF-8 文本"}
+            except OSError:
+                return False, {"error": "读取本地文件失败"}
+            page = _fetch_result(target_url, path.name, content, limit)
+            result_url = str(path)
 
-        selected: dict[str, Any] | None = None
-        for item in raw_results:
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("url") or "").strip() == target_url:
-                selected = item
-                break
-            if selected is None:
-                selected = item
-
-        if selected is None:
-            failed_results = response.get("failed_results")
-            return False, {
-                "error": "未提取到可用网页内容",
-                "failed_results": failed_results if isinstance(failed_results, list) else [],
-            }
-
-        title = str(selected.get("title") or "")
-        content = str(selected.get("content") or "")
-        raw_content = str(selected.get("raw_content") or "")
-        chosen_content = content if content.strip() else raw_content
-        truncated_content, truncated = _truncate_text(chosen_content, resolved_max_chars)
-
-        result: dict[str, Any] = {
+        result = {
             "action": "browser_fetch",
-            "provider": "tavily",
-            "url": target_url,
-            "result_url": str(selected.get("url") or target_url),
+            "provider": provider,
             "extract_depth": extract_depth,
-            "content": truncated_content,
-            "content_length": len(truncated_content),
-            "truncated": truncated,
+            "result_url": result_url,
+            **page,
         }
-        if title.strip():
-            result["title"] = title.strip()
-        if isinstance(selected.get("images"), list):
-            result["images"] = [str(v) for v in selected["images"] if str(v).strip()]
-
-        failed_results = response.get("failed_results")
-        if isinstance(failed_results, list) and failed_results:
-            result["failed_results"] = failed_results
-
+        unsupported = [
+            name
+            for name, used in (
+                ("extract_depth", extract_depth != "basic"),
+                ("query", bool(query.strip())),
+                ("chunks_per_source", bool(chunks_per_source)),
+                ("include_images", include_images),
+            )
+            if used
+        ]
+        if unsupported:
+            result["unsupported_options"] = unsupported
         return True, result
 
 
 class LifeEngineBatchFetchTool(BaseTool):
-    """批量网页提取工具——一次提取多个 URL 的正文。"""
+    """并发读取公开网页，每次最多十个 URL。"""
 
     tool_name: str = "nucleus_batch_fetch"
     tool_description: str = (
-        "批量提取多个网页的可读正文（基于 Tavily Extract API，单次最多 10 个 URL）。\n\n"
-        "**适用场景：**\n"
-        "- 搜索后需要读取多个结果的详细内容\n"
-        "- 对比多个来源的信息\n"
-        "- 研究型任务需要广泛阅读\n\n"
-        "**注意：** 每个 URL 的正文会被截断到 max_chars_per_url。"
+        "批量读取公开网页的 Markdown 正文，每次最多 10 个网页。"
+        "可单独指定每个网页返回正文的最长字符数。"
     )
-    chatter_allow: list[str] = ["life_engine_internal", "life_chatter"]
+    chatter_allow: ClassVar[list[str]] = ["life_engine_internal", "life_chatter"]
 
     async def execute(
         self,
         urls: Annotated[list[str], "要提取的网页 URL 列表（最多 10 个）"],
-        extract_depth: Annotated[Literal["basic", "advanced"], "提取深度"] = "basic",
-        query: Annotated[str, "可选：按该问题重排提取内容"] = "",
-        max_chars_per_url: Annotated[int, "每个 URL 正文最大字符数（500-20000）"] = 0,
+        extract_depth: Annotated[
+            Literal["basic", "advanced"], "兼容字段，网页读取使用固定提取方式"
+        ] = "basic",
+        query: Annotated[str, "兼容字段，返回正文供调用者查询"] = "",
+        max_chars_per_url: Annotated[
+            int, "每个 URL 正文最大返回字符数（500-20000）"
+        ] = 0,
     ) -> tuple[bool, dict[str, Any]]:
-        url_list = [str(u or "").strip() for u in (urls or []) if str(u or "").strip()]
+        url_list = [
+            str(url or "").strip() for url in (urls or []) if str(url or "").strip()
+        ]
         if not url_list:
             return False, {"error": "urls 不能为空"}
         if len(url_list) > 10:
             return False, {"error": f"单次最多 10 个 URL，收到 {len(url_list)} 个"}
+        if extract_depth not in ("basic", "advanced"):
+            return False, {"error": "extract_depth 必须是 basic 或 advanced"}
 
-        # 验证所有 URL
-        valid_urls: list[str] = []
+        valid_urls: dict[str, None] = {}
         errors: list[str] = []
-        for u in url_list:
-            ok, err = _validate_public_url(u)
+        for index, url in enumerate(url_list, start=1):
+            ok, error = _validate_public_url(url)
             if ok:
-                valid_urls.append(u)
+                valid_urls[url] = None
             else:
-                errors.append(f"{u}: {err}")
-
+                errors.append(f"第 {index} 个 URL：{error}")
         if not valid_urls:
             return False, {"error": "无有效 URL", "details": errors}
 
-        resolved_max_chars = (
-            min(20000, max(500, int(max_chars_per_url)))
-            if max_chars_per_url > 0
-            else 8000
+        limit = (
+            min(20000, max(500, max_chars_per_url)) if max_chars_per_url > 0 else 8000
         )
-
-        payload: dict[str, Any] = {
-            "urls": valid_urls,
-            "extract_depth": extract_depth,
-            "include_images": False,
-        }
-        q = str(query or "").strip()
-        if q:
-            payload["query"] = q
-
-        try:
-            response = await _tavily_post_json(
-                self.plugin,
-                "/extract",
-                payload,
-                _resolve_extract_timeout(self.plugin),
-            )
-        except (RuntimeError, asyncio.TimeoutError, OSError) as exc:
-            return False, {"error": f"批量提取失败: {exc}"}
-
-        raw_results = response.get("results")
-        if not isinstance(raw_results, list):
-            raw_results = []
-
-        pages: list[dict[str, Any]] = []
-        for item in raw_results:
-            if not isinstance(item, dict):
-                continue
-            content = str(item.get("content") or item.get("raw_content") or "")
-            truncated, was_truncated = _truncate_text(content, resolved_max_chars)
-            pages.append({
-                "url": str(item.get("url") or ""),
-                "title": str(item.get("title") or ""),
-                "content": truncated,
-                "content_length": len(truncated),
-                "truncated": was_truncated,
-            })
-
-        failed = response.get("failed_results")
-        return True, {
+        pages, failures = await _fetch_pages(self.plugin, list(valid_urls), limit)
+        output: dict[str, Any] = {
             "action": "batch_fetch",
-            "provider": "tavily",
+            "provider": "deepseek",
             "requested": len(valid_urls),
             "succeeded": len(pages),
             "pages": pages,
-            "failed_results": failed if isinstance(failed, list) else [],
+            "failed_results": failures,
             "url_errors": errors,
         }
+        unsupported = [
+            name
+            for name, used in (
+                ("extract_depth", extract_depth != "basic"),
+                ("query", bool(query.strip())),
+            )
+            if used
+        ]
+        if unsupported:
+            output["unsupported_options"] = unsupported
+        if not pages:
+            output["error"] = "未提取到可用网页内容"
+        return bool(pages), output
 
 
 class LifeEngineDeepResearchTool(BaseTool):
-    """深度研究工具——多查询搜索 + 批量提取 + 结构化汇总。"""
+    """搜索多个子查询，读取相关网页并返回研究材料。"""
 
     tool_name: str = "nucleus_deep_research"
     tool_description: str = (
-        "深度研究工具：对一个主题执行多角度搜索，提取关键页面正文，"
-        "返回结构化的研究材料包。\n\n"
-        "**工作流程：**\n"
-        "1. 用你提供的多个子查询并行搜索\n"
-        "2. 从搜索结果中选取最相关的页面\n"
-        "3. 批量提取这些页面的正文\n"
-        "4. 返回：搜索结果汇总 + 页面正文 + 来源列表\n\n"
-        "**适用场景：**\n"
-        "- 调研一个复杂主题（技术选型、市场分析、学术综述）\n"
-        "- 需要多源交叉验证的事实核查\n"
-        "- 需要广泛阅读后综合的研究报告\n\n"
-        "**注意：** 本工具只收集和结构化原始材料，不做 LLM 综合。"
-        "综合结论由你（调用者）基于返回的材料自行判断。"
+        "并行搜索多个子查询，去重后读取相关网页。"
+        "返回各查询结果、网页正文和失败信息供调用者综合。"
     )
-    chatter_allow: list[str] = ["life_engine_internal", "life_chatter"]
+    chatter_allow: ClassVar[list[str]] = ["life_engine_internal", "life_chatter"]
 
     async def execute(
         self,
-        queries: Annotated[
-            list[str],
-            "搜索子查询列表（2-6 个）。每个查询覆盖主题的一个角度。",
-        ],
-        search_depth: Annotated[Literal["basic", "advanced"], "搜索深度"] = "advanced",
+        queries: Annotated[list[str], "搜索子查询列表（最多 6 个）"],
+        search_depth: Annotated[
+            Literal["basic", "advanced"], "basic 返回短摘要，advanced 返回长摘要"
+        ] = "advanced",
         max_results_per_query: Annotated[int, "每个查询返回的搜索结果数（1-10）"] = 5,
-        extract_top_n: Annotated[int, "从所有结果中选取 top N 个页面提取正文（0=不提取）"] = 3,
-        max_chars_per_page: Annotated[int, "每个提取页面的最大字符数"] = 6000,
-        time_range: Annotated[Literal["day", "week", "month", "year"] | None, "时间范围"] = None,
+        extract_top_n: Annotated[int, "选择前 N 个网页读取正文（0 表示不读取）"] = 3,
+        max_chars_per_page: Annotated[
+            int, "每个网页正文的最大返回字符数（1000-20000）"
+        ] = 6000,
+        time_range: Annotated[
+            Literal["day", "week", "month", "year"] | None, "按发布时间筛选"
+        ] = None,
     ) -> tuple[bool, dict[str, Any]]:
-        query_list = [str(q or "").strip() for q in (queries or []) if str(q or "").strip()]
+        query_list = [
+            str(q or "").strip() for q in (queries or []) if str(q or "").strip()
+        ]
         if not query_list:
             return False, {"error": "queries 不能为空"}
         if len(query_list) > 6:
             return False, {"error": f"最多 6 个子查询，收到 {len(query_list)} 个"}
+        if search_depth not in ("basic", "advanced"):
+            return False, {"error": "search_depth 必须是 basic 或 advanced"}
 
-        resolved_max_results = max(1, min(10, int(max_results_per_query)))
-        resolved_extract_top = max(0, min(10, int(extract_top_n)))
-        resolved_max_chars = max(1000, min(20000, int(max_chars_per_page))) if max_chars_per_page > 0 else 6000
+        count = max(1, min(10, max_results_per_query))
+        top = max(0, min(10, extract_top_n))
+        limit = (
+            max(1000, min(20000, max_chars_per_page))
+            if max_chars_per_page > 0
+            else 6000
+        )
 
-        # Phase 1: 并行搜索所有子查询
-        search_tasks = []
-        for q in query_list:
-            payload: dict[str, Any] = {
-                "query": q,
-                "max_results": resolved_max_results,
-                "search_depth": search_depth,
-                "topic": "general",
-                "include_answer": False,
-            }
-            if time_range and str(time_range).strip() in ("day", "week", "month", "year"):
-                payload["time_range"] = str(time_range).strip()
-            search_tasks.append(
-                _tavily_post_json(self.plugin, "/search", payload, _resolve_search_timeout(self.plugin))
-            )
-
-        try:
-            search_responses = await asyncio.gather(*search_tasks, return_exceptions=True)
-        except Exception as exc:
-            return False, {"error": f"搜索阶段异常: {exc}"}
-
-        # 汇总搜索结果
-        all_results: list[dict[str, Any]] = []
-        seen_urls: set[str] = set()
-        search_summaries: list[dict[str, Any]] = []
-
-        for i, resp in enumerate(search_responses):
-            if isinstance(resp, Exception):
-                search_summaries.append({"query": query_list[i], "error": str(resp)})
-                continue
-
-            raw_results = resp.get("results") if isinstance(resp, dict) else []
-            if not isinstance(raw_results, list):
-                raw_results = []
-
-            query_results: list[dict[str, Any]] = []
-            for item in raw_results:
-                if not isinstance(item, dict):
-                    continue
-                url = str(item.get("url") or "")
-                if url in seen_urls:
-                    continue
-                seen_urls.add(url)
-                entry = {
-                    "title": str(item.get("title") or ""),
-                    "url": url,
-                    "snippet": str(item.get("content") or "")[:500],
-                    "score": float(item.get("score", 0) or 0),
-                    "source_query": query_list[i],
-                }
-                all_results.append(entry)
-                query_results.append(entry)
-
-            search_summaries.append({
-                "query": query_list[i],
-                "result_count": len(query_results),
-            })
-
-        # 按相关性排序
-        all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
-
-        # Phase 2: 提取 top N 页面正文
-        pages: list[dict[str, Any]] = []
-        if resolved_extract_top > 0 and all_results:
-            top_urls = [r["url"] for r in all_results[:resolved_extract_top]]
-            extract_payload: dict[str, Any] = {
-                "urls": top_urls,
-                "extract_depth": "basic",
-                "include_images": False,
-            }
+        async def search(query: str) -> tuple[list[dict[str, Any]], str]:
             try:
-                extract_resp = await _tavily_post_json(
-                    self.plugin, "/extract", extract_payload,
-                    _resolve_extract_timeout(self.plugin),
+                provider_query = _build_search_query(query, time_range)
+                results = await _search_pages(
+                    self.plugin,
+                    provider_query,
+                    count=count,
+                    advanced=search_depth == "advanced",
                 )
-                raw_pages = extract_resp.get("results") if isinstance(extract_resp, dict) else []
-                if isinstance(raw_pages, list):
-                    for item in raw_pages:
-                        if not isinstance(item, dict):
-                            continue
-                        content = str(item.get("content") or item.get("raw_content") or "")
-                        truncated, _ = _truncate_text(content, resolved_max_chars)
-                        pages.append({
-                            "url": str(item.get("url") or ""),
-                            "title": str(item.get("title") or ""),
-                            "content": truncated,
-                            "content_length": len(truncated),
-                        })
-            except Exception as exc:
-                logger.warning(f"deep_research 提取阶段失败: {exc}")
+            except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
+                return [], _request_failure(exc, "搜索")
+            return results, ""
 
-        return True, {
+        responses = await asyncio.gather(*(search(query) for query in query_list))
+        results_by_url: dict[str, dict[str, Any]] = {}
+        summaries: list[dict[str, Any]] = []
+        for query, (results, error) in zip(query_list, responses, strict=True):
+            if error:
+                summaries.append({"query": query, "error": error})
+                continue
+            summaries.append({"query": query, "result_count": len(results)})
+            for result in results:
+                url = result["url"]
+                existing = results_by_url.get(url)
+                if existing is None or result.get("score", 0) > existing.get(
+                    "score", 0
+                ):
+                    results_by_url[url] = {**result, "source_query": query}
+        ranked = sorted(
+            results_by_url.values(), key=lambda item: item.get("score", 0), reverse=True
+        )
+        pages, failures = await _fetch_pages(
+            self.plugin, [item["url"] for item in ranked[:top]], limit
+        )
+        output = {
             "action": "deep_research",
-            "provider": "tavily",
+            "provider": "deepseek",
             "queries": query_list,
-            "search_summaries": search_summaries,
-            "total_unique_results": len(all_results),
-            "search_results": all_results[:20],  # 最多返回 20 条
+            "search_summaries": summaries,
+            "total_unique_results": len(ranked),
+            "search_results": ranked[:_MAX_RESULTS],
             "extracted_pages": pages,
             "extracted_count": len(pages),
+            "failed_results": failures,
         }
+        succeeded = any(not error for _, error in responses)
+        if not succeeded:
+            output["error"] = "全部搜索请求失败"
+        return succeeded, output
 
 
 class NucleusWebTool(BaseTool):
@@ -932,7 +722,7 @@ class NucleusWebTool(BaseTool):
         "典型流程：search → 看到感兴趣的结果 → fetch/batch 读取正文。\n"
         "复杂调研直接用 research（自动搜索 + 提取 + 去重）。"
     )
-    chatter_allow: list[str] = ["life_engine_internal", "life_chatter"]
+    chatter_allow: ClassVar[list[str]] = ["life_engine_internal", "life_chatter"]
 
     async def execute(
         self,
@@ -952,7 +742,9 @@ class NucleusWebTool(BaseTool):
         elif action_value in ("research", "deep", "deep_research"):
             tool = LifeEngineDeepResearchTool(plugin=self.plugin)
             return await tool.execute(**kwargs)  # type: ignore[arg-type]
-        return False, {"error": f"未知操作: {action_value}，可用: search/fetch/batch/research"}
+        return False, {
+            "error": f"未知操作: {action_value}，可用: search/fetch/batch/research"
+        }
 
 
 WEB_TOOLS = [

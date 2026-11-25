@@ -8,11 +8,15 @@ identity is accepted only from the existing explicit ``canonical_person_key``.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ..tools.bounded_projection import project_bounded_items, sha256_json, utf8_prefix
 from .contracts import InitiativeSurfaceUnavailable, ReachableSurface
+
+_PROACTIVE_DESTINATION_PAGE_BYTES = 4 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +159,40 @@ async def load_reachable_surfaces() -> tuple[ReachableSurface, ...]:
     return project_reachable_surfaces(projected)
 
 
+async def render_global_proactive_destinations() -> str:
+    """Show a bounded first page of registered choices, independent of the wake source."""
+    surfaces = sorted(
+        await load_reachable_surfaces(),
+        key=lambda surface: not surface.audience_ref.startswith("person:"),
+    )
+    items = [
+        {**surface.public_projection(), "display_name": utf8_prefix(surface.display_name, 160)}
+        for surface in surfaces
+    ]
+    page = project_bounded_items(
+        projection_name="proactive-destinations",
+        task_name="life_chatter",
+        requested_max_bytes=_PROACTIVE_DESTINATION_PAGE_BYTES,
+        binding={},
+        frontier=sha256_json(items),
+        base_payload={},
+        items_key="surfaces",
+        items=items,
+        item_refs=[surface.surface_ref for surface in surfaces],
+        compact=True,
+    )
+    visible = page["surfaces"]
+    while True:
+        content = json.dumps(
+            {"surfaces": visible, "omitted_items": len(items) - len(visible)},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).replace("<", r"\u003c").replace(">", r"\u003e")
+        if len(content.encode("utf-8")) <= _PROACTIVE_DESTINATION_PAGE_BYTES:
+            return f"<proactive_destinations>\n{content}\n</proactive_destinations>"
+        visible.pop()
+
+
 async def resolve_reachable_surface(
     *,
     audience_ref: str,
@@ -179,5 +217,6 @@ __all__ = [
     "ReachabilityRow",
     "load_reachable_surfaces",
     "project_reachable_surfaces",
+    "render_global_proactive_destinations",
     "resolve_reachable_surface",
 ]
