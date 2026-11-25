@@ -1528,7 +1528,7 @@ config/
 - [ ] QQ/NapCat 部署与恢复路径完善
 - [ ] Life Memory、见证、学习、叙事和自主意向的功能测试
 - [ ] MCP 服务配置与权限隔离
-- [ ] Tavily 网络搜索配置
+- [ ] DeepSeek 官方联网工具凭据已配置。`[web].deepseek_api_key_env` 默认指向 `DEEPSEEK_WEB_API_KEY`，也可用 `[web].deepseek_api_key_file` 指向运行用户可读的 `0600` 文件。对公开主题试跑 `nucleus_web_search`，再用 `nucleus_browser_fetch` 验证能读到正文。
 - [ ] 原生图片/视频/音频能力矩阵
 - [ ] 屏幕观察的隐私和平台差异
 - [ ] Minecraft 具身体验部署

@@ -312,7 +312,7 @@ class MediaCapabilities(TypedDict):
 
 | 优先级 | 方法 | 精度 |
 | --- | --- | --- |
-| 1 | tiktoken（`encoding_for_model`） | 精确 |
+| 1 | tiktoken（`encoding_for_model`） | 按本地已知模型编码估算 |
 | 2 | tiktoken（`cl100k_base` 通用） | 近似 |
 | 3 | Fallback（`len(text) // 2`） | 粗糙保底 |
 
@@ -320,8 +320,8 @@ class MediaCapabilities(TypedDict):
 
 `LLMRequest._maybe_trim_payloads_for_model()`：
 - 计算模型有效上下文预算（`max_context` - 输出预留）
-- 若 payload 总 token 超预算，从最早的消息开始裁剪
-- 保护 system prompt 和最近消息
+- 基础裁剪按完整对话组进行，保护系统提示词、工具定义和当前输入。
+- 老系统主意识安装自己的硬窗口恢复钩子。达到容量比例时提供临时提醒，硬窗口需要缩减时才使用单次恢复投影。主体提交并归档的检查点决定滚动链的实际释放。 [主体上下文连续性与自述检查点](主体上下文连续性与自述检查点.md)
 
 ---
 
@@ -345,6 +345,10 @@ class MediaCapabilities(TypedDict):
 - cost
 - success / error / error_type
 - stream / retry_count / model_index
+
+OpenAI 兼容调用把用量绑定到该次请求返回的对象。非流式从同一响应提取，流式在消费完成时使用该迭代器最后提供的用量。未提供 usage 时，渠道用量字段留空。缓存读取与写入各自保留，输入统计直接取 `prompt_tokens`。检视器仍用本地估算展示完整输入体量。
+
+成功或失败轨迹可携带该次实际收到的计量字段。归一化计量记录在 `usage`，上游数值字段与可用请求 ID 分别记录在 `metadata.provider_usage_reported` 和 `metadata.provider_request_id`。存在本地检视器记录时，`metadata.inspector_request_id` 将轨迹和该次本地估算关联起来。采集范围只包含允许的 token 计量字段与请求 ID，供渠道账单逐条核对。
 
 ### 7.3 模型统计（ModelStats）
 
