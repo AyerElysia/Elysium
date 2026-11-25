@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 from collections.abc import AsyncIterator
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,8 +18,9 @@ from src.kernel.llm.exceptions import (
     UnsupportedModalityError,
 )
 from src.kernel.llm.model_client.base import StreamEvent
+from src.kernel.llm.model_client.openai_client import OpenAIChatClient
 from src.kernel.llm.model_client.registry import ModelClientRegistry
-from src.kernel.llm.monitor import get_global_collector
+from src.kernel.llm.monitor import MetricsCollector
 from src.kernel.llm.payload import (
     Image,
     LLMPayload,
@@ -48,13 +50,10 @@ class MockChatClient:
     def __init__(
         self,
         responses: list[Any] | None = None,
-        *,
-        usage_payload: dict[str, Any] | None = None,
     ) -> None:
         """Initialize with predefined responses."""
         self.responses = responses or []
         self.call_count = 0
-        self.usage_payload = usage_payload
 
     async def create(
         self,
@@ -86,11 +85,6 @@ class MockChatClient:
             return None, None, stream_gen()
         else:
             return "Success response!", None, None
-
-    def pop_last_usage(self) -> dict[str, Any] | None:
-        usage = self.usage_payload
-        self.usage_payload = None
-        return usage
 
 
 # ============================================================================
@@ -241,40 +235,180 @@ class TestLLMRequest:
         )
         assert len(request.payloads) == 3
 
-    async def test_send_records_provider_cache_usage_metrics(
+    @pytest.mark.parametrize("stream,force_stream", [(False, False), (True, False), (False, True)])
+    async def test_concurrent_openai_usage_stays_with_the_response(
         self,
         mock_model_set: list[dict[str, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+        stream: bool,
+        force_stream: bool,
     ) -> None:
-        """send 成功时应记录 provider usage（含缓存 token 字段）。"""
-        collector = get_global_collector()
-        collector.clear()
+        """An overlapping response without usage does not take another response's counts."""
+        collector = MetricsCollector()
+        attempts = []
+        monkeypatch.setattr("src.kernel.llm.request.get_global_collector", lambda: collector)
+        monkeypatch.setattr("src.kernel.llm.request.record_trajectory", lambda event, **_: attempts.append(event))
+        both_started = asyncio.Event()
+        started = 0
 
-        client = MockChatClient(
-            responses=[("ok", [], None)],
-            usage_payload={
+        async def create(**params):
+            nonlocal started
+            started += 1
+            if started == 2:
+                both_started.set()
+            await both_started.wait()
+            content = params["messages"][0]["content"]
+            usage = None if content == "without-usage" else {
                 "prompt_tokens": 120,
                 "completion_tokens": 30,
                 "total_tokens": 150,
-                "cache_read_input_tokens": 90,
-                "cache_creation_input_tokens": 10,
-            },
-        )
-        request = LLMRequest(
-            mock_model_set,
-            "usage_metrics",
-            clients=ModelClientRegistry(openai=client),
-        )
-        request.add_payload(LLMPayload(ROLE.USER, Text("hello")))
+                "prompt_tokens_details": {"cached_tokens": 90, "cache_creation_input_tokens": 10},
+                "unknown_private_field": "omitted",
+            }
+            if not params["stream"]:
+                message = SimpleNamespace(content=content, tool_calls=None)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=message)],
+                    usage=usage,
+                    _request_id=f"req_{content}",
+                )
 
-        await request.send(stream=False)
+            async def chunks():
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])
+                if usage is not None:
+                    yield SimpleNamespace(choices=[], usage={"prompt_tokens": 12})
+                    yield SimpleNamespace(choices=[], usage=usage)
 
-        history = collector.get_recent_history(1)
-        assert len(history) == 1
-        metrics = history[0]
-        assert metrics.tokens_in == 120
-        assert metrics.tokens_out == 30
-        assert metrics.extra.get("cache_read_input_tokens") == 90
-        assert metrics.extra.get("cache_creation_input_tokens") == 10
+            class Stream:
+                response = SimpleNamespace(headers={
+                    "x-request-id": f"req_{content}",
+                    "authorization": "omitted",
+                })
+
+                def __aiter__(self):
+                    return chunks()
+
+            return Stream()
+
+        client = OpenAIChatClient()
+        sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        monkeypatch.setattr(client, "_get_client", lambda *_, **__: sdk)
+        models = [{**mock_model_set[0], "force_stream_mode": force_stream}]
+
+        def make_request(name):
+            request = LLMRequest(models, name, clients=ModelClientRegistry(openai=client))
+            return request.add_payload(LLMPayload(ROLE.USER, Text(name)))
+
+        a, b = await asyncio.gather(
+            make_request("with-usage").send(stream=stream),
+            make_request("without-usage").send(stream=stream),
+        )
+        if stream:
+            assert collector.get_recent_history() == []
+            assert attempts == []
+
+        async def collect(response, iterate=False):
+            if iterate:
+                return "".join([chunk async for chunk in response])
+            return await response
+
+        assert await asyncio.gather(collect(a, stream), collect(b)) == [
+            "with-usage", "without-usage",
+        ]
+        history = {item.request_name: item for item in collector.get_recent_history()}
+        assert len(collector.get_recent_history()) == len(attempts) == 2
+        assert history["with-usage"].tokens_in == 120
+        assert history["with-usage"].tokens_out == 30
+        assert history["with-usage"].extra["cache_read_input_tokens"] == 90
+        assert history["with-usage"].extra["cache_creation_input_tokens"] == 10
+        assert history["without-usage"].tokens_in is None
+        assert history["without-usage"].extra == {}
+        by_name = {attempt["request_name"]: attempt for attempt in attempts}
+        with_usage = by_name["with-usage"]
+        assert with_usage["usage"] == {
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "total_tokens": 150,
+            "cache_read_input_tokens": 90,
+            "cache_creation_input_tokens": 10,
+        }
+        assert with_usage["metadata"]["provider_usage_reported"] == {
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "total_tokens": 150,
+            "prompt_tokens_details": {"cached_tokens": 90, "cache_creation_input_tokens": 10},
+        }
+        assert with_usage["metadata"]["inspector_request_id"] == a.request_record_id
+        assert with_usage["metadata"]["provider_request_id"] == "req_with-usage"
+        without_usage = by_name["without-usage"]
+        assert without_usage["usage"] == {}
+        assert "provider_usage_reported" not in without_usage["metadata"]
+        assert without_usage["metadata"]["provider_request_id"] == "req_without-usage"
+
+
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_stream_usage_records_only_its_own_failed_attempt(
+        self,
+        mock_model_set: list[dict[str, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+        cancel: bool,
+    ) -> None:
+        collector = MetricsCollector()
+        attempts = []
+        monkeypatch.setattr("src.kernel.llm.request.get_global_collector", lambda: collector)
+        monkeypatch.setattr("src.kernel.llm.request.record_trajectory", lambda event, **_: attempts.append(event))
+        waiting = asyncio.Event()
+        closed = asyncio.Event()
+
+        class Stream:
+            response = SimpleNamespace(headers={"x-request-id": "invalid\nrequest-id"})
+
+            async def __aiter__(self):
+                yield SimpleNamespace(choices=[], usage={"prompt_tokens": 77})
+                if cancel:
+                    waiting.set()
+                    await asyncio.Future()
+                raise RuntimeError("provider stream interrupted")
+
+            async def aclose(self):
+                closed.set()
+
+        async def create(**_):
+            return Stream()
+
+        client = OpenAIChatClient()
+        sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        monkeypatch.setattr(client, "_get_client", lambda *_, **__: sdk)
+        request = LLMRequest(mock_model_set[:1], "interrupted", clients=ModelClientRegistry(openai=client))
+        response = await request.add_payload(LLMPayload(ROLE.USER, Text("fixture"))).send(stream=True)
+        assert collector.get_recent_history() == []
+        assert attempts == []
+
+        async def consume():
+            await response
+
+        task = asyncio.create_task(consume())
+        if cancel:
+            await asyncio.wait_for(waiting.wait(), timeout=1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            error_type = "CancelledError"
+        else:
+            with pytest.raises(RuntimeError, match="provider stream interrupted"):
+                await task
+            error_type = "RuntimeError"
+        assert closed.is_set()
+        history = collector.get_recent_history()
+        assert len(history) == len(attempts) == 1
+        assert history[0].tokens_in == 77
+        assert history[0].error_type == error_type
+        assert history[0].success is False
+        if not cancel:
+            assert history[0].error == "provider stream interrupted"
+        assert attempts[0]["success"] is False
+        assert attempts[0]["usage"] == {"prompt_tokens": 77}
+        assert "provider_request_id" not in attempts[0]["metadata"]
 
 
 class TestValidateModelSet:

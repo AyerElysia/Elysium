@@ -43,6 +43,7 @@ from .media_capabilities import (
     normalize_media_capabilities,
 )
 from .model_client import ModelClientRegistry, get_default_model_client_registry
+from .model_client.base import ChatCreateResult, ProviderResponseMetadata
 from .monitor import RequestMetrics, RequestTimer, get_global_collector
 from .payload import (
     Content,
@@ -661,7 +662,7 @@ class LLMRequest:
             latency_s: float,
             success: bool,
             response: Any = None,
-            usage: dict[str, Any] | None = None,
+            provider_metadata: ProviderResponseMetadata | None = None,
             error: BaseException | None = None,
             response_obj: LLMResponse | None = None,
         ) -> None:
@@ -689,7 +690,7 @@ class LLMRequest:
                     else sanitize_text_only(response)
                 ),
                 "tool_results": _serialize_tool_results(trimmed),
-                "usage": usage or {},
+                "usage": provider_metadata.usage if provider_metadata is not None else {},
                 "latency_s": latency_s,
                 "success": success,
                 "error": str(error) if error is not None else None,
@@ -713,10 +714,18 @@ class LLMRequest:
                     "tool_result_refs": _tool_result_references(trimmed),
                 },
             }
-            if response_obj is not None and response_obj.call_list:
-                event["metadata"]["call_ids"] = [
-                    sanitize_text_only(item.id) for item in response_obj.call_list
-                ]
+            if provider_metadata is not None:
+                if provider_metadata.reported_usage:
+                    event["metadata"]["provider_usage_reported"] = provider_metadata.reported_usage
+                if provider_metadata.request_id is not None:
+                    event["metadata"]["provider_request_id"] = provider_metadata.request_id
+            if response_obj is not None:
+                if response_obj.request_record_id is not None:
+                    event["metadata"]["inspector_request_id"] = response_obj.request_record_id
+                if response_obj.call_list:
+                    event["metadata"]["call_ids"] = [
+                        sanitize_text_only(item.id) for item in response_obj.call_list
+                    ]
             record_trajectory(
                 event,
                 base_path=trajectory_base_path,
@@ -827,6 +836,7 @@ class LLMRequest:
 
             # 开始计时
             timer = RequestTimer()
+            provider_metadata: ProviderResponseMetadata | None = None
 
             try:
                 with timer:
@@ -842,38 +852,20 @@ class LLMRequest:
                         model_set=model,
                         stream=effective_stream,
                     )
-
                     if create_timeout is not None:
-                        (
-                            message,
-                            tool_calls,
-                            stream_iter,
-                            reasoning_content,
-                            request_record_id,
-                        ) = _normalize_client_create_result(
-                            await asyncio.wait_for(
-                                create_awaitable,
-                                timeout=create_timeout,
-                            )
-                        )
+                        result = await asyncio.wait_for(create_awaitable, timeout=create_timeout)
                     else:
-                        (
-                            message,
-                            tool_calls,
-                            stream_iter,
-                            reasoning_content,
-                            request_record_id,
-                        ) = _normalize_client_create_result(await create_awaitable)
+                        result = await create_awaitable
+                    if isinstance(result, ChatCreateResult):
+                        provider_metadata = result.provider_metadata
 
-                provider_usage: dict[str, Any] = {}
-                pop_last_usage = getattr(client, "pop_last_usage", None)
-                if callable(pop_last_usage):
-                    try:
-                        raw_usage = pop_last_usage()
-                        if isinstance(raw_usage, dict):
-                            provider_usage = dict(raw_usage)
-                    except Exception:
-                        provider_usage = {}
+                    (
+                        message,
+                        tool_calls,
+                        stream_iter,
+                        reasoning_content,
+                        request_record_id,
+                    ) = _normalize_client_create_result(result)
 
                 reasoning_text, reasoning_parts = _split_reasoning_result(
                     reasoning_content
@@ -927,36 +919,6 @@ class LLMRequest:
                         await resp.precollect_stream_for_non_stream()
                 resp.attach_to_inspector()
 
-                # 记录成功指标
-                if self.enable_metrics:
-                    tokens_in = provider_usage.get("prompt_tokens")
-                    tokens_out = provider_usage.get("completion_tokens")
-                    metrics_extra: dict[str, Any] = {}
-                    if provider_usage:
-                        metrics_extra["provider_usage"] = provider_usage
-                        if "cache_read_input_tokens" in provider_usage:
-                            metrics_extra["cache_read_input_tokens"] = provider_usage[
-                                "cache_read_input_tokens"
-                            ]
-                        if "cache_creation_input_tokens" in provider_usage:
-                            metrics_extra["cache_creation_input_tokens"] = (
-                                provider_usage["cache_creation_input_tokens"]
-                            )
-
-                    metrics = RequestMetrics(
-                        model_name=model_identifier,
-                        request_name=self.request_name,
-                        latency=timer.elapsed,
-                        tokens_in=tokens_in if isinstance(tokens_in, int) else None,
-                        tokens_out=tokens_out if isinstance(tokens_out, int) else None,
-                        success=True,
-                        stream=stream,
-                        retry_count=retry_count,
-                        model_index=step.meta.get("model_index", 0) if step.meta else 0,
-                        extra=metrics_extra,
-                    )
-                    get_global_collector().record_request(metrics)
-
                 def _record_success(
                     response_obj: LLMResponse,
                     stream_error: BaseException | None = None,
@@ -967,7 +929,10 @@ class LLMRequest:
                     _model: dict[str, Any] = model,
                     _step_meta: dict[str, Any] | None = step.meta,
                     _trimmed: list[LLMPayload] = list(trimmed_payloads),  # noqa: B006 - freeze closure snapshot
-                    _usage: dict[str, Any] = dict(provider_usage),  # noqa: B006 - freeze closure snapshot
+                    _provider_metadata: ProviderResponseMetadata | None = provider_metadata,
+                    _model_identifier: str = model_identifier,
+                    _retry_count: int = retry_count,
+                    _metric_latency: float = timer.elapsed,
                     _state: dict[str, Any] = attempt_state,
                     _started: float = attempt_started,
                 ) -> None:
@@ -988,10 +953,38 @@ class LLMRequest:
                         trimmed=_trimmed,
                         latency_s=time.perf_counter() - _started,
                         success=stream_error is None,
-                        usage=_usage,
+                        provider_metadata=_provider_metadata,
                         error=stream_error,
                         response_obj=response_obj,
                     )
+                    if self.enable_metrics:
+                        usage = _provider_metadata.usage if _provider_metadata is not None else {}
+                        extra: dict[str, Any] = {"provider_usage": usage} if usage else {}
+                        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+                            if key in usage:
+                                extra[key] = usage[key]
+                        get_global_collector().record_request(
+                            RequestMetrics(
+                                model_name=_model_identifier,
+                                request_name=self.request_name,
+                                latency=_metric_latency,
+                                tokens_in=usage.get("prompt_tokens"),
+                                tokens_out=usage.get("completion_tokens"),
+                                success=stream_error is None,
+                                error=(
+                                    sanitize_text_only(str(stream_error))
+                                    if stream_error is not None else None
+                                ),
+                                error_type=(
+                                    type(stream_error).__name__
+                                    if stream_error is not None else None
+                                ),
+                                stream=stream,
+                                retry_count=_retry_count,
+                                model_index=(_step_meta or {}).get("model_index", 0),
+                                extra=extra,
+                            )
+                        )
 
                 if resp._stream is None:
                     # Non-stream (or pre-collected) responses are already complete here.
@@ -1114,6 +1107,7 @@ class LLMRequest:
                         trimmed=list(trimmed_payloads),
                         latency_s=time.perf_counter() - attempt_started,
                         success=False,
+                        provider_metadata=provider_metadata,
                         error=classified_error,
                     )
                 previous_attempt_id = attempt_id

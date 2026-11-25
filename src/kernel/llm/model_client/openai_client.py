@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import threading
 from types import SimpleNamespace
 from typing import Any, AsyncIterator
@@ -31,7 +32,7 @@ from ..exceptions import (
 from ..payload import Audio, File, Image, LLMPayload, ReasoningText, Text, ToolCall, ToolResult, Video
 from ..roles import ROLE
 from ..token_counter import count_payload_tokens
-from .base import StreamEvent
+from .base import ChatCreateResult, ProviderResponseMetadata, StreamEvent
 
 logger = get_logger("kernel.llm.openai_client", display="OpenAI客户端")
 
@@ -624,7 +625,7 @@ def _as_int_or_none(value: Any) -> int | None:
     return None
 
 
-def _extract_usage_payload(resp: Any) -> dict[str, Any] | None:
+def _extract_usage_payload(resp: Any) -> dict[str, int] | None:
     """从 provider 响应对象中提取 usage/caching 指标。"""
     usage = getattr(resp, "usage", None)
     if usage is None:
@@ -658,7 +659,7 @@ def _extract_usage_payload(resp: Any) -> dict[str, Any] | None:
             _usage_get_field(prompt_details, "cached_tokens")
         )
 
-    data: dict[str, Any] = {}
+    data: dict[str, int] = {}
     if prompt_tokens is not None:
         data["prompt_tokens"] = prompt_tokens
     if completion_tokens is not None:
@@ -671,6 +672,60 @@ def _extract_usage_payload(resp: Any) -> dict[str, Any] | None:
         data["cache_creation_input_tokens"] = cache_creation_input_tokens
 
     return data or None
+
+
+_USAGE_FIELDS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "prompt_cache_hit_tokens",
+    "prompt_cache_miss_tokens",
+)
+_USAGE_DETAIL_FIELDS = (
+    "cached_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "reasoning_tokens",
+    "audio_tokens",
+    "accepted_prediction_tokens",
+    "rejected_prediction_tokens",
+)
+
+
+def _reported_usage_fields(source: Any, fields: tuple[str, ...]) -> dict[str, int]:
+    return {
+        key: value
+        for key in fields
+        if type(value := _usage_get_field(source, key)) is int
+    }
+
+
+def _capture_response_metadata(metadata: ProviderResponseMetadata, response: Any) -> None:
+    usage = getattr(response, "usage", None)
+    if usage is not None:
+        reported: dict[str, int | dict[str, int]] = dict(
+            _reported_usage_fields(usage, _USAGE_FIELDS)
+        )
+        for key in ("prompt_tokens_details", "completion_tokens_details"):
+            details = _reported_usage_fields(_usage_get_field(usage, key), _USAGE_DETAIL_FIELDS)
+            if details:
+                reported[key] = details
+        normalized = _extract_usage_payload(response)
+        if normalized or reported:
+            metadata.usage = normalized or {}
+            metadata.reported_usage = reported
+
+    if metadata.request_id is None:
+        request_id = getattr(response, "_request_id", None)
+        if not isinstance(request_id, str):
+            transport = getattr(response, "response", response)
+            headers = getattr(transport, "headers", None)
+            get_header = getattr(headers, "get", None)
+            request_id = get_header("x-request-id") if callable(get_header) else None
+        if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
+            metadata.request_id = request_id
 
 
 _MAX_MALFORMED_COMPLETION_CHARS = 500
@@ -947,19 +1002,6 @@ class OpenAIChatClient:
         self._lock = threading.Lock()
         self._clients: dict[_ClientCacheKey, Any] = {}
         self._platform_info: Any = None
-        self._last_usage: dict[str, Any] | None = None
-
-    def _set_last_usage(self, usage: dict[str, Any] | None) -> None:
-        """写入最近一次请求 usage（供上层指标采集）。"""
-        with self._lock:
-            self._last_usage = dict(usage) if isinstance(usage, dict) else None
-
-    def pop_last_usage(self) -> dict[str, Any] | None:
-        """弹出并清空最近一次请求 usage。"""
-        with self._lock:
-            usage = self._last_usage
-            self._last_usage = None
-            return dict(usage) if isinstance(usage, dict) else None
 
     async def aclose(self) -> None:
         """关闭并清空所有按事件循环缓存的 SDK 客户端。"""
@@ -1177,35 +1219,17 @@ class OpenAIChatClient:
         request_name: str,
         model_set: Any,
         stream: bool,
-    ) -> tuple[str | None, list[dict[str, Any]] | None, AsyncIterator[StreamEvent] | None, str | None, int | None]:
-        """发起一次聊天请求。
+    ) -> ChatCreateResult:
+        """Return the five-element chat tuple and its provider metadata.
 
-        Args:
-            model_name: 模型名称（如 ``gpt-4o``）。
-            payloads: 消息负载列表。
-            tools: 工具定义列表（保持协议兼容，实际通过 payloads 中 ROLE.TOOL 传入）。
-            request_name: 请求名称，用于追踪，此处不使用。
-            model_set: 单个模型配置 dict。
-            stream: 是否开启流式输出。
-
-        Returns:
-            五元组 ``(message, tool_calls, stream_iter, reasoning_content, request_record_id)``：
-
-            - 非流时：``(完整文本, 工具调用列表, None, 推理内容, 记录 ID)``
-            - 流式时：``(None, None, AsyncIterator[StreamEvent], None, 记录 ID)``
-
-        Raises:
-            TypeError: model_set 不是 dict 时抛出。
-            ValueError: api_key 为空或 extra_params 非 dict 时抛出。
-            LLMAPIError: 网关返回非 ChatCompletion 正文时抛出。
-            LLMContentFilterError: 模型返回空 choices 时抛出。
+        For a streamed result, usage is available after the caller drains
+        that result's iterator.
         """
         del tools  # 通过 payloads 中 ROLE.TOOL 传入，此参数保持协议兼容
 
         if not isinstance(model_set, dict):
             raise TypeError("OpenAIChatClient 期望 model_set 为单个模型配置 dict")
 
-        self._set_last_usage(None)
         api_key, base_url, timeout, trust_env, force_ipv4, extra_params = (
             self._extract_model_params(model_set)
         )
@@ -1296,6 +1320,7 @@ class OpenAIChatClient:
             request_name=request_name,
         )
 
+        metadata = ProviderResponseMetadata()
         if not stream:
             message_content, tool_calls, stream_iter, reasoning_content = await self._create_non_stream(
                 client=client,
@@ -1308,25 +1333,17 @@ class OpenAIChatClient:
                 trust_env=trust_env,
                 force_ipv4=force_ipv4,
                 model_name=model_name,
+                metadata=metadata,
             )
-            return (
-                message_content,
-                tool_calls,
-                stream_iter,
-                reasoning_content,
-                request_record_id,
+        else:
+            message_content, tool_calls, stream_iter, reasoning_content = await self._create_stream(
+                client=client,
+                params=params,
+                metadata=metadata,
             )
-
-        message_content, tool_calls, stream_iter, reasoning_content = await self._create_stream(
-            client=client,
-            params=params,
-        )
-        return (
-            message_content,
-            tool_calls,
-            stream_iter,
-            reasoning_content,
-            request_record_id,
+        return ChatCreateResult(
+            (message_content, tool_calls, stream_iter, reasoning_content, request_record_id),
+            metadata,
         )
 
     async def _create_non_stream(
@@ -1342,6 +1359,7 @@ class OpenAIChatClient:
         trust_env: bool,
         force_ipv4: bool,
         model_name: str,
+        metadata: ProviderResponseMetadata,
     ) -> tuple[str | None, list[dict[str, Any]] | None, None, str | None]:
         """执行非流式聊天请求并返回解析结果。"""
         params = dict(params)
@@ -1370,7 +1388,7 @@ class OpenAIChatClient:
             raise
 
         resp = _require_chat_completion(resp, model_name=model_name)
-        self._set_last_usage(_extract_usage_payload(resp))
+        _capture_response_metadata(metadata, resp)
         if not resp.choices:
             raise LLMContentFilterError(
                 f"模型返回空响应（可能触发了安全过滤器）。Response: {resp}",
@@ -1394,6 +1412,7 @@ class OpenAIChatClient:
         *,
         client: Any,
         params: dict[str, Any],
+        metadata: ProviderResponseMetadata,
     ) -> tuple[None, None, AsyncIterator[StreamEvent], None]:
         """执行流式聊天请求并返回事件迭代器。"""
         stream_resp = await client.chat.completions.create(**params, stream=True)
@@ -1403,6 +1422,7 @@ class OpenAIChatClient:
             raise _malformed_chat_completion_error(
                 stream_resp, model_name=str(params.get("model") or "")
             )
+        _capture_response_metadata(metadata, stream_resp)
 
         async def iter_events() -> AsyncIterator[StreamEvent]:
             """逐块迭代流式响应，产出 StreamEvent。
@@ -1414,6 +1434,7 @@ class OpenAIChatClient:
 
             try:
                 async for chunk in stream_resp:
+                    _capture_response_metadata(metadata, chunk)
                     if not hasattr(chunk, "choices") or not chunk.choices:
                         continue
                     choice = chunk.choices[0]
@@ -1462,15 +1483,10 @@ class OpenAIChatClient:
                         )
             finally:
                 close = getattr(stream_resp, "aclose", None)
+                if not callable(close):
+                    close = getattr(stream_resp, "close", None)
                 if callable(close):
                     maybe_awaitable = close()
-                    if inspect.isawaitable(maybe_awaitable):
-                        await maybe_awaitable
-                    return
-
-                close_sync = getattr(stream_resp, "close", None)
-                if callable(close_sync):
-                    maybe_awaitable = close_sync()
                     if inspect.isawaitable(maybe_awaitable):
                         await maybe_awaitable
 

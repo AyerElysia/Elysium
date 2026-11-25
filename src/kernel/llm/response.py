@@ -243,6 +243,9 @@ class LLMResponse:
             async with asyncio.timeout(STREAM_TOTAL_TIMEOUT):
                 async for chunk in _consume_stream():
                     yield chunk
+        except (asyncio.CancelledError, GeneratorExit) as error:
+            self._notify_complete(error)
+            raise
         except asyncio.TimeoutError:
             from .exceptions import LLMTimeoutError
 
@@ -303,6 +306,9 @@ class LLMResponse:
                         tool_acc.apply(event)
 
             await asyncio.wait_for(_consume(), timeout=STREAM_TOTAL_TIMEOUT)
+        except asyncio.CancelledError as error:
+            self._notify_complete(error)
+            raise
         except asyncio.TimeoutError:
             from .exceptions import LLMTimeoutError
 

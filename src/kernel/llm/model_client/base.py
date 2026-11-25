@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Protocol
 
 from ..payload import LLMPayload, LLMUsable, ReasoningText
@@ -19,6 +19,37 @@ class StreamEvent:
     tool_args_delta: str | None = None
 
 
+@dataclass(slots=True)
+class ProviderResponseMetadata:
+    """Usage and request identity owned by one provider response."""
+
+    usage: dict[str, int] = field(default_factory=dict)
+    reported_usage: dict[str, int | dict[str, int]] = field(default_factory=dict)
+    request_id: str | None = None
+
+
+_ChatCreateValues = tuple[
+    str | None,
+    list[dict[str, Any]] | None,
+    AsyncIterator[StreamEvent] | None,
+    str | list[ReasoningText] | None,
+    int | None,
+]
+
+
+class ChatCreateResult(_ChatCreateValues):
+    """Existing chat tuple with optional request-owned provider metadata."""
+
+    provider_metadata: ProviderResponseMetadata
+
+    def __new__(
+        cls, values: _ChatCreateValues, provider_metadata: ProviderResponseMetadata
+    ) -> ChatCreateResult:
+        result = super().__new__(cls, values)
+        result.provider_metadata = provider_metadata
+        return result
+
+
 class ChatModelClient(Protocol):
     async def create(
         self,
@@ -29,13 +60,7 @@ class ChatModelClient(Protocol):
         request_name: str,
         model_set: Any,
         stream: bool,
-    ) -> tuple[
-        str | None,
-        list[dict[str, Any]] | None,
-        AsyncIterator[StreamEvent] | None,
-        str | list[ReasoningText] | None,
-        int | None,
-    ]:
+    ) -> _ChatCreateValues:
         """发起一次聊天请求。
 
         返回五元组：
