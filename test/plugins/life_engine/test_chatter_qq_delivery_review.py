@@ -21,7 +21,7 @@ from src.kernel.llm import LLMPayload, ROLE, Text, ToolCall, ToolResult
 _AUDIENCE = "person:review-fixture"
 _SOURCE = "qq-origin"
 _QUERY = "tool-nucleus_proactive_query"
-_COMMAND = "tool-nucleus_proactive_command"
+_SEND_TO = "action-life_send_to"
 _SEND = "action-life_send_text"
 
 
@@ -115,7 +115,7 @@ def _speech(call_id):
 
 
 @pytest.mark.parametrize(("status", "prose"), [
-    ("delivery_unknown", "可能已送达"),
+    ("delivery_unknown", "按未送达处理"),
     ("delivery_failed", "发送动作报告失败"),
 ])
 async def test_proactive_qq_review_status_and_one_authorized_query_continuation(driver, status, prose):
@@ -135,8 +135,10 @@ async def test_proactive_qq_review_status_and_one_authorized_query_continuation(
     assert driver.runtime.qq_delivery_review.queried
 
     def outreach(id_, surface, audience=_AUDIENCE):
-        return ToolCall(id_, _COMMAND, {
-            "action": "outreach.begin", "audience_ref": audience, "surface_ref": surface,
+        return ToolCall(id_, _SEND_TO, {
+            "audience_ref": audience, "surface_ref": surface,
+            "statement": "换用同一对象的其他已登记会话。",
+            "content": "想跟你说一声。",
         })
 
     driver.outputs["chosen"] = ToolCallExecutionResult(True, True)

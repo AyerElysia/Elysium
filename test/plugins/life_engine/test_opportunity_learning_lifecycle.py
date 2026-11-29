@@ -234,11 +234,6 @@ async def test_opportunity_managed_scheduler_never_runs_automatic_semantic_work(
 
     await scheduler.on_interaction_end(interaction_text="automatic")
     await scheduler.on_thought_closed(thought_summary="automatic")
-    await scheduler.on_attention_thread_closed(
-        public_statement="automatic",
-        source_event_ids=["event:1"],
-        actor_consciousness_instance_id="chat_global",
-    )
     await scheduler.on_heartbeat()
     await asyncio.wait_for(scheduler.run(asyncio.Event()), timeout=0.1)
 

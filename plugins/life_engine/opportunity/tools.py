@@ -14,6 +14,8 @@ from typing import Annotated, Any, ClassVar, Literal, get_args
 
 from src.app.plugin_system.base import BaseTool
 
+from .catalog import CapabilityNotFoundError
+
 OpportunityQueryResource = Literal[
     "protocol",
     "operation_schema",
@@ -203,7 +205,6 @@ class LifeEngineOpportunityQueryTool(BaseTool):
         limit: Annotated[int, "本页最多记录数"] = 20,
         revision: Annotated[int, "读取 workflow 的精确 revision"] = 0,
         operation: Annotated[str, "operation_schema 中的真实 operation 名称"] = "",
-        action: Annotated[str, "可选 Learning 内层 action 的参数 schema"] = "",
         family: Annotated[
             str, "历史账本 provider/workflow/registration"
         ] = "registration",
@@ -221,12 +222,12 @@ class LifeEngineOpportunityQueryTool(BaseTool):
                 limit=max(1, min(100, int(limit))),
                 revision=int(revision),
                 operation=str(operation),
-                action=str(action),
                 family=family,
                 actor_consciousness_instance_id=actor,
             )
             return True, result
         except (
+            CapabilityNotFoundError,
             KeyError,
             OSError,
             PermissionError,
@@ -276,6 +277,7 @@ class LifeEngineOpportunityCommandTool(BaseTool):
             )
             return True, result
         except (
+            CapabilityNotFoundError,
             KeyError,
             OSError,
             PermissionError,
@@ -322,6 +324,7 @@ class LifeEngineCapabilityCallTool(BaseTool):
                 raise RuntimeError("CapabilityResultContractInvalid")
             return result["success"], result.get("value")
         except (
+            CapabilityNotFoundError,
             KeyError,
             OSError,
             PermissionError,

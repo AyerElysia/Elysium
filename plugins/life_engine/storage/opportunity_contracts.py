@@ -993,17 +993,24 @@ class OpportunityAuthorityPort(Protocol):
 @runtime_checkable
 class OpportunitySchedulerPort(Protocol):
     async def materialize_due(
-        self, *, limit: int = 100
+        self,
+        *,
+        limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityOccurrence, ...]: ...
 
     async def pending_publications(
-        self, *, limit: int = 100
+        self,
+        *,
+        limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityPublication, ...]: ...
 
     async def awaiting_delivery(
         self,
         *,
         limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityPublication, ...]: ...
 
     async def mark_published(
@@ -1037,6 +1044,7 @@ class OpportunityDeliveryPort(Protocol):
         self,
         *,
         limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityPublication, ...]: ...
 
     async def commit_exact(

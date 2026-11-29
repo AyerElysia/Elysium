@@ -314,9 +314,6 @@ async def test_followup_retry_then_repeated_protocol_failure_stops_third_turn(
     async def _system_prompt() -> str:
         return "system"
 
-    async def _sections() -> dict[str, str]:
-        return {}
-
     async def _no_maintenance() -> None:
         return None
 
@@ -336,7 +333,6 @@ async def test_followup_retry_then_repeated_protocol_failure_stops_third_turn(
         lambda **fields: audit_rows.append(fields),
     )
     monkeypatch.setattr(service, "_build_heartbeat_system_prompt", _system_prompt)
-    monkeypatch.setattr(service, "_render_heartbeat_sections", _sections)
     monkeypatch.setattr(service, "_run_learning_heartbeat_maintenance", _no_maintenance)
     monkeypatch.setattr(service, "_get_nucleus_tools", lambda: [FailingReadTool])
     monkeypatch.setattr(service, "record_tool_call", _record)

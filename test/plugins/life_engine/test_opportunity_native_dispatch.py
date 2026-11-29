@@ -11,7 +11,6 @@ from typing import Any
 
 import pytest
 
-from plugins.life_engine.learning.learn_tool import NucleusLearnTool
 from plugins.life_engine.opportunity import tools as opportunity_tools
 from plugins.life_engine.opportunity.catalog import CapabilityCatalog
 from plugins.life_engine.opportunity.execution_context import (
@@ -27,7 +26,6 @@ from plugins.life_engine.opportunity.native_dispatch import (
 )
 from plugins.life_engine.opportunity.registry import CapabilityInvocation
 from plugins.life_engine.opportunity.runtime import OpportunityCaller
-from plugins.life_engine.proactive.tools import LifeEngineProactiveCommandTool
 from plugins.life_engine.tools.file_tools import LifeEngineReadFileTool
 from plugins.life_engine.tools.web_tools import LifeEngineWebSearchTool
 
@@ -207,11 +205,12 @@ async def test_manifest_cannot_expand_existing_chatter_permission(
 ) -> None:
     caller = _caller(monkeypatch, heartbeat=False)
     dispatch = NativeCapabilityDispatch(opportunity_runtime=lambda: _RuntimeFacade())
+    monkeypatch.setattr(LifeEngineReadFileTool, "chatter_allow", ["life_engine_internal"])
     executor, invocation = _invocation(
         _catalog(),
-        "life.learning",
-        "nucleus_learn",
-        {"action": "help"},
+        "life.file_care",
+        "nucleus_read_file",
+        {"path": "notes.md"},
         caller,
     )
 
@@ -227,27 +226,25 @@ async def test_heartbeat_can_call_heartbeat_tool_and_domain_failure_is_preserved
 
     async def execute(
         self: Any,
-        action: str,
-        arguments: dict[str, Any] | None = None,
-        **extra: object,
+        path: str,
     ) -> tuple[bool, str]:
-        del self, arguments, extra
-        return False, f"domain rejected {action}"
+        del self
+        return False, f"domain rejected {path}"
 
-    monkeypatch.setattr(NucleusLearnTool, "execute", execute)
+    monkeypatch.setattr(LifeEngineReadFileTool, "execute", execute)
     dispatch = NativeCapabilityDispatch(opportunity_runtime=lambda: _RuntimeFacade())
     executor, invocation = _invocation(
         _catalog(),
-        "life.learning",
-        "nucleus_learn",
-        {"action": "help"},
+        "life.file_care",
+        "nucleus_read_file",
+        {"path": "notes.md"},
         caller,
     )
 
     result = await dispatch(executor, invocation)
 
     assert result.success is False
-    assert result.value == "domain rejected help"
+    assert result.value == "domain rejected notes.md"
 
 
 @pytest.mark.asyncio
@@ -275,24 +272,6 @@ async def test_unknown_and_identity_arguments_are_explicitly_rejected(
         caller,
     )
     with pytest.raises(NativeCapabilityArgumentsInvalid, match="runtime identity"):
-        await dispatch(executor, invocation)
-
-
-@pytest.mark.asyncio
-async def test_learning_compatibility_layer_cannot_silently_drop_nested_arguments(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    caller = _caller(monkeypatch, heartbeat=True)
-    dispatch = NativeCapabilityDispatch(opportunity_runtime=lambda: _RuntimeFacade())
-    executor, invocation = _invocation(
-        _catalog(),
-        "life.learning",
-        "nucleus_learn",
-        {"action": "list_insights", "arguments": {"not_a_real_field": True}},
-        caller,
-    )
-
-    with pytest.raises(NativeCapabilityArgumentsInvalid, match="not_a_real_field"):
         await dispatch(executor, invocation)
 
 
@@ -341,7 +320,7 @@ async def test_skill_text_never_grants_an_undeclared_operation(
 
 
 @pytest.mark.asyncio
-async def test_manifest_cannot_expose_meta_tools_or_unsliced_proactive_commands(
+async def test_manifest_cannot_expose_meta_tools_or_retired_commands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     caller = _caller(monkeypatch, heartbeat=True)
@@ -360,140 +339,23 @@ async def test_manifest_cannot_expose_meta_tools_or_unsliced_proactive_commands(
             ),
         )
 
-    unsliced = replace(
+    retired = replace(
         base,
         capability_id="life.unreviewed_proactive",
         operations=("nucleus_proactive_command",),
     )
     with pytest.raises(
-        NativeCapabilityPermissionDenied, match="explicit capability slice"
+        NativeCapabilityPermissionDenied, match="fixed native"
     ):
         await dispatch(
-            NativeCapabilityExecutor(unsliced),
+            NativeCapabilityExecutor(retired),
             CapabilityInvocation(
-                capability_id=unsliced.capability_id,
+                capability_id=retired.capability_id,
                 operation_id="nucleus_proactive_command",
                 arguments={"action": "attention.open"},
                 caller_context=caller,
             ),
         )
-
-
-@pytest.mark.asyncio
-async def test_initiative_capability_cannot_reach_other_proactive_families(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    caller = _caller(monkeypatch, heartbeat=True)
-    dispatch = NativeCapabilityDispatch(opportunity_runtime=lambda: _RuntimeFacade())
-    catalog = _catalog()
-
-    executor, invocation = _invocation(
-        catalog,
-        "life.initiative_reencounter",
-        "nucleus_proactive_query",
-        {"resource": "attention"},
-        caller,
-    )
-    with pytest.raises(NativeCapabilityPermissionDenied, match="only query initiative"):
-        await dispatch(executor, invocation)
-
-    executor, invocation = _invocation(
-        catalog,
-        "life.initiative_reencounter",
-        "nucleus_proactive_command",
-        {"action": "outreach.begin"},
-        caller,
-    )
-    with pytest.raises(NativeCapabilityPermissionDenied, match="declared actions"):
-        await dispatch(executor, invocation)
-
-
-@pytest.mark.asyncio
-async def test_initiative_capability_executes_only_its_declared_action_slice(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    caller = _caller(monkeypatch, heartbeat=True)
-    captured: list[str] = []
-
-    async def execute(
-        self: Any,
-        action: str,
-    ) -> tuple[bool, dict[str, str]]:
-        del self
-        captured.append(action)
-        return True, {"action": action}
-
-    monkeypatch.setattr(LifeEngineProactiveCommandTool, "execute", execute)
-    dispatch = NativeCapabilityDispatch(opportunity_runtime=lambda: _RuntimeFacade())
-    executor, invocation = _invocation(
-        _catalog(),
-        "life.initiative_reencounter",
-        "nucleus_proactive_command",
-        {"action": "initiative.reencounter"},
-        caller,
-    )
-
-    result = await dispatch(executor, invocation)
-
-    assert result.success is True
-    assert captured == ["initiative.reencounter"]
-
-
-@pytest.mark.asyncio
-async def test_inner_return_write_is_heartbeat_only_and_query_is_family_scoped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    catalog = _catalog()
-    dispatch = NativeCapabilityDispatch(opportunity_runtime=lambda: _RuntimeFacade())
-    chatter = _caller(monkeypatch, heartbeat=False)
-    executor, invocation = _invocation(
-        catalog,
-        "life.inner_return",
-        "nucleus_proactive_command",
-        {"action": "inner.return"},
-        chatter,
-    )
-    with pytest.raises(NativeCapabilityPermissionDenied, match="heartbeat"):
-        await dispatch(executor, invocation)
-
-    heartbeat = _caller(monkeypatch, heartbeat=True)
-    executor, invocation = _invocation(
-        catalog,
-        "life.inner_return",
-        "nucleus_proactive_query",
-        {"resource": "reachability"},
-        heartbeat,
-    )
-    with pytest.raises(NativeCapabilityPermissionDenied, match="inner_dialogue"):
-        await dispatch(executor, invocation)
-
-
-@pytest.mark.asyncio
-async def test_inner_return_heartbeat_call_reuses_proactive_tool(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    caller = _caller(monkeypatch, heartbeat=True)
-    captured: list[str] = []
-
-    async def execute(self: Any, action: str) -> tuple[bool, dict[str, str]]:
-        del self
-        captured.append(action)
-        return True, {"returned": action}
-
-    monkeypatch.setattr(LifeEngineProactiveCommandTool, "execute", execute)
-    dispatch = NativeCapabilityDispatch(opportunity_runtime=lambda: _RuntimeFacade())
-    executor, invocation = _invocation(
-        _catalog(),
-        "life.inner_return",
-        "nucleus_proactive_command",
-        {"action": "inner.return"},
-        caller,
-    )
-
-    result = await dispatch(executor, invocation)
-
-    assert result.success is True
-    assert captured == ["inner.return"]
 
 
 @pytest.mark.asyncio
@@ -700,26 +562,14 @@ async def test_cancelled_native_tool_propagates_without_translation(
         await dispatch(executor, invocation)
 
 
-_NINE_CAPABILITY_MINIMAL_CALLS = (
-    ("life.epistemic_explore", "nucleus_grep_events", {}),
+_CAPABILITY_MINIMAL_CALLS = (
+    ("life.epistemic_explore", "recall_context", {}),
     ("life.file_care", "nucleus_list_files", {}),
-    (
-        "life.initiative_reencounter",
-        "nucleus_proactive_query",
-        {"resource": "initiative"},
-    ),
-    (
-        "life.inner_return",
-        "nucleus_proactive_query",
-        {"resource": "inner_dialogue"},
-    ),
-    ("life.learning", "nucleus_learn", {"action": "help"}),
     (
         "life.memory_review",
         "nucleus_memory_continuity_review",
         {"action": "status"},
     ),
-    ("life.narrative_review", "nucleus_write_narrative", {}),
     ("life.self_awaken", "opportunity.query", {"resource": "catalog"}),
     ("life.todo_reminder", "nucleus_todo", {}),
 )
@@ -740,7 +590,7 @@ def _assert_schema_accepts(schema: dict[str, Any], arguments: dict[str, Any]) ->
 
 @pytest.mark.parametrize(
     ("capability_id", "operation", "arguments"),
-    _NINE_CAPABILITY_MINIMAL_CALLS,
+    _CAPABILITY_MINIMAL_CALLS,
 )
 def test_every_packaged_system_discloses_a_strict_legal_call_shape(
     capability_id: str,
@@ -770,7 +620,7 @@ async def test_every_packaged_system_minimal_call_passes_native_admission(
     dispatch = NativeCapabilityDispatch(opportunity_runtime=lambda: facade)
     catalog = _catalog()
 
-    for capability_id, operation, arguments in _NINE_CAPABILITY_MINIMAL_CALLS:
+    for capability_id, operation, arguments in _CAPABILITY_MINIMAL_CALLS:
         if operation.startswith("opportunity."):
             executor, invocation = _invocation(
                 catalog, capability_id, operation, dict(arguments), caller
@@ -796,70 +646,10 @@ async def test_every_packaged_system_minimal_call_passes_native_admission(
         assert result.value == arguments
 
 
-def test_learning_schema_progressively_discloses_exact_inner_arguments() -> None:
-    listing = describe_operation_schema("life.learning", "nucleus_learn")
-    assert "list_insights" in listing["actions"]
-    assert (
-        listing["arguments_schema"]["properties"]["action"]["enum"]
-        == (listing["actions"])
-    )
-
-    detail = describe_operation_schema(
-        "life.learning",
-        "nucleus_learn",
-        action="nucleus_list_insights",
-    )
-
-    assert detail["action"] == "list_insights"
-    assert detail["inner_operation"] == "list_insights"
-    assert detail["arguments_schema"]["properties"]["action"]["const"] == (
-        "list_insights"
-    )
-    assert (
-        detail["arguments_schema"]["properties"]["arguments"]
-        == (detail["inner_arguments_schema"])
-    )
-    assert detail["inner_arguments_schema"]["additionalProperties"] is False
-
-    with pytest.raises(NativeCapabilityArgumentsInvalid, match="unknown learning"):
-        describe_operation_schema(
-            "life.learning", "nucleus_learn", action="invented_action"
-        )
-
-
-@pytest.mark.asyncio
-async def test_proactive_slice_rejects_parameters_the_domain_would_ignore(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    caller = _caller(monkeypatch, heartbeat=True)
-    dispatch = NativeCapabilityDispatch(opportunity_runtime=lambda: _RuntimeFacade())
-    catalog = _catalog()
-
-    executor, invocation = _invocation(
-        catalog,
-        "life.initiative_reencounter",
-        "nucleus_proactive_query",
-        {"resource": "initiative", "audience_ref": "ignored-before"},
-        caller,
-    )
-    with pytest.raises(NativeCapabilityArgumentsInvalid, match="audience_ref"):
-        await dispatch(executor, invocation)
-
-    executor, invocation = _invocation(
-        catalog,
-        "life.inner_return",
-        "nucleus_proactive_command",
-        {"action": "inner.return", "expected_revision": 7},
-        caller,
-    )
-    with pytest.raises(NativeCapabilityArgumentsInvalid, match="expected_revision"):
-        await dispatch(executor, invocation)
-
-
-def test_schema_disclosure_cannot_escape_fixed_capability_slices() -> None:
+def test_schema_disclosure_requires_fixed_capability_binding() -> None:
     with pytest.raises(NativeCapabilityPermissionDenied, match="belong only"):
         describe_operation_schema("life.file_care", "opportunity.query")
-    with pytest.raises(NativeCapabilityPermissionDenied, match="explicit capability"):
+    with pytest.raises(NativeCapabilityPermissionDenied, match="fixed native"):
         describe_operation_schema("life.file_care", "nucleus_proactive_command")
     with pytest.raises(NativeCapabilityPermissionDenied, match="fixed native"):
         describe_operation_schema("life.file_care", "nucleus_bash")

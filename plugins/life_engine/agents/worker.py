@@ -1,6 +1,6 @@
 """增强型 Worker：编排系统的任务执行单元。
 
-在现有 AgentRunner 的多轮工具调用循环基础上增加：
+执行多轮工具调用并管理任务预算：
 - 资源预算跟踪（token / 轮数 / 时间）与强制中断
 - 按 TaskKind 过滤工具集（research 只读，code 可写）
 - 结构化输出提取（尝试 JSON 解析，fallback 为纯文本）
@@ -44,21 +44,15 @@ _READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset({
     "recall_context",
     "nucleus_search_memory",
     "nucleus_relations",
-    "nucleus_memory_stats",
     "fetch_life_memory",
     "conversation_evidence",
     "nucleus_web_search",
     "nucleus_browser_fetch",
-    "nucleus_view_screen",
     "nucleus_proactive_query",
-    "nucleus_schedule",
-    "nucleus_list_schedules",
 })
 
 # 全局禁止——worker 绝不可用的工具（防递归、防对外通信）
 _FORBIDDEN_TOOL_NAMES: frozenset[str] = frozenset({
-    "nucleus_run_agent",
-    "life_run_agent",
     "life_dispatch_mission",
     "life_mission_status",
     "life_mission_cancel",

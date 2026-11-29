@@ -168,19 +168,16 @@ Life Event
 
 惊奇不是后台引擎替爱莉计算出的分数或状态。兼容名 `CuriosityEngine` 现在只生成有来源、可追溯的
 `epistemic_opportunity`：它是系统提出的开放问题候选，不代表爱莉正在好奇，也不表示候选重要、
-真实或应被处理。只有活跃意识实例亲自注意、追问、改写，或通过 canonical AttentionThread 把它
-留作未竟之问，才构成主体动作；未被她接住的候选不得作为人格后训练监督。完整契约见
+真实或应被处理。活跃意识实例亲自注意、追问、改写，或用在意点保留想继续关注的问题，才构成主体动作；未被她接住的候选不得作为人格后训练监督。完整契约见
 [`docs/architecture/内驱力系统.md`](../../docs/architecture/内驱力系统.md)。
 
 ### 主体主动性
 
-生产只有一个 `ProactiveAuthority` 和两个模型入口：`nucleus_proactive_query` / `nucleus_proactive_command`。`AttentionThread` 与 `InitiativeSeed` 是同一权威内的两种记录，不是两套主动系统。前者保存主体明确选择的持续关注，后者保存未来行动可能性；两者共享 actor gate、occurrence 防重、backend generation、健康和关闭链。
+回望、在意点、预约和计划为活跃意识实例提供机会。跨 Session 信息走 `nucleus_session_message`，旧关注和意向可以用 `nucleus_proactive_query` 只读查看。
 
-旧 `ThoughtStreamManager` 已删除，`streams.json` 只保留逐字节只读审计；旧 Attention/Initiative/Reachability/Outreach、Autonomy、`action-think`、延迟续话和 `nucleus_tell_dfc` 的模型工具实现类也已删除。`nucleus_tell_dfc` 不在滚动退役名单、心跳 TOOL.md 清洗名单或 agent 黑名单里留占位。派生 rolling context 会净化仍登记的历史旧调用，但不可变 trajectory 保持原样可追溯。生产链已从 `AutonomyIntent + target_stream_id + 周期调度` 迁移：活跃意识实例可以保存第一人称 InitiativeSeed，或只安排一次重新相遇。重新相遇只进入 Life Event，不等于必须行动。
+心跳可以通过内部邮件把联系建议交给主意识。主意识选择已授权的 `audience_ref` 与 `surface_ref`，用 `action-life_send_to` 提交明确的文本和联系来意。当前会话的回复走 `action-life_send_text`。实际投递结算依据与消息身份匹配的规范化平台回执，并由统一主动权威保存证据。完整契约见[主体主动性与外联](../../docs/architecture/主体主动性与外联.md)。
 
-真正外联时，当前意识分别选择 `audience_ref` 与 `surface_ref`。来源实例不绑定未来平台；跨平台同一人只接受显式 `canonical_person_key`，不使用昵称、内容或最近聊天推断。目标表达实例在真实上下文中重新决定表达或沉默，`life_send_text` 只发送到当前表面。`spoke` 不是由布尔成功或任意 64 位字符串推断：传输层必须先把规范化平台回执写入统一主动权威的不可变 delivery-proof 账本，再由同一 action/claim/message 的精确证明结算。主动 health 会从 Attention/Initiative 不可变事件重放 head，并检出缺失、孤立或篡改的投影。完整契约见 [`docs/architecture/主体主动性与外联.md`](../../docs/architecture/主体主动性与外联.md)。
-
-旧 `autonomy.py` 和旧快照只保留历史证据读取；启动不恢复调度，旧 mutation 不再写入，也不会自动迁移成主体决定。
+旧 `autonomy.py`、旧关注和定向发送的既有事件继续供审计读取，原始历史与主体文件按原记录保存。
 
 ### 叙事
 

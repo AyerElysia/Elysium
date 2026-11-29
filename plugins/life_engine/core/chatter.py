@@ -67,7 +67,7 @@ from ..initiative.reachability import (
     resolve_reachable_surface,
 )
 from ..service.personal_opportunities import CARE_EMERGENCE_KIND
-from ..inner_dialogue.protocol import INNER_RETURN_SENDER_ID
+from ..service.session_mailbox import SESSION_MAIL_CHATTER_STREAM_ID, SESSION_MAIL_KIND
 from ..service.activity_panel import (
     format_decision_panel,
     format_decision_tool_args,
@@ -80,50 +80,21 @@ from .chat_history import (
 )
 from .context_assembly import LifeChatterContextAssembler
 from .context_compaction import (
-    DEFAULT_MAX_GROUPS as _CONTEXT_COMPRESSION_MAX_GROUPS,
-)
-from .context_compaction import (
-    DEFAULT_MAX_PART_CHARS as _CONTEXT_COMPRESSION_MAX_PART_CHARS,
-)
-from .context_compaction import (
-    DEFAULT_SNAPSHOT_CHAR_BUDGET as _ROLLING_CONTEXT_SNAPSHOT_CHAR_BUDGET,
-)
-from .context_compaction import (
-    compact_payloads,
     is_summary_payload,
 )
 from .context_stewardship import (
     ARCHIVE_NAMESPACE,
     CHATTER_RUNTIME_KEY,
     DEFAULT_CHECKPOINT_MAX_BYTES,
-    DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES,
-    DEFAULT_PRESSURE_MAX_GROUPS,
     DEFAULT_PRESSURE_RATIO,
     ContextStewardshipError,
-    ContextStewardshipResult,
-    LiveContextWindow,
-    acknowledge_subject_checkpoint,
-    append_context_pressure_notice,
-    archive_target_for_runtime,
-    build_context_pressure_notice,
-    consume_subject_context_recovery_marker,
-    ensure_compression_required_appended,
-    get_pending_subject_checkpoint,
-    has_compression_required_payload,
-    install_subject_context_recovery_hook,
-    is_compression_required_part,
-    is_compression_required_payload,
-    is_context_stewardship_tool_name,
+    install_context_budget_guard,
     is_subject_window_overflow_error,
     isolate_model_checkpoint_output,
-    prepare_subject_checkpoint,
-    register_live_context,
-    reset_pending_subject_checkpoint,
-    reset_subject_context_recovery_marker,
-    reset_transient_context_pressure_notices,
+    managed_compaction_prefix_identity,
+    prepare_managed_context_compaction,
+    projected_context_pressure,
     strip_compression_maintenance_transport,
-    strip_context_pressure_notices,
-    unregister_live_context,
     verify_subject_checkpoint_archives,
     write_synced_context_file,
 )
@@ -168,6 +139,7 @@ def _expand_llm_tool_names(names: frozenset[str]) -> frozenset[str]:
 # ── 控制流常量 ────────────────────────────────────────────────
 _PASS_AND_WAIT = "action-life_pass_and_wait"
 _SEND_TEXT = "action-life_send_text"
+_SEND_TO = "action-life_send_to"
 _SEND_IMAGE = "action-life_send_image"
 _SEND_VOICE = "action-life_send_voice"
 _SEND_FILE = "action-life_send_file"
@@ -183,6 +155,8 @@ _RETIRED_PROACTIVE_ACTIONS = _expand_llm_tool_names(
             "nucleus_manage_initiative_seed",
             "nucleus_reachability",
             "nucleus_begin_outreach",
+            "nucleus_proactive_command",
+            "inner_dialogue",
             "nucleus_manage_thought_stream",
             "nucleus_manage_autonomy_intent",
             "nucleus_schedule_autonomy_intent",
@@ -193,7 +167,7 @@ _RETIRED_PROACTIVE_ACTIONS = _expand_llm_tool_names(
 )
 _INITIATIVE_OUTREACH_SENDER_ID = "life_engine_initiative"
 _INTERNAL_WAKE_SENDER_IDS = frozenset(
-    {INNER_RETURN_SENDER_ID, _INITIATIVE_OUTREACH_SENDER_ID}
+    {"life_engine_inner_return", _INITIATIVE_OUTREACH_SENDER_ID}
 )
 _PERSONAL_OPPORTUNITY_PREFIX = '<personal_opportunity id="'
 _QQ_DELIVERY_REVIEW_PREFIX = '<qq_delivery_review outcome="'
@@ -209,19 +183,11 @@ _NEW_MESSAGES_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _SUSPEND_TEXT = "__SUSPEND__"
-_SUBJECT_CHECKPOINT_RESUME_TEXT = (
-    "<subject_context_maintenance_completed>\n"
-    "主体亲自提交的连续性检查点已经安装。此帧只是技术续轮信号，不是新的用户消息；"
-    "请继续处理此前仍待完成的当前轮，并由你自己决定是否以及如何回应或行动。\n"
-    "</subject_context_maintenance_completed>"
-)
 _GLOBAL_RUNTIME_BUSY_RETRY_SECONDS = 1.0
 # Hard-window overflow must not Failure-spin the unread loop.  The recovery
 # hook is supposed to make the next send a bounded maintenance projection;
 # this wait is the safety net if send still cannot start.
-_SUBJECT_WINDOW_OVERFLOW_RETRY_SECONDS = 8.0
 # A maintenance attempt is bounded even when ordinary chat rounds are unlimited.
-_SUBJECT_MAINTENANCE_MAX_ROUNDS = 4
 # 挂起前未读背板的连续推进上限：超过后转交下一事件恢复，避免消息洪流
 # 时长期占用全局 runtime。达到上限后消息仍在未读队列，不会被丢弃。
 _UNREAD_BACKSTOP_MAX_CONTINUES = 5
@@ -415,7 +381,6 @@ class _WorkflowRuntime:
     tool_failure_counts: dict[str, int] = field(default_factory=dict)
     follow_up_rounds: int = 0
     consecutive_no_tool_rounds: int = 0
-    maintenance_rounds: int = 0
     pending_transient_context_text: str = ""
     seen_personal_opportunities: set[str] = field(default_factory=set)
     revisit_reply_followup: bool = False
@@ -460,8 +425,7 @@ class LifeSendTextAction(BaseAction):
         "content 中只能包含要发给用户的纯文本正文。"
         "严禁把 reason/thought/expected_reaction 等元信息写进 content。"
         "私聊场景下 reply_to 默认不要使用，除非确实需要引用某条历史消息来避免歧义。"
-        "本动作只在当前意识实例的物理表面发送；跨表面主动外联必须先由主体通过"
-        "nucleus_proactive_query 与 nucleus_proactive_command 显式选择对象和表面。"
+        "本动作在当前会话发送。向另一个已登记会话主动发送时，请使用 action-life_send_to。"
     )
 
     chatter_allow: list[str] = ["life_chatter"]
@@ -802,8 +766,7 @@ class LifeSendTextAction(BaseAction):
         normalized_target_key = str(target_key or "").strip()
         if normalized_target_key:
             return False, (
-                "target_key 已退役；请由主体先调用 nucleus_proactive_query，"
-                "再用 nucleus_proactive_command(action=outreach.begin) 明确选择对象与可达表面"
+                "target_key 已退役。请查询可达会话，再用 action-life_send_to 显式填写对象和会话引用。"
             )
 
         structured_context = {
@@ -889,6 +852,100 @@ class LifeSendTextAction(BaseAction):
             delivery_message_id=self._last_delivery_message_id,
             delivery_proof_status=self._last_delivery_proof_status,
         )
+
+
+class LifeSendToAction(BaseAction):
+    """Send text to a registered destination explicitly selected by the main session."""
+
+    action_name = "life_send_to"
+    action_description = (
+        "向你选定的已登记会话发送一条主动文本。使用会话列表或 "
+        "nucleus_proactive_query(resource=reachability) 给出的同一条目标记录，"
+        "原样提交 audience_ref 和 surface_ref。statement 写联系缘由，content 写给对方看的正文。"
+        "根据实际平台回执区分已送达、发送失败与送达未知。"
+    )
+    chatter_allow: list[str] = ["life_chatter"]
+
+    @property
+    def trigger_message(self) -> Message | None:
+        return self._trigger_message
+
+    def get_current_stream_id(self) -> str:
+        return self.chat_stream.stream_id
+
+    async def execute(
+        self,
+        audience_ref: Annotated[str, "从可达会话列表取得的完整对象引用"],
+        surface_ref: Annotated[str, "从同一条会话记录取得的完整会话引用"],
+        content: Annotated[str, "发送给对方的纯文本正文"],
+        statement: Annotated[str, "主动联系对方的缘由，供内部记录"],
+    ) -> tuple[bool, str]:
+        from ..initiative.contracts import InitiativeOutreachCommand, InitiativeSurfaceUnavailable
+        from ..proactive.tools import (
+            _decision_occurrence,
+            _occurred_at,
+            _service_actor,
+            _source_instance,
+            _source_occurrence,
+        )
+
+        try:
+            service, actor = _service_actor(self)
+            if actor != "chat_global" or str(getattr(self, "_runtime_task_name", "")).strip() == "core":
+                return False, "只有主意识可以向外部会话发送消息。"
+            source = _source_occurrence(self, personal_opportunity=True)
+            command = InitiativeOutreachCommand(
+                occurrence_id=_decision_occurrence(self, source),
+                actor_consciousness_instance_id=actor,
+                source_instance_id=_source_instance(self, actor),
+                source_occurrence_ids=(source,),
+                causation_occurrence_id=source,
+                audience_ref=audience_ref,
+                surface_ref=surface_ref,
+                public_intention=statement,
+                occurred_at=_occurred_at(self),
+            )
+            origin = self._action_origin_extra()
+            result = await service.send_initiative_outreach(
+                command,
+                content=content,
+                origin_tool_call_id=self._tool_call_id,
+                origin_stream_id=origin.get("origin_stream_id") or self.get_current_stream_id(),
+                origin_turn_key=origin.get("origin_turn_key", ""),
+                origin_conscious_activity_id=origin.get("conscious_activity_id", ""),
+            )
+        except InitiativeSurfaceUnavailable:
+            return False, "选定的会话已不可达或与对象不匹配，请重新查询已登记的会话。"
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            return False, f"定向发送请求未通过校验（{type(error).__name__}）。"
+
+        receipt = result.get("delivery_receipt_sha256", "")
+        message_id = result.get("delivery_message_id", "")
+        if (
+            result.get("message_sent") is True
+            and isinstance(receipt, str)
+            and len(receipt) == 64
+            and isinstance(message_id, str)
+            and message_id
+        ):
+            return True, ActionResultDetail(
+                "平台已确认送达。",
+                technical_outcome="delivered",
+                delivery_receipt_sha256=receipt,
+                delivery_message_id=message_id,
+                delivery_proof_status="durable",
+            )
+
+        outcome, detail = {
+            "spoke": ("delivery_unknown", "平台送达凭据尚不可核实。"),
+            "failed": ("delivery_failed", "平台发送失败。"),
+            "suppressed": ("suppressed", "发送在交给平台前被拦截。"),
+            "delivery_unknown": ("delivery_unknown", "平台送达状态未知。"),
+        }.get(
+            result.get("expression_outcome"),
+            ("delivery_pending", "发送请求已登记，平台结果待确认。"),
+        )
+        return False, ActionResultDetail(detail, technical_outcome=outcome)
 
 
 class _LifeSendMediaAction(BaseAction):
@@ -1266,203 +1323,17 @@ class LifePassAndWaitAction(BaseAction):
 
 @dataclass(slots=True)
 class _SelectedMedia:
-    """life_chatter 按需媒体观察选中的媒体项。"""
+    """从当前聊天选出的媒体项。"""
 
     message: Message
-    media: dict[str, Any]
     kind: str
-    original_type: str
     data: Any
     data_for_native: str
     mime_type: str
 
 
-@dataclass(slots=True)
-class _PromotedNativeMedia:
-    """已由 life_chatter 主动请求提升为原生多模态输入的媒体。"""
-
-    selected: _SelectedMedia
-    focus: str
-    detail_level: str
-
-
-_PROMOTED_MEDIA_LOCK = threading.Lock()
-_PROMOTED_MEDIA_BY_STREAM: dict[str, deque[_PromotedNativeMedia]] = {}
-
-
-class LifeInspectMediaTool(BaseTool):
-    """按需把媒体提升为 life_chatter 自己可见的原生多模态输入。"""
-
-    tool_name = "inspect_media"
-    tool_description = (
-        "按需把用户发来的图片、表情包、视频或语音提升为下一轮原生多模态输入。"
-        "默认情况下你只看到轻量文字摘要；当摘要不够、需要自己真正看清/听清媒体时使用。"
-        "你可以用 focus 指明观察重点，例如“看图片中的文字和人物表情”、"
-        "“重点看视频里发生了什么”、“判断这段语音在表达什么情绪”。"
-        "工具不会另起顾问，也不会直接回复用户；调用后你会在下一轮亲自收到原始媒体。"
-    )
-    chatter_allow: list[str] = ["life_chatter"]
-
-    _VALID_MEDIA_TYPES: set[str] = {"auto", "image", "video", "audio"}
-    _VALID_DETAIL_LEVELS: set[str] = {"brief", "normal", "detailed"}
-
-    async def execute(
-        self,
-        target: Annotated[
-            str,
-            "要观察的媒体：latest 表示最近一条媒体；也可以传具体 message_id。",
-        ] = "latest",
-        media_type: Annotated[
-            str,
-            "媒体类型过滤：auto/image/video/audio。auto 表示自动选择最近媒体。",
-        ] = "auto",
-        focus: Annotated[
-            str,
-            "观察重点。请具体说明你想让子代理关注什么，而不是只写“看看”。",
-        ] = "",
-        detail_level: Annotated[
-            str,
-            "报告详细程度：brief/normal/detailed。",
-        ] = "normal",
-    ) -> tuple[bool, str]:
-        cfg = self._get_cfg()
-        if cfg is not None and not bool(getattr(cfg, "enabled", True)):
-            return False, "媒体观察工具已禁用"
-
-        normalized_type = self._normalize_choice(
-            media_type, self._VALID_MEDIA_TYPES, "auto"
-        )
-        normalized_detail = self._normalize_choice(
-            detail_level, self._VALID_DETAIL_LEVELS, "normal"
-        )
-        focus_text = (
-            str(focus or "").strip() or "观察这条媒体里与当前对话最相关的信息。"
-        )
-
-        selected = self._select_media(
-            str(target or "latest").strip() or "latest", normalized_type
-        )
-        if selected is None:
-            return False, "当前会话没有找到可观察的媒体，或指定 message_id 不存在"
-
-        if not selected.data_for_native:
-            plain_text = str(
-                getattr(selected.message, "processed_plain_text", "") or ""
-            ).strip()
-            if plain_text:
-                return True, self._format_plaintext_only_result(
-                    selected, plain_text, focus_text
-                )
-            return False, "找到了媒体记录，但原始媒体数据已不在当前运行态，无法观察"
-
-        max_bytes = self._max_bytes_for_kind(cfg, selected.kind)
-        media_bytes = self._estimate_base64_bytes(selected.data_for_native)
-        if media_bytes > max_bytes:
-            return False, (
-                f"媒体过大，已拒绝观察：{self._format_size(media_bytes)}，"
-                f"上限 {self._format_size(max_bytes)}"
-            )
-
-        stream_id = self._resolve_stream_id(selected)
-        if not stream_id:
-            return False, "无法确定当前聊天流，不能提升媒体输入"
-
-        promoted = _PromotedNativeMedia(
-            selected=selected,
-            focus=focus_text,
-            detail_level=normalized_detail,
-        )
-        try:
-            self._build_promoted_content(promoted)
-        except Exception as exc:
-            return False, f"媒体无法作为原生多模态输入：{exc}"
-
-        self._queue_promoted_media(stream_id, promoted)
-        return True, self._format_promoted_result(
-            selected, focus_text, normalized_detail
-        )
-
-    def _get_cfg(self) -> Any:
-        plugin_cfg = getattr(getattr(self, "plugin", None), "config", None)
-        return getattr(plugin_cfg, "media_observer", None)
-
-    def _resolve_stream_id(self, selected: _SelectedMedia) -> str:
-        for value in (
-            getattr(self, "stream_id", ""),
-            getattr(getattr(self, "chat_stream", None), "stream_id", ""),
-            getattr(selected.message, "stream_id", ""),
-        ):
-            sid = str(value or "").strip()
-            if sid:
-                return sid
-        return ""
-
-    @staticmethod
-    def _queue_promoted_media(stream_id: str, promoted: _PromotedNativeMedia) -> None:
-        sid = str(stream_id or "").strip()
-        if not sid:
-            return
-        with _PROMOTED_MEDIA_LOCK:
-            queue = _PROMOTED_MEDIA_BY_STREAM.setdefault(sid, deque())
-            queue.append(promoted)
-
-    @staticmethod
-    def _consume_promoted_media(
-        stream_id: str, *, max_items: int = 4
-    ) -> list[_PromotedNativeMedia]:
-        sid = str(stream_id or "").strip()
-        if not sid:
-            return []
-        with _PROMOTED_MEDIA_LOCK:
-            queue = _PROMOTED_MEDIA_BY_STREAM.get(sid)
-            if not queue:
-                return []
-            take_count = min(len(queue), max(1, int(max_items or 1)))
-            result = [queue.popleft() for _ in range(take_count)]
-            if not queue:
-                _PROMOTED_MEDIA_BY_STREAM.pop(sid, None)
-            return result
-
-    @classmethod
-    def _build_promoted_content(
-        cls,
-        promoted_items: _PromotedNativeMedia | list[_PromotedNativeMedia],
-    ) -> list[Content]:
-        items = promoted_items if isinstance(promoted_items, list) else [promoted_items]
-        content: list[Content] = [
-            Text(
-                "你刚刚调用了 tool-inspect_media。以下媒体已被提升为原生多模态输入，"
-                "请你自己直接观察，不要声称是子代理或顾问看的。"
-            )
-        ]
-        for promoted in items:
-            selected = promoted.selected
-            message_id = str(getattr(selected.message, "message_id", "") or "unknown")
-            sender = str(
-                getattr(selected.message, "sender_name", "")
-                or getattr(selected.message, "sender_id", "")
-                or "unknown"
-            )
-            content.append(
-                Text(
-                    f"观察对象：{selected.kind} / {selected.original_type or selected.kind}\n"
-                    f"消息ID：{message_id}\n"
-                    f"发送者：{sender}\n"
-                    f"关注点：{promoted.focus}\n"
-                    f"详细程度：{promoted.detail_level}"
-                )
-            )
-            if selected.kind == "video":
-                content.append(
-                    Video(selected.data_for_native, mime_type=selected.mime_type)
-                )
-            elif selected.kind == "audio":
-                content.append(
-                    Audio(selected.data_for_native, mime_type=selected.mime_type)
-                )
-            else:
-                content.append(Image(selected.data_for_native))
-        return content
+class _MessageMediaTool(BaseTool):
+    """共用当前聊天的媒体定位和原始数据读取。"""
 
     def _select_media(self, target: str, media_type: str) -> _SelectedMedia | None:
         expected_message_id = (
@@ -1544,9 +1415,7 @@ class LifeInspectMediaTool(BaseTool):
         mime_type = cls._guess_mime_type(media, kind, original_type)
         return _SelectedMedia(
             message=message,
-            media=media,
             kind=kind,
-            original_type=original_type,
             data=data,
             data_for_native=data_for_native,
             mime_type=mime_type,
@@ -1637,82 +1506,8 @@ class LifeInspectMediaTool(BaseTool):
         normalized = str(value or default).strip().lower()
         return normalized if normalized in allowed else default
 
-    @staticmethod
-    def _estimate_base64_bytes(value: str) -> int:
-        text = value.strip()
-        if text.startswith("data:") and "base64," in text:
-            text = text.split("base64,", 1)[1]
-        elif text.startswith("base64|"):
-            text = text.split("|", 1)[1]
-        if not text:
-            return 0
-        padding = text.count("=")
-        return max(0, (len(text) * 3 // 4) - padding)
 
-    @staticmethod
-    def _format_size(size: int) -> str:
-        value = float(size)
-        for unit in ("B", "KB", "MB", "GB"):
-            if value < 1024 or unit == "GB":
-                return f"{value:.1f}{unit}" if unit != "B" else f"{int(value)}{unit}"
-            value /= 1024
-        return f"{value:.1f}GB"
-
-    @staticmethod
-    def _max_bytes_for_kind(cfg: Any, kind: str) -> int:
-        if kind == "video":
-            return int(
-                getattr(cfg, "max_video_bytes", 200 * 1024 * 1024)
-                if cfg is not None
-                else 200 * 1024 * 1024
-            )
-        if kind == "audio":
-            return int(
-                getattr(cfg, "max_audio_bytes", 30 * 1024 * 1024)
-                if cfg is not None
-                else 30 * 1024 * 1024
-            )
-        return int(
-            getattr(cfg, "max_image_bytes", 12 * 1024 * 1024)
-            if cfg is not None
-            else 12 * 1024 * 1024
-        )
-
-    @staticmethod
-    def _format_promoted_result(
-        selected: _SelectedMedia,
-        focus: str,
-        detail_level: str,
-    ) -> str:
-        message_id = str(getattr(selected.message, "message_id", "") or "")
-        return (
-            f"【媒体已提升为原生输入】\n"
-            f"对象：{selected.kind} / {selected.original_type or selected.kind}\n"
-            f"消息ID：{message_id or 'unknown'}\n"
-            f"关注点：{focus}\n"
-            f"详细程度：{detail_level}\n\n"
-            "下一轮你会直接收到这条原始媒体。请基于自己看到/听到的内容继续判断，"
-            "不要把这条工具结果当作媒体内容本身。"
-        )
-
-    @staticmethod
-    def _format_plaintext_only_result(
-        selected: _SelectedMedia,
-        plain_text: str,
-        focus: str,
-    ) -> str:
-        message_id = str(getattr(selected.message, "message_id", "") or "")
-        return (
-            "【媒体观察报告】\n"
-            "方式：已有文字摘要（原始媒体数据不在当前运行态）\n"
-            f"对象：{selected.kind} / {selected.original_type or selected.kind}\n"
-            f"消息ID：{message_id or 'unknown'}\n"
-            f"关注点：{focus}\n\n"
-            f"{plain_text}"
-        )
-
-
-class LifeRecognizeVoiceTool(LifeInspectMediaTool):
+class LifeRecognizeVoiceTool(_MessageMediaTool):
     """按需识别当前会话中的语音。"""
 
     tool_name = "recognize_voice"
@@ -1751,15 +1546,12 @@ class LifeRecognizeVoiceTool(LifeInspectMediaTool):
         return True, summary
 
 
-class LifeSaveMediaTool(LifeInspectMediaTool):
+class LifeSaveMediaTool(_MessageMediaTool):
     """把收到的媒体或普通附件存到 workspace。"""
 
     tool_name = "nucleus_save_media"
     tool_description = (
         "把用户发来的图片、语音、视频或普通文件保存到 workspace，持久化到磁盘。\n\n"
-        "**与 inspect_media 的区别：**\n"
-        "- inspect_media：让你「看」媒体，只进 LLM 上下文，不落盘\n"
-        "- nucleus_save_media：保存收到的媒体/附件，可持久保留、读取或再次发送\n\n"
         "**save_path 说明：**\n"
         "- 留空 → 自动存到 workspace/received/，普通文件保留安全化后的原文件名\n"
         "- 相对路径（如 'vibes/ref.png'）→ workspace/<路径>\n"
@@ -1839,9 +1631,7 @@ class LifeSaveMediaTool(LifeInspectMediaTool):
                     )
                     selected = _SelectedMedia(
                         message=message,
-                        media=media,
                         kind=kind,
-                        original_type=original_type,
                         data={**raw, "filename": filename},
                         data_for_native=source,
                         mime_type=mime_type,
@@ -1920,7 +1710,7 @@ class LifeSaveMediaTool(LifeInspectMediaTool):
             if raw.startswith(("http://", "https://")):
                 return (
                     False,
-                    "远程 URL 尚未物化；请先使用 nucleus_download 下载到 workspace",
+                    "这条媒体记录只有远程地址，当前没有已物化的附件原件可保存",
                 )
             encoded = raw
             if encoded.startswith("data:"):
@@ -2057,6 +1847,7 @@ class LifeChatter(BaseChatter):
     # A write may have committed before its acknowledgement was lost. Until a
     # fresh runtime loads durable state, no old live chain may overwrite it.
     _GLOBAL_ROLLING_CONTEXT_RECOVERY_REQUIRED: str = ""
+    _GLOBAL_FAILED_COMPACTION: tuple[str, float] | None = None
 
     # ── helpers ──────────────────────────────────────────────
 
@@ -2083,12 +1874,7 @@ class LifeChatter(BaseChatter):
         cls._GLOBAL_USABLE_MAP = None
         cls._GLOBAL_ROLLING_CONTEXT_REVISION = 0
         cls._GLOBAL_ROLLING_CONTEXT_RECOVERY_REQUIRED = ""
-        reset_pending_subject_checkpoint(
-            cls.instance_id,
-            runtime_key=CHATTER_RUNTIME_KEY,
-        )
-        reset_transient_context_pressure_notices()
-        unregister_live_context(CHATTER_RUNTIME_KEY)
+        cls._GLOBAL_FAILED_COMPACTION = None
 
     def _configured_primary_task_name(self) -> str:
         """返回 life_chatter 主任务名；优先读 chatter_task_name，留空时跟随 task_name，再留空用 expression。"""
@@ -2196,10 +1982,7 @@ class LifeChatter(BaseChatter):
             return self.__class__._GLOBAL_RUNTIME, self.__class__._GLOBAL_USABLE_MAP
 
         request = self._create_global_request()
-        self._install_context_compression_hook(
-            request,
-            chatter_config=getattr(self._get_config(), "chatter", None),
-        )
+        install_context_budget_guard(request)
 
         # System prompt 只放主体人格和全局工具规则，不绑定任何具体聊天流。
         # 直播/私聊/群聊等场景提示放到每轮 USER prompt 中，避免第一条消息的
@@ -2236,36 +2019,89 @@ class LifeChatter(BaseChatter):
         self.__class__._GLOBAL_USABLE_MAP = usable_map
         return runtime, usable_map
 
-    @classmethod
-    def _install_context_compression_hook(
-        cls,
-        request: Any,
-        *,
-        chatter_config: Any = None,
-    ) -> None:
-        """Allow only an attempt-local recovery view at the hard window."""
 
-        max_groups = int(
-            getattr(
-                chatter_config,
-                "context_pressure_max_groups",
-                DEFAULT_PRESSURE_MAX_GROUPS,
+    async def _compact_at_boundary(
+        self,
+        response: Any,
+        service: LifeEngineService | None,
+        *,
+        incoming: list[Content] | None = None,
+        following_user_turn: bool = False,
+        forced_by_window_error: bool = False,
+    ) -> bool:
+        """Compact the settled work window without admitting the next input."""
+        chatter = getattr(self._get_config(), "chatter", None)
+        if not bool(getattr(chatter, "context_stewardship_enabled", True)):
+            return False
+        model_set = getattr(response, "model_set", None)
+        if not isinstance(model_set, (tuple, list)) or not model_set:
+            return False
+        history = self._snapshot_payloads(response)
+        projected = [*history, LLMPayload(ROLE.USER, incoming)] if incoming else history
+        if not forced_by_window_error and not projected_context_pressure(
+            projected, model_set, float(getattr(chatter, "context_pressure_ratio", DEFAULT_PRESSURE_RATIO)),
+        ):
+            return False
+        token_model = str(model_set[0].get("model_identifier") or "")
+        keep_recent = int(getattr(chatter, "context_compaction_keep_recent_tokens", 20_000))
+        prefix = managed_compaction_prefix_identity(
+            history,
+            token_model_identifier=token_model,
+            keep_recent_tokens=keep_recent,
+            following_user_turn=following_user_turn,
+        )
+        if prefix is None:
+            return False
+        prior_failure = self.__class__._GLOBAL_FAILED_COMPACTION
+        if prior_failure and prefix == prior_failure[0] and time.monotonic() < prior_failure[1]:
+            return False
+        attempt_timeout = getattr(
+            chatter, "context_compaction_attempt_timeout_seconds", None,
+        )
+        try:
+            await self._refresh_subject_system_prompt(response, service)
+            history = self._snapshot_payloads(response)
+            prepared = await self._await_model_turn(prepare_managed_context_compaction(
+                history,
+                actor_consciousness_instance_id=self.instance_id,
+                runtime_key=CHATTER_RUNTIME_KEY,
+                model_set=model_set,
+                task_name=self._configured_primary_task_name(),
+                token_model_identifier=token_model,
+                keep_recent_tokens=keep_recent,
+                max_checkpoint_bytes=int(getattr(
+                    chatter, "self_continuity_checkpoint_max_bytes", DEFAULT_CHECKPOINT_MAX_BYTES,
+                )),
+                workspace_path=self._resolve_workspace_path(service),
+                service=service,
+                source_stream_id=self.stream_id,
+                authoring_attempt_timeout_seconds=attempt_timeout,
+                following_user_turn=following_user_turn,
+            ))
+            if prepared is None:
+                return False
+            await self._verify_checkpoint_archives(prepared.payloads, service)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - preserve the previous committed window
+            cooldown = int(getattr(chatter, "context_checkpoint_cooldown_seconds", 7200))
+            self.__class__._GLOBAL_FAILED_COMPACTION = (prefix, time.monotonic() + cooldown)
+            logger.warning(
+                "主意识上下文压缩暂缓，保留旧窗口 "
+                f"error_type={type(error).__name__} "
+                f"attempt_timeout_config_seconds={attempt_timeout} cooldown_seconds={cooldown}"
             )
-            or DEFAULT_PRESSURE_MAX_GROUPS
+            return False
+        self._assert_rolling_context_writable()
+        await self._save_rolling_context_snapshot(SimpleNamespace(payloads=prepared.payloads))
+        response.payloads = prepared.payloads
+        self.__class__._GLOBAL_FAILED_COMPACTION = None
+        logger.info(
+            "主意识上下文压缩已提交 "
+            f"revision={prepared.revision} released_groups={len(prepared.released_groups)} "
+            f"bytes={prepared.before_utf8_bytes}->{prepared.after_utf8_bytes}"
         )
-        max_bytes = int(
-            getattr(
-                chatter_config,
-                "context_emergency_reference_max_bytes",
-                DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES,
-            )
-            or DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES
-        )
-        install_subject_context_recovery_hook(
-            request,
-            max_groups=max_groups,
-            max_bytes=max_bytes,
-        )
+        return True
 
     def _rolling_context_snapshot_path(self) -> Path:
         """返回意识实例的滚动上下文快照文件路径。
@@ -3018,109 +2854,8 @@ class LifeChatter(BaseChatter):
         except Exception:
             return sum(len(str(payload)) for payload in payloads)
 
-    @classmethod
-    def _compact_rolling_context_payloads(
-        cls,
-        payloads: list[LLMPayload],
-        *,
-        char_budget: int = _ROLLING_CONTEXT_SNAPSHOT_CHAR_BUDGET,
-        max_groups: int = _CONTEXT_COMPRESSION_MAX_GROUPS,
-        max_part_chars: int = _CONTEXT_COMPRESSION_MAX_PART_CHARS,
-    ) -> tuple[list[LLMPayload], int, int]:
-        """Generate a bounded rolling-context snapshot via the shared policy."""
-        return compact_payloads(
-            payloads,
-            estimate=cls._estimate_payload_chars,
-            char_budget=max(1, int(char_budget)),
-            max_groups=max(1, int(max_groups)),
-            max_part_chars=max(1, int(max_part_chars)),
-        )
 
-    def _rolling_context_compaction_options(
-        self,
-    ) -> tuple[int, int, int, int, int, int, bool]:
-        """Resolve runtime/snapshot compaction settings with legacy-safe defaults."""
-        chatter = getattr(self._get_config(), "chatter", None)
-        return (
-            max(
-                1,
-                int(
-                    getattr(
-                        chatter,
-                        "rolling_context_snapshot_char_budget",
-                        _ROLLING_CONTEXT_SNAPSHOT_CHAR_BUDGET,
-                    )
-                    or _ROLLING_CONTEXT_SNAPSHOT_CHAR_BUDGET
-                ),
-            ),
-            max(
-                1,
-                int(
-                    getattr(
-                        chatter,
-                        "context_compression_max_groups",
-                        _CONTEXT_COMPRESSION_MAX_GROUPS,
-                    )
-                    or _CONTEXT_COMPRESSION_MAX_GROUPS
-                ),
-            ),
-            max(
-                1,
-                int(
-                    getattr(
-                        chatter,
-                        "context_compression_max_part_chars",
-                        _CONTEXT_COMPRESSION_MAX_PART_CHARS,
-                    )
-                    or _CONTEXT_COMPRESSION_MAX_PART_CHARS
-                ),
-            ),
-            max(
-                1,
-                int(
-                    getattr(chatter, "context_compaction_trigger_chars", 120_000)
-                    or 120_000
-                ),
-            ),
-            max(
-                1,
-                int(
-                    getattr(chatter, "context_compaction_target_chars", 80_000)
-                    or 80_000
-                ),
-            ),
-            max(
-                1, int(getattr(chatter, "context_compaction_min_recent_groups", 2) or 2)
-            ),
-            bool(getattr(chatter, "context_compaction_enabled", True)),
-        )
 
-    def _compact_rolling_context_payloads_from_config(
-        self,
-        payloads: list[LLMPayload],
-    ) -> tuple[list[LLMPayload], int, int]:
-        budget, max_groups, max_part_chars, trigger, target, min_recent, enabled = (
-            self._rolling_context_compaction_options()
-        )
-        chatter = getattr(self._get_config(), "chatter", None)
-        summary_max = max(
-            200,
-            int(
-                getattr(chatter, "context_compaction_summary_max_chars", 12_000)
-                or 12_000
-            ),
-        )
-        return compact_payloads(
-            payloads,
-            estimate=self._estimate_payload_chars,
-            char_budget=budget,
-            max_groups=max_groups,
-            max_part_chars=max_part_chars,
-            trigger_chars=trigger if enabled else budget,
-            target_chars=target if enabled else budget,
-            min_recent_groups=min_recent,
-            summary_max_chars=summary_max,
-        )
 
     @classmethod
     def _assert_rolling_context_writable(cls) -> None:
@@ -3130,89 +2865,7 @@ class LifeChatter(BaseChatter):
                 + cls._GLOBAL_ROLLING_CONTEXT_RECOVERY_REQUIRED
             )
 
-    async def _maybe_compact_runtime_context(self, response: Any) -> Any:
-        """Commit a subject-authored snapshot before releasing its live groups.
 
-        Before this commit a crash restores the previous snapshot and the
-        subject may author a new checkpoint. After it, restart restores the
-        committed checkpoint directly. No infrastructure summary is replayed.
-        """
-        self._assert_rolling_context_writable()
-        payloads = getattr(response, "payloads", None)
-        if not isinstance(payloads, list):
-            return None
-        chatter = getattr(self._get_config(), "chatter", None)
-        if not bool(getattr(chatter, "context_stewardship_enabled", True)):
-            return None
-        command = get_pending_subject_checkpoint(
-            self.instance_id,
-            runtime_key=CHATTER_RUNTIME_KEY,
-        )
-        if command is None:
-            self._register_chatter_live_context(response)
-            return None
-        checkpoint_max_bytes = max(
-            1024,
-            int(
-                getattr(
-                    chatter,
-                    "self_continuity_checkpoint_max_bytes",
-                    DEFAULT_CHECKPOINT_MAX_BYTES,
-                )
-                or DEFAULT_CHECKPOINT_MAX_BYTES
-            ),
-        )
-        try:
-            prepared = prepare_subject_checkpoint(
-                [p for p in payloads if isinstance(p, LLMPayload)],
-                command,
-                max_checkpoint_bytes=checkpoint_max_bytes,
-                archive_namespace=ARCHIVE_NAMESPACE,
-            )
-        except ContextStewardshipError as exc:
-            # A rejected/stale command is not an installed checkpoint. Release
-            # only its queue slot so the subject can submit a corrected command;
-            # its original tool activity remains in the authoritative history.
-            acknowledge_subject_checkpoint(command, runtime_key=CHATTER_RUNTIME_KEY)
-            logger.warning(
-                "主体连续性检查点未能在安全边界安装，原上下文保持不变: "
-                f"error_type={type(exc).__name__}"
-            )
-            return None
-        await self._verify_checkpoint_archives(
-            prepared.payloads, self._get_life_service()
-        )
-        # Do not mutate the response or remove pending intent before this await.
-        # Unknown commit outcomes put the shared runtime into recovery_required.
-        await self._save_rolling_context_snapshot(
-            SimpleNamespace(payloads=prepared.payloads)
-        )
-        try:
-            acknowledge_subject_checkpoint(command, runtime_key=CHATTER_RUNTIME_KEY)
-        except ContextStewardshipError:
-            self.__class__._GLOBAL_ROLLING_CONTEXT_RECOVERY_REQUIRED = (
-                "checkpoint_committed_intent_changed"
-            )
-            raise
-        response.payloads = prepared.payloads
-        result = ContextStewardshipResult(
-            triggered=True,
-            payloads=prepared.payloads,
-            before_utf8_bytes=prepared.before_utf8_bytes,
-            after_utf8_bytes=prepared.after_utf8_bytes,
-            released_groups=len(prepared.released_groups),
-            checkpoint_id=prepared.checkpoint_id,
-            revision=prepared.revision,
-            stop_reason="subject_checkpoint_committed",
-        )
-        logger.info(
-            "主体自述连续性检查点已提交并安装: "
-            f"checkpoint_id={result.checkpoint_id} revision={result.revision} "
-            f"released_groups={result.released_groups} "
-            f"bytes={result.before_utf8_bytes}->{result.after_utf8_bytes}"
-        )
-        self._register_chatter_live_context(response)
-        return result
 
     async def _verify_checkpoint_archives(
         self,
@@ -3538,45 +3191,6 @@ class LifeChatter(BaseChatter):
             return service_prop
         return None
 
-    async def _collect_completed_background_agent_results(
-        self,
-        service: LifeEngineService | None,
-    ) -> None:
-        """在 chatter 唤醒点非阻塞收集已完成的后台子代理结果。"""
-        if service is None:
-            return
-
-        coordinator = getattr(getattr(self, "plugin", None), "_agent_coordinator", None)
-        event_builder = getattr(service, "_event_builder", None)
-        append_history = getattr(service, "_append_history", None)
-        if (
-            coordinator is None
-            or not callable(getattr(coordinator, "has_pending", None))
-            or not callable(getattr(coordinator, "collect_results", None))
-            or not callable(getattr(event_builder, "build_agent_result_event", None))
-            or not callable(append_history)
-            or not coordinator.has_pending()
-        ):
-            return
-
-        try:
-            # timeout=0 只摘取已经完成的任务，不让聊天唤醒等待仍在运行的子代理。
-            results = await coordinator.collect_results(timeout_seconds=0.0)
-            events = [
-                event_builder.build_agent_result_event(
-                    agent_type=result.agent_type,
-                    result_text=result.result_text,
-                    success=result.success,
-                    rounds=result.rounds_used,
-                    duration_ms=result.duration_ms,
-                )
-                for result in results.values()
-            ]
-            if events:
-                await append_history(events)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"life_chatter 收集后台子代理结果失败: {exc}", exc_info=True)
-
     def _get_config(self) -> Any:
         """获取 LifeEngineConfig。"""
         plugin = getattr(self, "plugin", None)
@@ -3717,6 +3331,20 @@ class LifeChatter(BaseChatter):
                 stream_id=self.stream_id
             )
 
+        service = self._get_life_service()
+        unavailable = {
+            tool_name
+            for tool_name, feature in (
+                ("nucleus_session_message", "session_mailbox"),
+                ("nucleus_plan_pool", "_plan_pool"),
+            )
+            if getattr(service, feature, None) is None
+        }
+        available = [
+            item for item in available
+            if getattr(item, "tool_name", None) not in unavailable
+        ]
+
         # MCP 可见性过滤
         mcp_filtered = self._filter_mcp_usables(available)
         if len(mcp_filtered) != len(available):
@@ -3759,7 +3387,7 @@ class LifeChatter(BaseChatter):
         """按 enable_mcp / defer_loading 策略过滤 MCP 工具。
 
         - enable_mcp=false：移除所有 MCP 工具
-        - enable_mcp=true：移除 defer_loading 的 MCP 工具（这些应通过 life_run_agent 委托）
+        - enable_mcp=true：保留非延迟加载的 MCP 工具
         """
         cfg = self._get_chatter_config_section()
         enable_mcp = True
@@ -3798,7 +3426,7 @@ class LifeChatter(BaseChatter):
                 filtered.append(usable_cls)
             if removed_names:
                 logger.info(
-                    f"life_chatter 已隐藏延迟加载 MCP 工具（请用 life_run_agent 委托）: "
+                    f"life_chatter 已隐藏延迟加载 MCP 工具: "
                     f"{', '.join(removed_names)}"
                 )
             return filtered
@@ -3835,11 +3463,6 @@ class LifeChatter(BaseChatter):
             else None
         )
         return getattr(config, "chatter", None) if config is not None else None
-
-    def _is_sub_agent_enabled(self) -> bool:
-        """读取 life_chatter 子代理功能开关。"""
-        cfg = self._get_chatter_config_section()
-        return bool(cfg is not None and getattr(cfg, "enable_sub_agent", False))
 
     # ── system prompt ────────────────────────────────────────
 
@@ -3898,6 +3521,15 @@ class LifeChatter(BaseChatter):
         memory_text = texts.get("MEMORY.md", "")
         existence_text = self._load_workspace_markdown(service, "EXISTENCE.md")
         tools_text = self._load_workspace_markdown(service, "TOOLS.md")
+        feature_guides = [
+            await asyncio.to_thread(self._load_workspace_markdown, service, filename)
+            for feature, filename in (
+                ("session_mailbox", "SESSION_MAIL.md"),
+                ("_plan_pool", "PLAN_POOL.md"),
+            )
+            if getattr(service, feature, None) is not None
+        ]
+        tools_text = "\n\n".join(part for part in (tools_text, *feature_guides) if part)
 
         return LifeChatterContextAssembler.build_prefix_prompt(
             soul_text=soul_text,
@@ -3906,8 +3538,7 @@ class LifeChatter(BaseChatter):
             existence_text=existence_text,
             tools_text=tools_text,
             live_guidance=self._build_live_scene_guidance(chat_stream),
-            primary_tool_guide=self._build_primary_tool_guide()
-            + self._build_sub_agent_tool_guide(),
+            primary_tool_guide=self._build_primary_tool_guide(),
         )
 
     async def _build_chat_router_prefix_prompt(
@@ -4019,7 +3650,7 @@ class LifeChatter(BaseChatter):
             "## 工具使用\n"
             "### ⚠️ 最重要的规则：输出 vs 发送\n"
             "- 你直接输出的 assistant 纯文本 **不会被发送给用户**，它只会作为你自己的内心独白记录下来。\n"
-            f"- 想要让用户看到的话，**必须** 通过 `{_SEND_TEXT}` 工具发送。\n"
+            f"- 想要让用户看到的话，请通过 `{_SEND_TEXT}` 或 `{_SEND_TO}` 发送。\n"
             "- 错误示范：用户问你问题，你直接输出回答文本 → 用户什么都收不到。\n"
             f'- 正确示范：用户问你问题，在同一次调用中提交 `{_SEND_TEXT}(thought="本次真实思考", mood="", decision="如何回应", expected_response="", content="你的回答")` → 用户看到回答。\n'
             "### 对话循环规则\n"
@@ -4031,11 +3662,11 @@ class LifeChatter(BaseChatter):
             "### 一轮调用多个工具\n"
             "- 多个互不依赖的工具调用应在同一次响应中一起发出；运行时会只并发执行其中安全、无副作用的调用，并按原顺序返回结果。\n"
             f"- 普通问题直接在同轮调用 `{_SEND_TEXT}` 回复；多个独立查询也应同轮发出，不要逐个等待。\n"
-            f"- 只有后一个动作必须依赖前一个工具的未知结果时才分轮；例如先 `nucleus_view_screen`，看到结果后再 `{_SEND_TEXT}`。\n"
+            "- 如果后一个动作依赖前一个工具的结果，就分轮调用。例如先读文件，再根据读到的内容编辑。\n"
             "### 核心工具\n"
             f"- `{_SEND_TEXT}`：**在当前意识实例表面发送文字**。`content` 只写纯文本正文，长内容用 `\\n` 分段；它不负责选择其他聊天。\n"
-            "- `nucleus_proactive_query`：只读查看持续关注、未来意向、可达对象/表面，或尚未交还的内心对话；读取不改变状态。\n"
-            "- `nucleus_proactive_command`：统一主动写入口；显式管理关注/意向，选择对象与表面发起一次表达判断，或由心跳 inner.return 交还回声。\n"
+            f"- `{_SEND_TO}`：选定已登记的对象和会话，一次提交联系缘由和正文，直接发送。\n"
+            "- `nucleus_proactive_query`：查询可达会话，或读取既有持续关注与未来意向记录。\n"
             "- `life_send_file`：发送本地文件给用户。\n"
             "- `action-life_pass_and_wait`：结束本轮，等待用户新消息。\n"
             "- `nucleus_bash`：查看或操作电脑终端。\n"
@@ -4046,35 +3677,10 @@ class LifeChatter(BaseChatter):
             "- `nucleus_glob_file`：按 glob 找路径。\n"
             "- `nucleus_web_search`：联网搜索公开网页。\n"
             "- `nucleus_browser_fetch`：打开已有 URL 并提取可读正文。\n"
-            "- `nucleus_view_screen`：查看 Ayer 当前屏幕。\n"
             "- `nucleus_todo`：写入或查看 TODO 板（整组 `{id, content, status}`，可 merge）。\n"
-            "- `inner_dialogue`：把念头沉进心里慢慢想（异步；允许浮回后需心跳 inner.return 显式交还）。\n"
-            "- 上下文容量提醒只提供组引用。你可以调用 `action-author_self_continuity_checkpoint` "
-            "亲自写给未来自己的连续性说明，并通过 `tool-read_context_group` 分页查看原组。"
-            "若进入容量维护，请先完成检查点再继续当前轮。\n"
-            "- `tool-inspect_media`：把图片/视频/语音提升为原生多模态输入。\n"
-            "- **工具名不带 `tool-` 前缀**（`tool-` 前缀仅限 `tool-inspect_media` 等平台工具）；普通工具直接使用 `nucleus_bash`、`nucleus_grep_file` 这类名字，不要加前缀。\n"
+            "- 通过 `tool-read_context_group` 可以分页回读已归档的旧对话。\n"
+            "- 按当前工具列表提供的名称调用工具。\n"
             "- 不要把 `reason`、`thought` 等元信息写进 `content`。"
-        )
-
-    def _build_sub_agent_tool_guide(self) -> str:
-        """条件性生成 life_run_agent 工具说明。"""
-        if not self._is_sub_agent_enabled():
-            return ""
-        return (
-            "\n"
-            "### 子代理委托\n"
-            "- `life_run_agent`：启动一个子代理处理复杂的多步骤任务。子代理拥有独立 LLM 上下文和工具集。\n"
-            "- 适用场景：需要多次文件+记忆+网络复合操作、对抗性验证已完成的复杂工作、后台执行耗时任务。\n"
-            "- 子代理类型：\n"
-            "  - explore：只读检索专员，快速搜索信息\n"
-            "  - plan：只读规划专员，分析现状制定方案\n"
-            "  - general-purpose：全能子代理，完整读写能力\n"
-            "  - verification：只读验证专员，对抗性审查已完成工作\n"
-            "- 后台模式（run_in_background=true）：立即返回 agent_id，子代理在后台跑完后结果回流到 life_engine 事件流，下次你被唤醒时能看到。\n"
-            "- MCP 委托：通过 mcp_servers 参数把指定 MCP 服务器的能力委托给子代理。你工具列表里看不到的延迟加载 MCP 工具，可以通过这种方式让子代理使用。\n"
-            "- task 简报要具体，写清：要做什么、已知信息、期望结果。不要写「帮我整理一下」这种模糊指令。\n"
-            "- 不要把用户简单的单步请求拆成子代理任务；只有在真的需要多轮独立思考+工具调用时才用。"
         )
 
     # ── user prompt ──────────────────────────────────────────
@@ -4091,6 +3697,13 @@ class LifeChatter(BaseChatter):
         动态快照由发送前的 suffix prompt 注入，避免多轮后堆积旧状态。
         """
 
+        if getattr(chat_stream, "stream_id", "") == SESSION_MAIL_CHATTER_STREAM_ID:
+            return (
+                "当前是主意识 Session 的内部收件箱，没有外部回复对象。"
+                "阅读下附的 Session 邮件，由你决定如何处理。可以使用内部工具、"
+                "通过 nucleus_session_message 回信，或结束本轮。"
+                "如你独立决定对外联系，须在已有授权链中明确选择对象和渠道。"
+            )
         return LifeChatterContextAssembler.build_rolling_prompt(
             stream_name=str(getattr(chat_stream, "stream_name", "") or ""),
             stream_id=str(getattr(chat_stream, "stream_id", "") or ""),
@@ -4230,25 +3843,13 @@ class LifeChatter(BaseChatter):
 
         if unread_msgs and all(
             self._message_flag(msg, "is_proactive_followup_trigger")
+            or self._message_flag(msg, "is_inner_return_trigger")
             for msg in unread_msgs
         ):
             return {
-                "reason": "旧延迟续话触发已退役，不进入表达决策",
+                "reason": "忽略已退役的内部唤醒",
                 "should_respond": False,
                 "force_reply": False,
-            }
-
-        # 潜意识显式交还的内心对话回声 → 交给当前窗口重新判断，不等于必须说话。
-        if unread_msgs and any(
-            self._message_flag(msg, "is_inner_return_trigger")
-            for msg in unread_msgs
-        ):
-            return {
-                "reason": "潜意识显式交还了内心对话回声，交给当前窗口重新判断",
-                "should_respond": True,
-                "force_reply": self._should_force_reply_for_unread_batch(
-                    unread_msgs
-                ),
             }
 
         # 外部机会或主体显式外联决定 → 交给主模型重新判断。
@@ -4503,86 +4104,10 @@ class LifeChatter(BaseChatter):
             if getattr(payload, "role", None) != ROLE.USER:
                 continue
             content = list(getattr(payload, "content", None) or [])
-            control_indexes = [
-                index
-                for index, part in enumerate(content)
-                if is_compression_required_part(part)
-            ]
-            if control_indexes and len(control_indexes) == len(content):
-                # A standalone maintenance control is not the user's turn.
-                continue
-            insertion = control_indexes[0] if control_indexes else len(content)
-            content.insert(insertion, suffix)
-            payload.content = content
+            payload.content = [*content, suffix]
             return
 
-    def _append_context_pressure_notice(
-        self,
-        response: Any,
-        *,
-        force: bool = False,
-    ) -> None:
-        """Show a transient capacity notice, or bind a durable hard-window control."""
 
-        chatter = getattr(self._get_config(), "chatter", None)
-        if not bool(getattr(chatter, "context_stewardship_enabled", True)):
-            return
-        payloads = getattr(response, "payloads", None)
-        if not isinstance(payloads, list):
-            return
-        max_groups = int(
-            getattr(
-                chatter,
-                "context_pressure_max_groups",
-                DEFAULT_PRESSURE_MAX_GROUPS,
-            )
-            or DEFAULT_PRESSURE_MAX_GROUPS
-        )
-        max_bytes = int(
-            getattr(
-                chatter,
-                "context_emergency_reference_max_bytes",
-                DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES,
-            )
-            or DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES
-        )
-        if force:
-            response.payloads = ensure_compression_required_appended(
-                payloads,
-                estimate=self._estimate_payload_chars,
-                trigger_chars=0,
-                max_groups=max_groups,
-                max_bytes=max_bytes,
-                force=True,
-            )
-            self._register_chatter_live_context(response)
-        elif not has_compression_required_payload(payloads):
-            strip_context_pressure_notices(response)
-            notice = build_context_pressure_notice(
-                response,
-                trigger_ratio=float(
-                    getattr(chatter, "context_pressure_ratio", DEFAULT_PRESSURE_RATIO)
-                ),
-                max_groups=max_groups,
-                max_bytes=max_bytes,
-            )
-            append_context_pressure_notice(response, notice)
-            self._register_chatter_live_context(response)
-
-    def _register_chatter_live_context(self, response: Any) -> None:
-        payloads = getattr(response, "payloads", None)
-        if not isinstance(payloads, list):
-            return
-        namespace, subdir = archive_target_for_runtime(CHATTER_RUNTIME_KEY)
-        register_live_context(
-            LiveContextWindow(
-                runtime_key=CHATTER_RUNTIME_KEY,
-                payloads=payloads,
-                archive_namespace=namespace,
-                local_archive_subdir=subdir,
-                workspace_path=self._resolve_workspace_path(self._get_life_service()),
-            )
-        )
 
     @staticmethod
     def _register_suffix_context_delivery(
@@ -4906,42 +4431,7 @@ class LifeChatter(BaseChatter):
 
     @staticmethod
     def _strip_suffix_context(response: Any) -> None:
-        """从 payload 中移除发送前临时注入的后缀提示词。"""
-        # A trailing pressure notice would hide a suffix from its tail-only stripper.
-        strip_context_pressure_notices(response)
-        payloads = getattr(response, "payloads", None)
-        controls_by_payload: list[tuple[LLMPayload, list[tuple[int, Content]]]] = []
-        if isinstance(payloads, list):
-            for payload in payloads:
-                if getattr(payload, "role", None) != ROLE.USER:
-                    continue
-                content = list(getattr(payload, "content", None) or [])
-                controls = [
-                    (index, part)
-                    for index, part in enumerate(content)
-                    if is_compression_required_part(part)
-                ]
-                if not controls:
-                    continue
-                controls_by_payload.append((payload, controls))
-                payload.content = [
-                    part
-                    for part in content
-                    if not is_compression_required_part(part)
-                ]
-        try:
-            # The legacy stripper intentionally removes only trailing suffix
-            # Text parts.  A compression control can sit after that suffix in
-            # the same USER payload, so take out only the exact control parts
-            # while stripping.  The payload itself never leaves its causal
-            # position in the conversation.
-            LifeChatterContextAssembler.strip_suffix_from_user_payloads(response)
-        finally:
-            for payload, controls in controls_by_payload:
-                content = list(getattr(payload, "content", None) or [])
-                for index, part in controls:
-                    content.insert(min(index, len(content)), part)
-                payload.content = content
+        LifeChatterContextAssembler.strip_suffix_from_user_payloads(response)
 
     @staticmethod
     def _strip_transient_context(response: Any) -> None:
@@ -5005,38 +4495,8 @@ class LifeChatter(BaseChatter):
         cls._transition(rt, _Phase.WAIT_USER, "model turn failed or cancelled")
 
     @staticmethod
-    def _upsert_pending_unread_payload(
-        response: Any,
-        formatted_content: object,
-    ) -> None:
-        """合并滚动提示词到最后一个 USER payload。"""
-
-        payloads = getattr(response, "payloads", None)
-        if isinstance(payloads, list) and payloads:
-            tail = payloads[-1]
-            if (
-                getattr(tail, "role", None) == ROLE.USER
-                and is_compression_required_payload(tail)
-            ):
-                if isinstance(formatted_content, list):
-                    new_content: list[Content] = list(formatted_content)
-                elif isinstance(formatted_content, Text):
-                    new_content = [formatted_content]
-                else:
-                    new_content = [Text(str(formatted_content))]
-                content = list(getattr(tail, "content", None) or [])
-                insertion = next(
-                    index
-                    for index, part in enumerate(content)
-                    if is_compression_required_part(part)
-                )
-                content[insertion:insertion] = new_content
-                tail.content = content
-                return
-        LifeChatterContextAssembler.upsert_rolling_user_payload(
-            response,
-            formatted_content,
-        )
+    def _upsert_pending_unread_payload(response: Any, formatted_content: object) -> None:
+        LifeChatterContextAssembler.upsert_rolling_user_payload(response, formatted_content)
 
     async def _inject_delta_unreads_if_any(
         self,
@@ -5153,39 +4613,6 @@ class LifeChatter(BaseChatter):
             logger.info("loop 中新消息含外部真实消息，重新置 must_reply=True")
 
         return delta
-
-    @staticmethod
-    def _consume_promoted_media_content(stream_id: str) -> list[Content]:
-        """消费由 inspect_media 提升的原生媒体，供下一次模型轮直接观察。"""
-
-        promoted = LifeInspectMediaTool._consume_promoted_media(stream_id)
-        if not promoted:
-            return []
-        return LifeInspectMediaTool._build_promoted_content(promoted)
-
-    @staticmethod
-    def _append_promoted_media_payload_items(
-        response: Any,
-        stream_id: str,
-    ) -> list[_PromotedNativeMedia]:
-        """把已提升媒体追加为 USER payload，并返回本次消费的媒体项。"""
-
-        promoted = LifeInspectMediaTool._consume_promoted_media(stream_id)
-        if not promoted:
-            return []
-        promoted_media_content = LifeInspectMediaTool._build_promoted_content(promoted)
-        if LifeChatter._has_tool_result_tail(response):
-            response.add_payload(LLMPayload(ROLE.ASSISTANT, Text(_SUSPEND_TEXT)))
-        response.add_payload(LLMPayload(ROLE.USER, promoted_media_content))
-        return promoted
-
-    @staticmethod
-    def _append_promoted_media_payload(response: Any, stream_id: str) -> bool:
-        """把已提升媒体追加为 USER payload，并返回是否追加成功。"""
-
-        return bool(
-            LifeChatter._append_promoted_media_payload_items(response, stream_id)
-        )
 
     @staticmethod
     def _snapshot_payloads(response: Any) -> list[LLMPayload]:
@@ -5669,14 +5096,28 @@ class LifeChatter(BaseChatter):
             "action-generate_selfie",
         }
 
+    @classmethod
+    def _session_mail_blocks_action(cls, call_name: str, usable_map: Any) -> bool:
+        name = str(call_name).removeprefix("action-").removeprefix("tool-")
+        if name in {
+            "life_send_to", "life_pass_and_wait", "author_self_continuity_checkpoint",
+        }:
+            return False
+        component = usable_map.get(call_name)
+        return (
+            cls._is_visible_reply_action(call_name)
+            or name.startswith("life_send_")
+            or name == "platform_action"
+            or (isinstance(component, type) and issubclass(component, BaseAction))
+        )
+
     @staticmethod
     def _is_direct_outreach(call: Any) -> bool:
-        args = getattr(call, "args", None)
-        return (
-            str(getattr(call, "name", "")).removeprefix("tool-") == "nucleus_proactive_command"
-            and isinstance(args, dict)
-            and args.get("action") == "outreach.send"
-        )
+        return str(getattr(call, "name", "")).removeprefix("action-") == "life_send_to"
+
+    @classmethod
+    def _is_outbound_action(cls, call: Any) -> bool:
+        return cls._is_visible_reply_action(getattr(call, "name", "")) or cls._is_direct_outreach(call)
 
     @classmethod
     async def _open_qq_delivery_review(
@@ -5709,8 +5150,7 @@ class LifeChatter(BaseChatter):
         if alternatives:
             choice = (
                 "如果你觉得有必要，可以用 tool-nucleus_proactive_query 查询此对象的已登记表面，"
-                "再通过 tool-nucleus_proactive_command 的 outreach.send 选择已授权的非 QQ 表面发消息，"
-                "也可以用 outreach.begin 到那里再决定。"
+                "再用 action-life_send_to 选择已授权的非 QQ 会话发送。"
                 "登记表面可能也不在线。发送内容与是否需要联系都由你决定。"
                 f"\n查询参数 {json.dumps({'resource': 'reachability', 'audience_ref': audience}, ensure_ascii=False)}"
             )
@@ -5724,11 +5164,6 @@ class LifeChatter(BaseChatter):
         )
         return _QQDeliveryReview(audience, alternatives)
 
-    @staticmethod
-    def _is_context_stewardship_call(call_name: str) -> bool:
-        """Allow only exact-group reads and the subject checkpoint in recovery."""
-
-        return is_context_stewardship_tool_name(call_name)
 
     @classmethod
     def _is_proactive_trigger_message(cls, message: Message) -> bool:
@@ -6544,16 +5979,12 @@ class LifeChatter(BaseChatter):
                 return Wait(time=_GLOBAL_RUNTIME_BUSY_RETRY_SECONDS)
             if not active_stream_id:
                 rt.active_stream_id = stream_id
+        session_mail_turn = stream_id == SESSION_MAIL_CHATTER_STREAM_ID
         max_rounds = self._get_max_rounds()
-        maintenance_limit = min(
-            max_rounds or _SUBJECT_MAINTENANCE_MAX_ROUNDS,
-            _SUBJECT_MAINTENANCE_MAX_ROUNDS,
-        )
         initial_turn = False
+        window_recovery_attempted = False
         payloads_before_model_request: list[LLMPayload] = []
         source_response_before_model: Any | None = None
-        maintenance_input_payloads: list[LLMPayload] = []
-        recovery_projection_used = False
 
         async def complete_active_autonomy_as_failed(detail: str) -> None:
             if service is None:
@@ -6602,7 +6033,6 @@ class LifeChatter(BaseChatter):
                 rt.cross_round_seen_signatures.clear()
                 rt.tool_failure_counts.clear()
                 rt.follow_up_rounds = 0
-                rt.maintenance_rounds = 0
                 rt.unreads = unread_msgs
                 rt.sent_visible_reply = False
                 rt.active_unread_turn_key = self._unread_turn_key(unread_msgs, stream_id)
@@ -6641,7 +6071,7 @@ class LifeChatter(BaseChatter):
                 rt.active_stream_id = stream_id
 
                 history_text = ""
-                if not rt.history_merged:
+                if not rt.history_merged and not session_mail_turn:
                     history_text = await self._build_history_text_async(
                         chat_stream,
                         max_messages=self._get_initial_history_message_limit(),
@@ -6670,26 +6100,30 @@ class LifeChatter(BaseChatter):
                     include_recent_chat_history=not include_history_in_prompt,
                 )
 
-                rt.unread_payloads_before_turn = self._snapshot_payloads(rt.response)
-                rt.unread_history_merged_before_turn = rt.history_merged
                 opportunity_parts = await self._personal_opportunity_parts(
                     unread_msgs, Path(self._resolve_workspace_path(service)),
                 )
-                self._upsert_pending_unread_payload(
-                    response=rt.response,
-                    formatted_content=[
-                        *self._compose_unread_user_content(
-                            rt,
-                            unread_msgs,
-                            user_prompt_text,
-                            chat_stream,
-                            unread_media=unread_media,
-                            media_budget=unread_media_budget,
-                        ),
-                        *opportunity_parts,
-                    ],
+                user_content = [
+                    *self._compose_unread_user_content(
+                        rt,
+                        unread_msgs,
+                        user_prompt_text,
+                        chat_stream,
+                        unread_media=unread_media,
+                        media_budget=unread_media_budget,
+                    ),
+                    *opportunity_parts,
+                ]
+                suffix = LifeChatterContextAssembler.wrap_suffix_prompt(rt.pending_transient_context_text)
+                upcoming = [*user_content, suffix] if suffix is not None else user_content
+                await self._compact_at_boundary(
+                    rt.response, service, incoming=upcoming, following_user_turn=True,
                 )
-                rt.history_merged = True
+                rt.unread_payloads_before_turn = self._snapshot_payloads(rt.response)
+                rt.unread_history_merged_before_turn = rt.history_merged
+                self._upsert_pending_unread_payload(rt.response, user_content)
+                if not session_mail_turn:
+                    rt.history_merged = True
                 rt.must_reply = self._should_force_reply_for_decision(
                     decision,
                     unread_msgs,
@@ -6709,6 +6143,8 @@ class LifeChatter(BaseChatter):
                     )
                     return Failure("life_chatter subject authority refresh failed", error)
                 initial_turn = rt.phase == _Phase.MODEL_TURN
+                if not initial_turn:
+                    await self._compact_at_boundary(rt.response, service)
                 # Keep the pre-delta state for failure rollback. The request may
                 # include newly fetched unread media, but a failed turn must not
                 # consume that media from the shared runtime.
@@ -6742,14 +6178,11 @@ class LifeChatter(BaseChatter):
                         )
                         return Wait()
 
-                # Compact before transient suffix/media injection so rollback snapshots
-                # and the current newest group remain stable. Retired-tool stripping
-                # applies to the live derived chain; wake envelopes stay until WAIT_USER.
+                # Wake envelopes remain in the current request until WAIT_USER.
                 self._install_derived_rolling_projection(
                     rt.response,
                     strip_wake_envelopes=False,
                 )
-                await self._maybe_compact_runtime_context(rt.response)
                 pending_runtime_delivery: Any | None = None
                 if initial_turn:
                     try:
@@ -6803,10 +6236,6 @@ class LifeChatter(BaseChatter):
                         return Failure(
                             "life_chatter transient suffix preparation failed", error
                         )
-                promoted_media_items = self._append_promoted_media_payload_items(
-                    rt.response,
-                    stream_id,
-                )
                 pending_memory_recall_delivery_ids = (
                     self._register_pending_memory_recall_deliveries(rt.response)
                 )
@@ -6816,34 +6245,20 @@ class LifeChatter(BaseChatter):
                     )
                 )
 
-                def requeue_promoted_media() -> None:
-                    for promoted in promoted_media_items:
-                        LifeInspectMediaTool._queue_promoted_media(stream_id, promoted)
-
                 source_response_before_model = rt.response
-                hard_window_control_at_send = has_compression_required_payload(
-                    rt.response.payloads
-                )
-                reset_subject_context_recovery_marker(rt.response)
 
                 def prepare_model_response(response: Any) -> None:
-                    nonlocal recovery_projection_used, maintenance_input_payloads
                     self._strip_suffix_context(response)
-                    recovery_projection_used = consume_subject_context_recovery_marker(
-                        response
-                    )
-                    if recovery_projection_used:
-                        # Bind the full-chain control before collecting the
-                        # response appends its assistant/tool-call frame.
-                        self._append_context_pressure_notice(response, force=True)
-                    if recovery_projection_used or has_compression_required_payload(
-                        getattr(response, "payloads", None) or []
-                    ):
-                        maintenance_input_payloads = self._snapshot_payloads(response)
 
                 pending_personal = {
                     self._personal_opportunity_id(msg) for msg in rt.unreads
                 } - {""} - rt.seen_personal_opportunities
+
+                pending_mail = {
+                    self._personal_opportunity_id(msg)
+                    for msg in rt.unreads
+                    if msg.extra.get("personal_opportunity_kind") == SESSION_MAIL_KIND
+                } & pending_personal
 
                 has_global_proactive_wake = any(
                     self._personal_opportunity_id(msg)
@@ -6868,23 +6283,26 @@ class LifeChatter(BaseChatter):
                     return "\n\n".join(part for part in (destinations, care_suffix) if part)
 
                 async def commit_model_context_deliveries() -> None:
-                    if recovery_projection_used or has_compression_required_payload(
-                        getattr(rt.response, "payloads", None) or []
-                    ):
-                        self._discard_pending_memory_recall_deliveries(
-                            pending_memory_recall_delivery_ids
-                        )
-                        self._discard_pending_continuity_candidate_deliveries(
-                            pending_continuity_delivery_ids
-                        )
-                        return
                     for occurrence_id in sorted(pending_personal):
                         receipt = rt.response.effective_context_receipt(occurrence_id)
                         if receipt is None or not receipt.exact_present:
                             raise RuntimeError("ChatterPersonalOpportunityDeliveryUnverified")
-                        await service.record_personal_opportunity_seen(
-                            occurrence_id, stream_id=stream_id,
-                        )
+                        if occurrence_id in pending_mail:
+                            mailbox = service.session_mailbox
+                            if mailbox is None or not session_mail_turn:
+                                raise RuntimeError("ChatterSessionMailUnavailable")
+                            event = await mailbox.read("chatter", occurrence_id)
+                            await mailbox.record_seen(
+                                event,
+                                recipient="chatter",
+                                final_request_id=rt.response.final_request_id,
+                                final_attempt_id=rt.response.final_attempt_id,
+                                receipt=receipt,
+                            )
+                        else:
+                            await service.record_personal_opportunity_seen(
+                                occurrence_id, stream_id=stream_id,
+                            )
                         rt.seen_personal_opportunities.add(occurrence_id)
                         self._drop_personal_opportunity_unreads(chat_stream, {occurrence_id})
 
@@ -6898,8 +6316,6 @@ class LifeChatter(BaseChatter):
                     )
 
                 try:
-                    self._append_context_pressure_notice(rt.response)
-
                     async def _send_and_collect_response() -> Any:
                         self._bind_trajectory_identity(
                             source_response_before_model,
@@ -6930,7 +6346,6 @@ class LifeChatter(BaseChatter):
                     self._discard_pending_continuity_candidate_deliveries(
                         pending_continuity_delivery_ids
                     )
-                    requeue_promoted_media()
                     self._recover_failed_model_turn(
                         rt,
                         payloads_before_model_request,
@@ -6947,7 +6362,6 @@ class LifeChatter(BaseChatter):
                             f"{error}"
                         )
                         try:
-                            reset_subject_context_recovery_marker(rt.response)
                             rt.response = await self._await_model_turn(
                                 self._retry_model_turn_with_media_text_fallback(
                                     rt,
@@ -6972,7 +6386,6 @@ class LifeChatter(BaseChatter):
                             self._discard_pending_continuity_candidate_deliveries(
                                 pending_continuity_delivery_ids
                             )
-                            requeue_promoted_media()
                             self._recover_failed_model_turn(
                                 rt,
                                 payloads_before_model_request,
@@ -6993,7 +6406,6 @@ class LifeChatter(BaseChatter):
                             self._discard_pending_continuity_candidate_deliveries(
                                 pending_continuity_delivery_ids
                             )
-                            requeue_promoted_media()
                             self._recover_failed_model_turn(
                                 rt,
                                 payloads_before_model_request,
@@ -7025,25 +6437,26 @@ class LifeChatter(BaseChatter):
                         self._discard_pending_continuity_candidate_deliveries(
                             pending_continuity_delivery_ids
                         )
-                        requeue_promoted_media()
                         self._recover_failed_model_turn(
                             rt,
                             payloads_before_model_request,
                             initial_turn=initial_turn,
                         )
                         if is_subject_window_overflow_error(error):
+                            if initial_turn and unread_msgs and not window_recovery_attempted:
+                                # Rollback restored only settled history. Retry this input
+                                # once if that history can make durable room for it.
+                                window_recovery_attempted = True
+                                if await self._compact_at_boundary(
+                                    rt.response, service,
+                                    following_user_turn=True, forced_by_window_error=True,
+                                ):
+                                    continue
                             logger.warning(
                                 "主体滚动上下文超过模型窗口，"
-                                "待处理消息已保留，转入压缩维护后重试: "
+                                "待处理消息已保留: "
                                 f"{error}"
                             )
-                            self._append_context_pressure_notice(rt.response, force=True)
-                            await self._save_rolling_context_snapshot(rt.response)
-                            if (
-                                not hard_window_control_at_send
-                                and has_compression_required_payload(rt.response.payloads)
-                            ):
-                                return Wait(time=_SUBJECT_WINDOW_OVERFLOW_RETRY_SECONDS)
                             # Keep the failed batch in the wait-state baseline;
                             # only new input can retry the same hard limit.
                             rt.unreads = unread_msgs
@@ -7082,18 +6495,11 @@ class LifeChatter(BaseChatter):
                             await complete_active_initiative_outreach("failed")
                         return Failure(failure_message, error)
 
-                if isolate_model_checkpoint_output(rt.response):
-                    self._register_chatter_live_context(rt.response)
-                compression_turn_required = (
-                    recovery_projection_used or has_compression_required_payload(
-                        getattr(rt.response, "payloads", None) or []
-                    )
-                )
+                isolate_model_checkpoint_output(rt.response)
 
                 perception_delivery_receipt: Any | None = None
                 if (
                     initial_turn
-                    and not compression_turn_required
                     and pending_runtime_delivery is not None
                 ):
                     perception_delivery_receipt = (
@@ -7103,7 +6509,7 @@ class LifeChatter(BaseChatter):
                         )
                     )
 
-                if initial_turn and not compression_turn_required:
+                if initial_turn:
                     if rt.unread_msgs_to_flush:
                         await self.flush_unreads(rt.unread_msgs_to_flush)
 
@@ -7122,7 +6528,6 @@ class LifeChatter(BaseChatter):
 
                 if (
                     initial_turn
-                    and not compression_turn_required
                     and service is not None
                     and pending_runtime_delivery is not None
                     and perception_delivery_receipt is not None
@@ -7190,15 +6595,9 @@ class LifeChatter(BaseChatter):
                     ),
                 )
 
-                compression_turn_required = (
-                    recovery_projection_used or has_compression_required_payload(
-                        getattr(llm_response, "payloads", None) or []
-                    )
-                )
-
                 revisit_occurrence = self._revisit_wake_id(rt)
                 revisit = getattr(service, "_revisit_store", None)
-                if revisit_occurrence and not compression_turn_required:
+                if revisit_occurrence:
                     if revisit is None:
                         raise RuntimeError("RevisitStoreUnavailable")
                     current = await service.personal_opportunity_current(
@@ -7283,30 +6682,6 @@ class LifeChatter(BaseChatter):
 
                 # 无工具输出保留为活动，普通续轮受连续无工具预算约束。
                 if not call_list:
-                    if compression_turn_required:
-                        rt.maintenance_rounds += 1
-                        if source_response_before_model is not None:
-                            # The model turn is already on the activity ledger.
-                            # Keep the same bounded maintenance window for retry.
-                            self._restore_payloads(
-                                source_response_before_model, maintenance_input_payloads
-                            )
-                            rt.response = source_response_before_model
-                            self._register_chatter_live_context(rt.response)
-                        if (
-                            rt.maintenance_rounds >= maintenance_limit
-                            or source_response_before_model is None
-                        ):
-                            self._transition(
-                                rt, _Phase.WAIT_USER,
-                                "subject context maintenance round limit reached",
-                            )
-                            await self._save_rolling_context_snapshot(rt.response)
-                            logger.warning("主体连续性维护未提交检查点，待处理消息仍保留")
-                            return Wait()
-                        self._transition(rt, _Phase.MODEL_TURN, "subject context checkpoint still required")
-                        await self._save_rolling_context_snapshot(rt.response)
-                        return Success("subject context maintenance retry scheduled")
                     response_text = str(response_msg or "").strip()
                     is_suspend_echo = bool(response_text) and (
                         _SUSPEND_TEXT in response_text
@@ -7328,6 +6703,11 @@ class LifeChatter(BaseChatter):
                             )
                         recorded_monologue = True
                         logger.debug("life_chatter 本轮纯文本已记录为独白")
+
+                    if session_mail_turn:
+                        self._transition(rt, _Phase.WAIT_USER, "session mail processed")
+                        await self._save_rolling_context_snapshot(llm_response)
+                        return Wait()
 
                     if rt.qq_delivery_review is not None:
                         await self._finish_deferred_revisit_wait(rt, revisit)
@@ -7390,7 +6770,6 @@ class LifeChatter(BaseChatter):
                                 LLMPayload(ROLE.ASSISTANT, Text(_SUSPEND_TEXT))
                             )
                         self._transition(rt, _Phase.WAIT_USER, stop_reason)
-                        await self._maybe_compact_runtime_context(llm_response)
                         await self._save_rolling_context_snapshot(llm_response)
                         return Wait()
                     # 提醒模型自己的文字尚未发送，工具名称与 schema 保持一致。
@@ -7409,12 +6788,10 @@ class LifeChatter(BaseChatter):
                             f"如决定等待，请调用 `{_PASS_AND_WAIT}`。）",
                         )
                     self._transition(rt, _Phase.FOLLOW_UP, "no tool call, follow-up scheduled")
-                    await self._maybe_compact_runtime_context(llm_response)
                     await self._save_rolling_context_snapshot(llm_response)
                     return Success("follow-up scheduled")
 
-                if not compression_turn_required:
-                    rt.consecutive_no_tool_rounds = 0
+                rt.consecutive_no_tool_rounds = 0
                 logger.debug(f"本轮调用: {[c.name for c in call_list]}")
 
                 # A same-turn visible reply has not observed the declared
@@ -7660,7 +7037,7 @@ class LifeChatter(BaseChatter):
                             terminal_initiative_outcome = outreach_outcome
                     if (
                         (
-                            technical_outcome == "delivery_unknown"
+                            technical_outcome in {"delivery_unknown", "delivery_pending"}
                             or (
                                 service is not None
                                 and initiative_outreach_occurrences
@@ -7674,12 +7051,12 @@ class LifeChatter(BaseChatter):
                                 )
                             )
                         )
-                        and self._is_visible_reply_action(executed_name)
+                        and self._is_outbound_action(executed_call)
                     ):
                         delivery_unknown_action = True
                         delivery_unknown_action_id = action_id
                         rt.must_reply = False
-                    if success and self._is_visible_reply_action(executed_name):
+                    if success and self._is_outbound_action(executed_call):
                         reply_entry = self._visible_text_reply_cache_entry(
                             executed_call,
                             stream_id,
@@ -7745,36 +7122,27 @@ class LifeChatter(BaseChatter):
                         f"LLM 调用 {call_name}，原因: {reason}，参数: {log_args}"
                     )
 
-                    if (
-                        compression_turn_required
-                        and not self._is_context_stewardship_call(call_name)
-                    ):
+
+
+                    if session_mail_turn and self._session_mail_blocks_action(call_name, usable_map):
                         await flush_parallel_calls()
-                        action_id = str(getattr(call, "id", "") or "")
-                        llm_response.add_payload(
-                            LLMPayload(
-                                ROLE.TOOL_RESULT,
-                                ToolResult(
-                                    value=(
-                                        "当前是主体连续性维护回合；普通表达和其他动作"
-                                        "均未执行。请先用 tool-read_context_group 阅读需要的"
-                                        "精确旧组，或调用 "
-                                        "action-author_self_continuity_checkpoint 亲自写下检查点。"
-                                    ),
-                                    call_id=action_id,
-                                    name=call_name,
-                                ),
-                            )
-                        )
-                        activity_outcomes[action_id] = {
+                        llm_response.add_payload(LLMPayload(
+                            ROLE.TOOL_RESULT,
+                            ToolResult(
+                                value="内部 Session 邮件没有外部回复目标。可以使用内部邮件回信。",
+                                call_id=call.id,
+                                name=call_name,
+                            ),
+                        ))
+                        activity_outcomes[str(call.id)] = {
                             "success": False,
-                            "technical_outcome": "context_stewardship_required",
+                            "technical_outcome": "session_mail_no_platform_target",
                         }
                         continue
 
                     if (
                         stateful_result_before_visible_reply
-                        and (self._is_visible_reply_action(call_name) or self._is_direct_outreach(call))
+                        and self._is_outbound_action(call)
                     ):
                         await flush_parallel_calls()
                         llm_response.add_payload(
@@ -7807,9 +7175,8 @@ class LifeChatter(BaseChatter):
                             and log_args.get("audience_ref") == qq_review.audience_ref
                         )
                         is_outreach = (
-                            recovery_tool == "nucleus_proactive_command"
+                            self._is_direct_outreach(call)
                             and not qq_review_outreach_attempted
-                            and log_args.get("action") in {"outreach.begin", "outreach.send"}
                             and log_args.get("audience_ref") == qq_review.audience_ref
                             and isinstance(log_args.get("surface_ref"), str)
                             and log_args["surface_ref"] in qq_review.alternative_surfaces
@@ -7835,7 +7202,29 @@ class LifeChatter(BaseChatter):
                         else:
                             qq_review_outreach_attempted = True
 
-                    if rt.revisit_reply_followup and self._is_visible_reply_action(call_name):
+                    if (
+                        initiative_outreach_occurrences
+                        and qq_review is None
+                        and self._is_direct_outreach(call)
+                    ):
+                        await flush_parallel_calls()
+                        llm_response.add_payload(LLMPayload(
+                            ROLE.TOOL_RESULT,
+                            ToolResult(
+                                value=(
+                                    "当前正在收尾一条已绑定会话的历史外联。"
+                                    "请用 action-life_send_text 向该会话发送，或选择结束。"
+                                ),
+                                call_id=call.id, name=call_name,
+                            ),
+                        ))
+                        activity_outcomes[str(call.id)] = {
+                            "success": False,
+                            "technical_outcome": "legacy_outreach_bound_to_current_surface",
+                        }
+                        continue
+
+                    if rt.revisit_reply_followup and self._is_outbound_action(call):
                         await flush_parallel_calls()
                         llm_response.add_payload(LLMPayload(
                             ROLE.TOOL_RESULT,
@@ -7866,7 +7255,7 @@ class LifeChatter(BaseChatter):
                             ToolResult(
                                 value=(
                                     "在意点只允许向已接收机会的当前已登记私聊发送不带引用的文本。"
-                                    "如需其他对象、渠道或操作，请用主动外联工具明确选择已授权的对象和渠道。"
+                                    "如需向其他对象或渠道发送文本，请用 action-life_send_to 显式选择已授权的会话。"
                                 ),
                                 call_id=call.id, name=call_name,
                             ),
@@ -7877,9 +7266,7 @@ class LifeChatter(BaseChatter):
                         }
                         continue
 
-                    if personal_only and (
-                        self._is_visible_reply_action(call_name) or self._is_direct_outreach(call)
-                    ):
+                    if personal_only and self._is_outbound_action(call):
                         await flush_parallel_calls()
                         current = service.personal_opportunity_current
                         still_current = False
@@ -7910,9 +7297,7 @@ class LifeChatter(BaseChatter):
                             }
                             continue
 
-                    if should_wait and self._is_visible_reply_action(
-                        str(call_name or "")
-                    ):
+                    if should_wait and self._is_outbound_action(call):
                         await flush_parallel_calls()
                         llm_response.add_payload(
                             LLMPayload(
@@ -7929,9 +7314,7 @@ class LifeChatter(BaseChatter):
                         )
                         continue
 
-                    if (delivery_unknown_action or qq_delivery_issue) and self._is_visible_reply_action(
-                        str(call_name or "")
-                    ):
+                    if (delivery_unknown_action or qq_delivery_issue) and self._is_outbound_action(call):
                         await flush_parallel_calls()
                         llm_response.add_payload(
                             LLMPayload(
@@ -8271,62 +7654,6 @@ class LifeChatter(BaseChatter):
                     outcomes=activity_outcomes,
                 )
 
-                if compression_turn_required:
-                    checkpoint_result = await self._maybe_compact_runtime_context(
-                        llm_response
-                    )
-                    checkpoint_installed = bool(
-                        checkpoint_result is not None
-                        and getattr(checkpoint_result, "triggered", False)
-                    )
-                    if checkpoint_installed:
-                        # Context maintenance does not spend the user's normal
-                        # expression rounds.  Re-run the still-pending initial
-                        # turn against the newly bounded, subject-authored
-                        # rolling context; only that exact-delivery turn may
-                        # flush the unread batch or advance its perception.
-                        self._append_follow_up_user_instruction(
-                            llm_response,
-                            _SUBJECT_CHECKPOINT_RESUME_TEXT,
-                        )
-                        rt.follow_up_rounds = 0
-                        rt.maintenance_rounds = 0
-                        self._transition(
-                            rt,
-                            _Phase.MODEL_TURN,
-                            "subject context checkpoint installed",
-                        )
-                        await self._save_rolling_context_snapshot(llm_response)
-                        return Success("subject context checkpoint installed")
-
-                    rt.maintenance_rounds += 1
-                    if rt.maintenance_rounds >= maintenance_limit:
-                        # This branch really ends the maintenance attempt, so a
-                        # TOOL_RESULT tail needs a closing assistant frame.
-                        # Continuing rounds deliberately keep TOOL_RESULT as
-                        # the causal boundary for the next assistant response.
-                        if self._has_tool_result_tail(llm_response):
-                            llm_response.add_payload(
-                                LLMPayload(ROLE.ASSISTANT, Text(_SUSPEND_TEXT))
-                            )
-                        self._transition(
-                            rt,
-                            _Phase.WAIT_USER,
-                            "subject context maintenance round limit reached",
-                        )
-                        await self._save_rolling_context_snapshot(llm_response)
-                        logger.warning(
-                            "主体连续性维护达到有界轮数，未执行普通动作；"
-                            "待处理消息仍保留"
-                        )
-                        return Wait()
-                    self._transition(
-                        rt,
-                        _Phase.MODEL_TURN,
-                        "subject context checkpoint still required",
-                    )
-                    await self._save_rolling_context_snapshot(llm_response)
-                    return Success("subject context maintenance continued")
 
                 if qq_review is not None:
                     if (
@@ -8379,13 +7706,13 @@ class LifeChatter(BaseChatter):
                         _Phase.WAIT_USER,
                         f"terminal tool failure: {terminal_tool_failure}",
                     )
-                    await self._maybe_compact_runtime_context(llm_response)
                     await self._save_rolling_context_snapshot(llm_response)
                     logger.warning(
                         "life_chatter 已终止不可继续的工具操作: "
                         f"{terminal_tool_failure}"
                     )
                     return Wait()
+
 
                 # pass 退出
                 if should_wait:
@@ -8394,7 +7721,6 @@ class LifeChatter(BaseChatter):
                             LLMPayload(ROLE.ASSISTANT, Text(_SUSPEND_TEXT))
                         )
                     self._transition(rt, _Phase.WAIT_USER, "pass_and_wait")
-                    await self._maybe_compact_runtime_context(llm_response)
                     await self._save_rolling_context_snapshot(llm_response)
                     return Wait()
 
@@ -8412,7 +7738,6 @@ class LifeChatter(BaseChatter):
                         _Phase.WAIT_USER,
                         "visible action delivery unknown",
                     )
-                    await self._maybe_compact_runtime_context(llm_response)
                     await self._save_rolling_context_snapshot(llm_response)
                     return Wait()
 
@@ -8445,7 +7770,6 @@ class LifeChatter(BaseChatter):
                         else "visible reply sent"
                     )
                     self._transition(rt, _Phase.WAIT_USER, reason)
-                    await self._maybe_compact_runtime_context(llm_response)
                     await self._save_rolling_context_snapshot(llm_response)
                     return Wait()
 
@@ -8463,7 +7787,6 @@ class LifeChatter(BaseChatter):
                             LLMPayload(ROLE.ASSISTANT, Text(_SUSPEND_TEXT))
                         )
                     self._transition(rt, _Phase.WAIT_USER, "max rounds reached")
-                    await self._maybe_compact_runtime_context(llm_response)
                     await self._save_rolling_context_snapshot(llm_response)
                     return Wait()
 
@@ -8474,7 +7797,6 @@ class LifeChatter(BaseChatter):
                     )
 
                 self._transition(rt, _Phase.FOLLOW_UP, "default loop continue")
-                await self._maybe_compact_runtime_context(llm_response)
                 await self._save_rolling_context_snapshot(llm_response)
                 return Success("follow-up scheduled")
 
@@ -8496,10 +7818,6 @@ class LifeChatter(BaseChatter):
                 logger.error(f"无法激活聊天流: {self.stream_id}")
                 yield Failure("无法激活聊天流")
                 return
-
-            # chatter 自身被唤醒时顺手摘取已完成结果，不再只依赖 heartbeat；
-            # timeout=0，不等待仍在运行的后台子代理。
-            await self._collect_completed_background_agent_results(service)
 
             # 无未读时不争抢全局锁，让其它聊天流可以立刻推进共享主意识。
             _, unread_msgs = await self.fetch_unreads()

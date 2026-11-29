@@ -30,7 +30,6 @@ _TODO_VERSION = 3
 _MAX_LIST_LIMIT = 40
 _MAX_OPEN_ITEMS = 40
 _MAX_CONTENT_BYTES = 400
-_BOARD_MAX_BYTES = 1024
 _TODO_WRITE_LOCK: asyncio.Lock | None = None
 
 TodoStatusLiteral = Literal["pending", "in_progress", "completed", "cancelled"]
@@ -82,10 +81,6 @@ def _clip_utf8(text: str, max_bytes: int) -> str:
         except UnicodeDecodeError:
             clipped = clipped[:-1]
     return ""
-
-
-def _utf8_size(text: str) -> int:
-    return len(text.encode("utf-8"))
 
 
 def _parse_datetime(value: str | None) -> datetime | None:
@@ -461,54 +456,6 @@ def apply_todo_write(
     return _sorted_todos(result)
 
 
-def format_todo_board(
-    todos: list[LifeTodo],
-    *,
-    max_bytes: int = _BOARD_MAX_BYTES,
-    include_closed: bool = False,
-) -> str | None:
-    """Compact current board. Technical status+id order; never ranking."""
-
-    visible = [
-        todo
-        for todo in _sorted_todos(todos)
-        if include_closed or todo.is_open()
-    ]
-    if not visible:
-        return None
-    budget = max(256, int(max_bytes))
-    marker = "### TODO 板"
-    intro = "这是你留下的工作板，不是任务队列，也不按重要性排序。"
-    shown: list[LifeTodo] = []
-    omitted: list[str] = []
-
-    def assemble(current: list[LifeTodo], missing: list[str]) -> str:
-        parts = [marker, intro]
-        if missing:
-            parts.append("omitted: " + ", ".join(missing))
-        for todo in current:
-            due = f" due={todo.due_at}" if todo.due_at else ""
-            parts.append(f"- [{todo.status}] `{todo.id}` {todo.content}{due}")
-        return "\n".join(parts).rstrip() + "\n"
-
-    for todo in visible:
-        trial = assemble([*shown, todo], omitted)
-        if _utf8_size(trial) <= budget:
-            shown.append(todo)
-            continue
-        omitted.append(todo.id)
-        trial_omit = assemble(shown, omitted)
-        if _utf8_size(trial_omit) <= budget:
-            continue
-        if shown:
-            moved = shown.pop()
-            omitted.insert(0, moved.id)
-    text = assemble(shown, omitted)
-    if _utf8_size(text) > budget:
-        text = _clip_utf8(text, budget)
-    return text
-
-
 def todo_health_snapshot(todos: list[LifeTodo]) -> dict[str, Any]:
     counts = {name: 0 for name in STATUS_ORDER}
     for todo in todos:
@@ -537,12 +484,11 @@ async def _reap_legacy_schedules(
     storage.legacy_schedule_ids = []
     storage.save(todos)
     try:
-        from .schedule_tools import LifeEngineManageScheduleTool
+        from .schedule_tools import remove_legacy_todo_schedule
 
-        tool = LifeEngineManageScheduleTool(plugin=plugin)
         for record_id in ids:
             try:
-                await tool.execute(action="delete", task_ref=record_id)
+                await remove_legacy_todo_schedule(plugin, record_id)
             except Exception:  # noqa: BLE001
                 logger.debug(
                     "legacy TODO schedule cleanup skipped: "

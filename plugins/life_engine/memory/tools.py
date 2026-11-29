@@ -1498,59 +1498,6 @@ class LifeEngineSearchMemoryTool(BaseTool):
             return False, {"error": f"搜索失败: {e}"}
 
 
-# ============================================================
-# nucleus_memory_stats - 记忆系统统计
-# ============================================================
-
-
-class LifeEngineMemoryStatsTool(BaseTool):
-    """读取统一记忆健康快照，不把任一投影冒充全部记忆。"""
-
-    tool_name: str = "nucleus_memory_stats"
-    tool_description: str = (
-        "读取统一、content-free 的记忆健康快照，包括权威后端、索引、Experience、"
-        "Witness、连续性与积压诊断。legacy graph 若存在只会作为明确标注的兼容投影；"
-        "健康状态和检索分数都不判断记忆的真值或重要性。"
-    )
-    chatter_allow: list[str] = ["life_engine_internal", "life_chatter"]
-
-    def __init__(self, plugin):
-        super().__init__(plugin)
-
-    async def _get_service(self) -> LifeMemoryService:
-        """获取记忆服务实例。"""
-        from ..service import LifeEngineService
-
-        service = LifeEngineService.get_instance()
-        memory_service = None if service is None else service.memory_service
-        if memory_service is None:
-            raise RuntimeError("记忆服务未初始化")
-        return memory_service
-
-    async def execute(self) -> tuple[bool, dict[str, Any]]:
-        """获取统一只读健康快照。"""
-        try:
-            service = await self._get_service()
-            snapshot = await service.health_snapshot()
-
-            return True, {
-                "action": "memory_stats",
-                "projection_kind": "memory_health_snapshot",
-                "authority": False,
-                "read_only": True,
-                "health": snapshot,
-            }
-
-        except Exception as e:
-            logger.error(f"获取统计失败: {e}", exc_info=True)
-            return False, {"error": f"获取统计失败: {e}"}
-
-
-# ============================================================
-# 工具注册列表
-# ============================================================
-
-
 _RELATION_VIEW_PROJECTION = "semantic-relation-view-v1"
 _RELATION_VIEW_MIN_BYTES = 2048
 _RELATION_VIEW_MAX_BYTES = 64 * 1024
@@ -2250,5 +2197,4 @@ class NucleusRelationsTool(BaseTool):
 MEMORY_TOOLS = [
     LifeEngineSearchMemoryTool,
     NucleusRelationsTool,
-    LifeEngineMemoryStatsTool,
 ]

@@ -160,7 +160,7 @@ async def test_native_heartbeat_session_recarries_exact_input_and_tool_turns(
 
     await _append_inbound(service, "native-inbound-a", "第一条事件，保留换行。\r\n")
     first_text, first = await service._run_heartbeat_round(
-        collect_background_agents=False
+        collect_background_missions=False
     )
     assert first is not None and first.committed
     assert first.content
@@ -181,7 +181,7 @@ async def test_native_heartbeat_session_recarries_exact_input_and_tool_turns(
 
     await _append_inbound(service, "native-inbound-b", "第二条新事件。")
     second_text, second = await service._run_heartbeat_round(
-        collect_background_agents=False
+        collect_background_missions=False
     )
     assert second is not None and second.committed
     assert second.content and second.delivery_id != first.delivery_id
@@ -205,7 +205,7 @@ async def test_native_heartbeat_session_recarries_exact_input_and_tool_turns(
     )
 
     quiet_text, quiet = await service._run_heartbeat_round(
-        collect_background_agents=False
+        collect_background_missions=False
     )
     assert quiet is not None and quiet.committed and not quiet.content
     assert quiet_text == "安静拍的想法。"

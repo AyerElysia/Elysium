@@ -11,7 +11,7 @@ from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.service.core import LifeEngineService
 from plugins.life_engine.service.event_builder import EventType, LifeEngineEvent
 from plugins.life_engine.tools.event_grep_tools import (
-    LifeEngineGrepEventsTool,
+    LifeEngineRecallContextTool,
     LifeEngineReadEventTool,
     grep_life_events,
 )
@@ -90,7 +90,7 @@ async def test_life_chatter_grep_defaults_to_current_stream() -> None:
 
     registry.register_life_engine_service(service)
 
-    tool = LifeEngineGrepEventsTool(plugin=SimpleNamespace())
+    tool = LifeEngineRecallContextTool(plugin=SimpleNamespace())
     tool.chat_stream = SimpleNamespace(stream_id="s1")
 
     ok, payload = await tool.execute(query="关键词")
@@ -113,7 +113,7 @@ async def test_heartbeat_grep_defaults_to_cross_stream() -> None:
 
     registry.register_life_engine_service(service)
 
-    tool = LifeEngineGrepEventsTool(plugin=SimpleNamespace())
+    tool = LifeEngineRecallContextTool(plugin=SimpleNamespace())
     ok, payload = await tool.execute(query="跨流关键词")
 
     assert ok is True
@@ -141,7 +141,7 @@ async def test_life_chatter_grep_includes_life_internal_events_by_default() -> N
 
     registry.register_life_engine_service(service)
 
-    tool = LifeEngineGrepEventsTool(plugin=SimpleNamespace())
+    tool = LifeEngineRecallContextTool(plugin=SimpleNamespace())
     tool.chat_stream = SimpleNamespace(stream_id="s1")
 
     ok, payload = await tool.execute(query="关键词")
@@ -166,10 +166,10 @@ async def test_life_chatter_grep_context_stays_in_current_stream() -> None:
 
     registry.register_life_engine_service(service)
 
-    tool = LifeEngineGrepEventsTool(plugin=SimpleNamespace())
+    tool = LifeEngineRecallContextTool(plugin=SimpleNamespace())
     tool.chat_stream = SimpleNamespace(stream_id="s1")
 
-    ok, payload = await tool.execute(query="目标", context_before=2, context_after=2)
+    ok, payload = await tool.execute(query="目标")
 
     assert ok is True
     assert isinstance(payload, dict)
@@ -188,8 +188,8 @@ async def test_life_engine_grep_can_search_tool_name() -> None:
 
     registry.register_life_engine_service(service)
 
-    tool = LifeEngineGrepEventsTool(plugin=SimpleNamespace())
-    ok, payload = await tool.execute(query="web_search", fields=["tool_name"])
+    tool = LifeEngineRecallContextTool(plugin=SimpleNamespace())
+    ok, payload = await tool.execute(query="web_search", event_types=["tool"])
 
     assert ok is True
     assert isinstance(payload, dict)

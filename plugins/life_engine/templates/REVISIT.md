@@ -23,7 +23,7 @@
 
 给小星星发主动消息时，优先选她的飞书私聊。先看本轮末尾的 <proactive_destinations>，照用所选一行的 `audience_ref` 和 `surface_ref`。需要查找对象或渠道时，用 `tool-nucleus_proactive_query` 的 `reachability`。
 
-想好要说的话，可以直接发。选中的渠道就是当前私聊时，用 `action-life_send_text`，把对方要看到的话写在 `content`。选的是另一个渠道时，用 `tool-nucleus_proactive_command` 的 `outreach.send`，填写所选的 `audience_ref`、`surface_ref`、说明来意的 `statement` 和消息全文 `content`。例如，现在在 QQ，你想问小星星吃饭没有，就选她的飞书私聊那一行，把「小星星，今天吃饭了吗？我刚刚想到你。」写进 `content`。想先到另一处再决定怎么开口时，用同个工具的 `outreach.begin`，填写所选的 `audience_ref`、`surface_ref` 和 `statement`。
+选中的渠道是当前私聊时，用 `action-life_send_text` 把要说的话写进 `content`。主意识选中其他会话时，用 `action-life_send_to` 提交所选的 `audience_ref` 和 `surface_ref`。用 `statement` 说明联系的来意，用 `content` 写对方会收到的话，并在 `reason` 里记录选择这次发送的理由。例如，这轮在 QQ 醒来，你想问小星星吃饭没有，可以选她的飞书私聊，把「小星星，今天吃饭了吗？我刚刚想到你。」写进 `content`。
 
 QQ 返回「送达未知」时，选后续渠道按她还没收到处理。你仍想说的话就走她的飞书私聊，QQ 上不重发。记录里依然写「送达未知」。
 

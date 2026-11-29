@@ -1,4 +1,4 @@
-"""One bounded subject care pool and the quiet-time emergence reservation."""
+"""Bounded care pool, window draws, and their delivery state."""
 
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ _ITEM_ID = re.compile(r"care_[0-9a-f]{32}")
 _ITEM_HISTORY_PREFIX = "care-pool:item:"
 _WINDOW_DELIVERY_NAMESPACE = "life_engine.care_pool.window_delivery"
 _WINDOW_ITEM_DELIVERY_NAMESPACE = "life_engine.care_pool.window_item_delivery"
+_ROUND_DELIVERY_NAMESPACE = "life_engine.care_pool.round_delivery."
 _RENEWAL_DELIVERY_NAMESPACE = "life_engine.care_pool.renewal_delivery"
 
 
@@ -162,6 +163,8 @@ class _WindowAppearance:
     renewal: _Renewal | None = None
     skipped: bool = False
     legacy_inbound_id: str | None = None
+    attempt: int = 0
+    draw_round: int | None = None
 
     @property
     def item_id(self) -> str | None:
@@ -211,6 +214,7 @@ class _State:
     renewals: tuple[_Renewal, ...] = ()
     pending: tuple[_Item, ...] = ()
     window: _WindowPlan | None = None
+    draw_round: int = 1
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -219,6 +223,7 @@ class _State:
             "renewals": [asdict(renewal) for renewal in self.renewals],
             "pending": [asdict(item) for item in self.pending],
             "window": asdict(self.window) if self.window else None,
+            "draw_round": self.draw_round,
         }
 
 
@@ -323,7 +328,10 @@ class CarePool:
             pending = tuple(_Item(**item) for item in record.payload.get("pending", []))
             raw_window = record.payload.get("window")
             window = _WindowPlan.load(raw_window) if raw_window is not None else None
-            return _State(record.revision, items, quiet, renewals, pending, window)
+            draw_round = record.payload.get("draw_round", 1)
+            if type(draw_round) is not int or draw_round < 1:
+                raise ValueError("CarePoolDrawRoundInvalid")
+            return _State(record.revision, items, quiet, renewals, pending, window, draw_round)
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeStateCorrupt("CarePoolStateInvalid") from exc
 
@@ -633,11 +641,30 @@ class CarePool:
         )
         return receipt.updated_at if receipt else await self._delivery(renewal.emergence_id)
 
+    async def _seen_items(self, draw_round: int) -> frozenset[str]:
+        """Read the confirmed items of one round from the exact delivery transaction."""
+        async with self._store.runtime.unit_of_work() as uow:
+            result = await uow.session.execute(
+                text(
+                    """SELECT namespace, state_key, revision, schema_version,
+                              payload_json, payload_sha256, updated_at
+                       FROM runtime_states WHERE namespace = :namespace"""
+                ),
+                {"namespace": f"{_ROUND_DELIVERY_NAMESPACE}{draw_round}"},
+            )
+            items = {
+                self._store._state_from_row(row).payload.get("item_id")
+                for row in result.mappings()
+            }
+        if any(not isinstance(item, str) or not _ITEM_ID.fullmatch(item) for item in items):
+            raise RuntimeStateCorrupt("CarePoolRoundReceiptInvalid")
+        return frozenset(items)
+
     @classmethod
     def delivery_receipt_writes(
         cls, event: LifeEvent, *, target: str,
     ) -> tuple[dict[str, Any], ...]:
-        """Commit the draw index, item and renewal alongside the exact session receipt."""
+        """Commit the slot, item and draw round alongside the exact session receipt."""
         key = event.metadata.get("care_window_key")
         if not is_care_emergence(event) or not isinstance(key, str) or not key:
             return ()
@@ -652,16 +679,31 @@ class CarePool:
         renewal_id = event.metadata.get("care_renewal_id")
         if isinstance(renewal_id, str) and renewal_id:
             claims.append((_RENEWAL_DELIVERY_NAMESPACE, renewal_id))
-        return tuple(
+        payload = {"occurrence_id": event.occurrence_id, "target": target}
+        writes = [
             {
                 "namespace": namespace,
                 "state_key": _digest(claim),
                 "expected_revision": 0,
                 "schema_version": _SCHEMA,
-                "payload": {"occurrence_id": event.occurrence_id, "target": target},
+                "payload": payload,
             }
             for namespace, claim in claims
-        )
+        ]
+        draw_round = event.metadata.get("care_draw_round")
+        if draw_round is not None and target == "chatter":
+            if type(draw_round) is not int or draw_round < 1:
+                raise ValueError("CarePoolDrawRoundInvalid")
+            # Key by occurrence so a late confirmation can still be audited.
+            # Candidate selection reduces the receipts to distinct item IDs.
+            writes.append({
+                "namespace": f"{_ROUND_DELIVERY_NAMESPACE}{draw_round}",
+                "state_key": _digest(event.occurrence_id),
+                "expected_revision": 0,
+                "schema_version": _SCHEMA,
+                "payload": {**payload, "item_id": item_id},
+            })
+        return tuple(writes)
 
     async def renew(
         self,
@@ -675,7 +717,7 @@ class CarePool:
         emergence_id: str,
         reason: str,
     ) -> dict[str, Any]:
-        """Schedule one additional emergence after a published opportunity."""
+        """Keep an active item after it emerged, or schedule a legacy quiet-time renewal."""
 
         for value in (actor, operation_id, source_occurrence_id, source_instance_id, emergence_id, reason):
             _text(value, maximum=512, required=True)
@@ -706,34 +748,12 @@ class CarePool:
             if not any(item.item_id == item_id for item in state.items):
                 raise CareItemUnavailable("CareItemUnavailable")
 
-            active: list[_Renewal] = []
-            for existing in state.renewals:
-                if existing.item_id != item_id:
-                    active.append(existing)
-                elif existing.origin_id == emergence_id:
-                    prior = await self._events.get_by_occurrence_id(occurrence)
-                    if prior is None:
-                        raise RuntimeStateCorrupt("CarePoolRenewalReceiptMissing")
-                    return self._replay(prior, fingerprint, kind=CARE_POOL_RENEWAL_EVENT)
-                elif not await self._renewal_delivery(existing):
-                    if existing.emergence_id not in (
-                        emergence_id, origin.metadata.get("care_renewal_id"),
-                    ):
-                        raise CarePoolOperationConflict("CarePoolItemAlreadyRenewed")
-                    # Preserve the current occurrence until its heartbeat commits.
-                    active.append(existing)
             if not (
                 self._matches_emergence(origin, state, allow_updated_item=True)
                 or await self._delivery(emergence_id)
             ):
                 raise CareItemUnavailable("CarePoolEmergenceUnavailable")
 
-            if renewal is None:
-                eligible = now
-                if not self.window_scheduling_enabled:
-                    delay = self._sample_minutes(self._quiet_min, self._quiet_max)
-                    eligible += timedelta(minutes=delay)
-                renewal = _Renewal(item_id, emergence_id, eligible.isoformat())
             receipt = {
                 "action": "keep",
                 "item_id": item_id,
@@ -741,9 +761,30 @@ class CarePool:
                 "mutation_occurrence_id": occurrence,
             }
             if self.window_scheduling_enabled:
-                receipt.update(status="pending_appearance_window", not_before=renewal.due_at)
+                receipt["status"] = "kept_in_pool"
+                next_state = state
             else:
+                active: list[_Renewal] = []
+                for existing in state.renewals:
+                    if existing.item_id != item_id:
+                        active.append(existing)
+                    elif existing.origin_id == emergence_id:
+                        prior = await self._events.get_by_occurrence_id(occurrence)
+                        if prior is None:
+                            raise RuntimeStateCorrupt("CarePoolRenewalReceiptMissing")
+                        return self._replay(prior, fingerprint, kind=CARE_POOL_RENEWAL_EVENT)
+                    elif not await self._renewal_delivery(existing):
+                        if existing.emergence_id not in (
+                            emergence_id, origin.metadata.get("care_renewal_id"),
+                        ):
+                            raise CarePoolOperationConflict("CarePoolItemAlreadyRenewed")
+                        active.append(existing)
+                if renewal is None:
+                    delay = self._sample_minutes(self._quiet_min, self._quiet_max)
+                    due = now + timedelta(minutes=delay)
+                    renewal = _Renewal(item_id, emergence_id, due.isoformat())
                 receipt["next_due_at"] = renewal.due_at
+                next_state = replace(state, renewals=(*active, renewal))
             event = LifeEvent(
                 event_id=occurrence,
                 occurrence_id=occurrence,
@@ -764,7 +805,7 @@ class CarePool:
                 },
             )
             try:
-                await self._commit_change(replace(state, renewals=(*active, renewal)), event)
+                await self._commit_change(next_state, event)
             except (RuntimeStateConflict, LifeEventOccurrenceConflict):
                 continue
             return {**receipt, "idempotent_replay": False}
@@ -909,7 +950,8 @@ class CarePool:
     def _window_emergence(self, key: str, appearance: _WindowAppearance) -> LifeEvent | None:
         legacy = appearance.legacy_inbound_id is not None
         identity = appearance.legacy_inbound_id if legacy else appearance.index
-        occurrence_id = f"chat:care-emergence:window:{_digest(_json([key, identity]))}"
+        parts = [key, identity, appearance.attempt] if appearance.attempt else [key, identity]
+        occurrence_id = f"chat:care-emergence:window:{_digest(_json(parts))}"
         if appearance.renewal is not None:
             base = appearance.renewal.emergence()
             event = replace(
@@ -926,90 +968,92 @@ class CarePool:
         else:
             return None
         timing = {"care_inbound_id": identity} if legacy else {"care_window_index": identity}
+        if appearance.draw_round is not None:
+            timing["care_draw_round"] = appearance.draw_round
         return replace(event, metadata={**event.metadata, "care_window_key": key, **timing})
 
     async def _window_selections(
         self, plan: _WindowPlan, state: _State, now: datetime,
-    ) -> tuple[_WindowPlan, tuple[LifeEvent, ...]]:
-        claimed_items = {
-            appearance.item_id for appearance in plan.appearances if appearance.item_id is not None
-        }
-        settled = set()
-        for appearance in plan.appearances:
-            if _time(appearance.due_at) > now and appearance.index != 0:
-                continue
-            receipt = await self._window_receipt(plan.key, appearance.index)
-            if receipt is None:
-                continue
-            settled.add(appearance.index)
-            if appearance.item_id is None:
-                # A pre-quota receipt can exist even if its old plan is unavailable.
-                occurrence_id = receipt.payload.get("occurrence_id")
-                if isinstance(occurrence_id, str):
-                    event = await self._events.get_by_occurrence_id(occurrence_id)
-                    if event is not None and is_care_emergence(event):
-                        item_id = event.metadata.get("care_item_id")
-                        if isinstance(item_id, str):
-                            claimed_items.add(item_id)
-
-        if all(
-            appearance.skipped or appearance.index in settled or _time(appearance.due_at) > now
+    ) -> tuple[_State, tuple[LifeEvent, ...]]:
+        receipts = {
+            appearance.index: await self._window_receipt(plan.key, appearance.index)
             for appearance in plan.appearances
-        ):
-            return plan, ()
+            if _time(appearance.due_at) <= now and not appearance.skipped
+        }
+        if all(receipts.values()):
+            return replace(state, window=plan, renewals=()), ()
 
-        visible_ids = {item.item_id for item in state.items}
-        pending = [
-            renewal for renewal in state.renewals
-            if renewal.item_id in visible_ids and not await self._renewal_delivery(renewal)
-        ]
+        visible = {item.item_id: item for item in state.items}
+        draw_round = state.draw_round
+        seen = await self._seen_items(draw_round)
+        claimed: set[str] = set()
+        settled: set[int] = set()
         decided = []
-        available = []
         for appearance in plan.appearances:
+            receipt = receipts.get(appearance.index)
+            item_id = appearance.item_id
+            if receipt is not None:
+                settled.add(appearance.index)
+                if item_id is None:
+                    occurrence_id = receipt.payload.get("occurrence_id")
+                    if isinstance(occurrence_id, str):
+                        event = await self._events.get_by_occurrence_id(occurrence_id)
+                        if event is not None and is_care_emergence(event):
+                            item_id = event.metadata.get("care_item_id")
+            elif item_id is not None and (
+                item_id not in visible
+                or (appearance.draw_round == draw_round and item_id in seen)
+            ):
+                appearance = _WindowAppearance(
+                    appearance.index, appearance.due_at, attempt=appearance.attempt + 1,
+                )
+                item_id = None
+            elif appearance.selection is not None and appearance.selection != visible[item_id]:
+                # A changed version gets a new immutable occurrence for the same draw.
+                appearance = _WindowAppearance(
+                    appearance.index, appearance.due_at,
+                    selection=visible[item_id], attempt=appearance.attempt + 1,
+                    draw_round=draw_round,
+                )
+            if item_id is not None:
+                claimed.add(item_id)
+            decided.append(appearance)
+
+        available = []
+        for index, appearance in enumerate(decided):
             if _time(appearance.due_at) > now or appearance.skipped or appearance.index in settled:
-                decided.append(appearance)
                 continue
             if appearance.item_id is None:
-                appearance = self._pick_window_candidate(appearance, state, pending, claimed_items, now)
-            decided.append(appearance)
-            item_id = appearance.item_id
+                unclaimed = tuple(item for item in state.items if item.item_id not in claimed)
+                if not unclaimed:
+                    decided[index] = replace(appearance, skipped=True)
+                    continue
+                eligible = tuple(item for item in unclaimed if item.item_id not in seen)
+                if not eligible:
+                    if any(item_id not in seen for item_id in visible):
+                        # The rest of this round has already been drawn in this window.
+                        continue
+                    draw_round += 1
+                    seen = frozenset()
+                    eligible = unclaimed
+                chosen = self._pick(eligible)
+                claimed.add(chosen.item_id)
+                appearance = replace(appearance, selection=chosen, draw_round=draw_round)
+                decided[index] = appearance
             event = self._window_emergence(plan.key, appearance)
             if (
-                item_id is not None and event is not None and self._matches_emergence(event, state)
-                and (appearance.renewal is None or appearance.renewal in pending)
-                and not await self._window_item_delivered(plan.key, item_id)
+                event is not None
+                and (appearance.renewal is None or not await self._renewal_delivery(appearance.renewal))
+                and not await self._window_item_delivered(plan.key, appearance.item_id)
             ):
                 available.append(event)
-        return replace(plan, appearances=tuple(decided)), tuple(available)
-
-    def _pick_window_candidate(
-        self, appearance: _WindowAppearance, state: _State, pending: list[_Renewal],
-        claimed_items: set[str], now: datetime,
-    ) -> _WindowAppearance:
-        renewal = min(
-            (
-                item for item in pending
-                if item.item_id not in claimed_items and _time(item.due_at) <= now
-            ),
-            key=lambda item: _time(item.due_at),
-            default=None,
-        )
-        if renewal is not None:
-            claimed_items.add(renewal.item_id)
-            return replace(appearance, renewal=renewal)
-        pending_items = {item.item_id for item in pending}
-        eligible = tuple(
-            item for item in state.items
-            if item.item_id not in claimed_items and item.item_id not in pending_items
-        )
-        if not eligible:
-            return replace(appearance, skipped=True)
-        chosen = self._pick(eligible)
-        claimed_items.add(chosen.item_id)
-        return replace(appearance, selection=chosen)
+        return replace(
+            state, window=replace(plan, appearances=tuple(decided)), draw_round=draw_round,
+            renewals=(),
+        ), tuple(available)
 
     async def reserve_window_emergences(self) -> tuple[LifeEvent, ...]:
-        """Persist the open window's schedule and reserve each due pick at most once."""
+        """Persist the active window and draw without replacement across windows."""
         if self._schedule is None:
             return ()
         now = self._now().astimezone(UTC)
@@ -1026,10 +1070,10 @@ class CarePool:
                     retained = plan.appearances if plan is not None and plan.key == slot.key else ()
                     sampled = self._sample_window_plan(slot, now, retained)
                 plan = sampled
-            plan, available = await self._window_selections(plan, state, now)
-            if plan != state.window:
+            proposed, available = await self._window_selections(plan, state, now)
+            if proposed != state:
                 try:
-                    await self._store.put_state(**self._state_write(replace(state, window=plan)))
+                    await self._store.put_state(**self._state_write(proposed))
                 except RuntimeStateConflict:
                     continue
             return available
@@ -1186,6 +1230,10 @@ class CarePool:
             or not self._same_emergence(event, self._window_emergence(plan.key, appearance))
             or await self._window_receipt(plan.key, appearance.index)
             or await self._window_item_delivered(plan.key, appearance.item_id)
+        ):
+            return False
+        if appearance.draw_round is not None and appearance.item_id in await self._seen_items(
+            appearance.draw_round,
         ):
             return False
         return appearance.renewal is None or not await self._renewal_delivery(appearance.renewal)

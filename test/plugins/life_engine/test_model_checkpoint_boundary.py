@@ -25,26 +25,36 @@ from plugins.life_engine.service.heartbeat_rolling import (
 from src.kernel.llm import ROLE, LLMPayload, ReasoningText, Text, ToolCall
 
 
-def _envelope(*, digest_valid=True):
-    text = "synthetic ordinary model answer: 雨声\r\n原字节"
+def _envelope(
+    *,
+    digest_valid=True,
+    text="synthetic ordinary model answer: 雨声\r\n原字节",
+    group_refs=("ctxg_" + "0" * 64,),
+    revision=29,
+    actor="chat_global",
+    namespace="life_heartbeat.context_archive",
+    source_manifest_sha256="fixture-legacy-manifest",
+):
+    """Return synthetic bytes in the pre-migration v1 snapshot format."""
     body = {
         "schema": CHECKPOINT_SCHEMA,
-        "revision": 29,
-        "actor_consciousness_instance_id": "chat_global",
+        "revision": revision,
+        "actor_consciousness_instance_id": actor,
         "continuity_text": text,
         "continuity_text_sha256": (
             hashlib.sha256(text.encode()).hexdigest() if digest_valid else "bad"
         ),
-        "released_group_refs": ["ctxg_" + "0" * 64],
+        "source_manifest_sha256": source_manifest_sha256,
+        "released_group_refs": list(group_refs),
         "exact_archive": {
-            "namespace": "life_heartbeat.context_archive",
-            "state_keys": ["ctxg_" + "0" * 64],
+            "namespace": namespace,
+            "state_keys": list(group_refs),
         },
     }
     return (
         CHECKPOINT_OPEN
         + "\n"
-        + json.dumps(body, ensure_ascii=False)
+        + json.dumps(body, ensure_ascii=False, sort_keys=True, indent=2)
         + "\n"
         + CHECKPOINT_CLOSE
     )

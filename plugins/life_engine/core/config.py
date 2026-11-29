@@ -139,10 +139,6 @@ class LifeEngineConfig(BaseConfig):
             "router_context_projection_timeout_seconds",
             "subject_context_projection_task_name",
             "subject_context_projection_timeout_seconds",
-            "enable_sub_agent",
-            "sub_agent_task_name",
-            "sub_agent_allow_mcp",
-            "sub_agent_default_max_rounds",
             "enable_mcp",
         },
         "multimodal": {
@@ -152,10 +148,6 @@ class LifeEngineConfig(BaseConfig):
             "native_video",
             "native_audio",
             "max_images_per_payload",
-        },
-        "media_observer": {
-            "enabled",
-            "task_name",
         },
         "screen": {
             "enabled",
@@ -696,45 +688,6 @@ class LifeEngineConfig(BaseConfig):
             description="退役兼容字段；心跳不再注入近期聊天流目标列表。",
         )
 
-    @config_section("narrative")
-    class NarrativeSection(SectionBase):
-        """沉淀器（长河→自我叙事）配置。"""
-
-        enabled: bool = Field(
-            default=True,
-            description="是否启用沉淀器：低频回望长河，由她自己写下叙事。",
-        )
-
-        inject_to_heartbeat: bool = Field(
-            default=True,
-            description="是否在心跳 prompt 中呈现「回望长河」段落（仅在到期时出现）。",
-        )
-
-        min_interval_hours: float = Field(
-            default=20.0,
-            ge=1.0,
-            description="两次沉淀之间的最小间隔小时数——回望是低频的，不是每次心跳的作业。",
-        )
-
-        min_moments: int = Field(
-            default=3,
-            ge=1,
-            description="长河中至少累积多少条未沉淀留痕，才呈现回望邀请。",
-        )
-
-        invite_cooldown_hours: float = Field(
-            default=6.0,
-            ge=0.5,
-            description="回望邀请呈现后，多少小时内不再重复呈现（她有不回应的自由）。",
-        )
-
-        max_moments_shown: int = Field(
-            default=12,
-            ge=1,
-            le=50,
-            description="回望段落最多摆出多少条未沉淀留痕。",
-        )
-
     @config_section("opportunity")
     class OpportunitySection(SectionBase):
         """Explicit migration switch; subject capability choices live in storage."""
@@ -746,6 +699,29 @@ class LifeEngineConfig(BaseConfig):
         poll_interval_seconds: float = Field(
             default=5.0, ge=1.0, le=60.0,
             description="仅扫描工程到期事实的间隔，不是认知LLM执行频率。",
+        )
+        session_mail_enabled: bool = Field(
+            default=False,
+            description="启用主意识与心跳的系统内 Session 通信。",
+        )
+        plans_enabled: bool = Field(
+            default=False,
+            description="启用计划池和心跳 Goal，结果沿 Session 通信回传。",
+        )
+        plan_pool_capacity: int = Field(
+            default=5,
+            ge=1,
+            le=64,
+            description="未结束计划的最大数量。达到容量时拒绝接纳新的计划。",
+        )
+        plan_resume_seconds: int = Field(
+            default=300,
+            ge=1,
+            description="一个 Goal 执行段结束后再次尝试推进的间隔秒数。",
+        )
+        plan_blocked_windows: list[str] = Field(
+            default_factory=list,
+            description="每天暂停唤醒计划的时间段，例如 00:00-08:00，空列表表示不限。",
         )
         silence_revisit_enabled: bool = Field(
             default=False,
@@ -832,6 +808,8 @@ class LifeEngineConfig(BaseConfig):
                 DailyWindows(
                     timezone, self.care_windows, allow_full_day=True, reject_overlap=True,
                 )
+            if self.plan_blocked_windows:
+                DailyWindows(timezone, self.plan_blocked_windows)
             return self
 
     @config_section("learning")
@@ -1278,21 +1256,39 @@ class LifeEngineConfig(BaseConfig):
             ),
         )
 
+        context_compaction_attempt_timeout_seconds: int = Field(
+            default=120,
+            ge=1,
+            description=(
+                "主意识专用压缩请求的一次模型调用上限，单位为秒。"
+                "也受当前会话步总预算限制。"
+            ),
+        )
+
+        context_checkpoint_cooldown_seconds: int = Field(
+            default=7200,
+            ge=0,
+            description=(
+                "同一段旧历史压缩失败后，"
+                "两次自动压缩尝试至少间隔的秒数。"
+                "0 表示关闭此冷却。"
+            ),
+        )
+
+        context_compaction_keep_recent_tokens: int = Field(
+            default=20_000,
+            ge=1,
+            description="自动压缩后原样保留的近期历史 token 预算，完整轮次优先。",
+        )
+
         context_pressure_ratio: float = Field(
             default=0.75,
             ge=0.1,
             le=0.99,
             description=(
-                "当前任务 token 预算达到该比例时，向主体提供一次 content-free 容量清单；"
-                "它不判断重要性，也不自动触发释放。"
+                "当前任务 token 预算达到该比例时，在轮次之间触发自动压缩；"
+                "由主体亲自书写连续性说明后才提交。"
             ),
-        )
-
-        context_pressure_max_groups: int = Field(
-            default=24,
-            ge=1,
-            le=64,
-            description="容量清单单次最多列出的精确上下文组引用数。",
         )
 
         self_continuity_checkpoint_max_bytes: int = Field(
@@ -1304,63 +1300,10 @@ class LifeEngineConfig(BaseConfig):
             ),
         )
 
-        context_emergency_reference_max_bytes: int = Field(
-            default=8 * 1024,
-            ge=256,
-            le=32 * 1024,
-            description=(
-                "容量通知及模型/快照硬边界兜底投影的 UTF-8 上限；"
-                "只能包含 hash/ref/计数，不能复制正文。"
-            ),
-        )
-
-        context_compression_max_groups: int = Field(
-            default=12,
-            ge=1,
-            description=(
-                "兼容旧配置：机械兜底最多列出的旧组引用数；不再生成语义摘要。"
-            ),
-        )
-
-        context_compression_max_part_chars: int = Field(
-            default=360,
-            ge=16,
-            description="退役兼容字段：主体自述连续性不会按字符裁剪并拼接旧内容。",
-        )
-
         rolling_context_snapshot_char_budget: int = Field(
             default=320_000,
             ge=1_000,
             description="life_chatter 滚动上下文快照的序列化硬上限字符预算。",
-        )
-
-        context_compaction_enabled: bool = Field(
-            default=True,
-            description="退役兼容字段：不再允许基础设施自动生成语义压缩。",
-        )
-
-        context_compaction_trigger_chars: int = Field(
-            default=120_000,
-            ge=1_000,
-            description="退役兼容字段：容量压力改按任务 token 预算计算。",
-        )
-
-        context_compaction_target_chars: int = Field(
-            default=80_000,
-            ge=500,
-            description="退役兼容字段：基础设施不再决定语义压缩目标。",
-        )
-
-        context_compaction_min_recent_groups: int = Field(
-            default=2,
-            ge=1,
-            description="退役兼容字段：主体通过精确 group_ref 决定释放与保留。",
-        )
-
-        context_compaction_summary_max_chars: int = Field(
-            default=12_000,
-            ge=200,
-            description="退役兼容字段：系统不再生成 summary 正文。",
         )
 
         recent_history_tail_messages: int = Field(
@@ -1429,47 +1372,27 @@ class LifeEngineConfig(BaseConfig):
             description="Timeout for one subject-context projection model attempt.",
         )
 
-        enable_sub_agent: bool = Field(
-            default=False,
-            description=(
-                "是否允许 life_chatter 调用子代理（life_run_agent）。"
-                "开启后 life_chatter 表达层可以把复杂多步任务委托给独立子代理执行，"
-                "子代理拥有独立 LLM 上下文，支持同步等待或后台运行。"
-            ),
-        )
-
-        sub_agent_task_name: str = Field(
-            default="agent",
-            description=(
-                "子代理创建 LLM request 时使用的模型任务名，对应 "
-                "config/models.toml 中的 tasks key。"
-                "留空时回退为 agent。"
-            ),
-        )
-
-        sub_agent_allow_mcp: bool = Field(
-            default=True,
-            description=(
-                "子代理是否可以使用 MCP 工具。"
-                "开启后 life_run_agent 的 mcp_servers 参数生效，可把指定 MCP 服务器能力委托给子代理。"
-            ),
-        )
-
-        sub_agent_default_max_rounds: int = Field(
-            default=8,
-            ge=1,
-            le=30,
-            description="life_run_agent 默认最大工具调用轮数；调用时可被 max_rounds 参数覆盖。",
-        )
-
         enable_mcp: bool = Field(
             default=True,
             description=(
-                "是否允许 life_chatter 主代理直接看到非 defer_loading 的 MCP 工具。"
-                "关闭后所有 MCP 工具都不会出现在 life_chatter 的工具列表里，"
-                "需要通过 life_run_agent 委托给子代理使用。"
+                "是否允许 life_chatter 看到非延迟加载的 MCP 工具。"
+                "关闭后所有 MCP 工具都不会出现在 life_chatter 的工具列表里。"
             ),
         )
+
+        @model_validator(mode="before")
+        @classmethod
+        def _drop_retired_sub_agent_settings(cls, value: object) -> object:
+            """Accept TOML written before the standalone delegation tool was retired."""
+            if not isinstance(value, dict):
+                return value
+            retired_fields = (
+                "enable_sub_agent",
+                "sub_agent_task_name",
+                "sub_agent_allow_mcp",
+                "sub_agent_default_max_rounds",
+            )
+            return {key: item for key, item in value.items() if key not in retired_fields}
 
     @config_section("multimodal")
     class MultimodalSection(SectionBase):
@@ -1542,144 +1465,6 @@ class LifeEngineConfig(BaseConfig):
         unsupported_audio_placeholder: str = Field(
             default="[语音消息]",
             description="未知/不支持的音频格式（如 silk/amr）降级为该文本占位。",
-        )
-
-    @config_section("media_observer")
-    class MediaObserverSection(SectionBase):
-        """life_chatter 按需观察图片/视频/语音的专用子代理配置。"""
-
-        enabled: bool = Field(
-            default=True,
-            description="是否启用 life_chatter 的按需媒体观察工具。",
-        )
-        task_name: str = Field(
-            default="vision",
-            description="兼容旧配置保留；当前 inspect_media 不再调用媒体观察子代理模型。",
-        )
-        fallback_task_name: str = Field(
-            default="agent",
-            description="兼容旧配置保留；当前 inspect_media 不再调用降级整合模型。",
-        )
-        max_image_bytes: int = Field(
-            default=12 * 1024 * 1024,
-            ge=1,
-            description="单张图片/表情包允许传给原生观察模型的最大字节数。",
-        )
-        max_audio_bytes: int = Field(
-            default=30 * 1024 * 1024,
-            ge=1,
-            description="单段音频允许传给原生观察模型的最大字节数。",
-        )
-        max_video_bytes: int = Field(
-            default=200 * 1024 * 1024,
-            ge=1,
-            description="单个视频允许传给原生观察模型或降级摘要链路的最大字节数。",
-        )
-        fallback_video_frames: int = Field(
-            default=4,
-            ge=1,
-            le=12,
-            description="视频不走原生输入时，降级抽取的最大关键帧数量。",
-        )
-
-    @config_section("screen")
-    class ScreenSection(SectionBase):
-        """电脑屏幕观察工具配置。"""
-
-        enabled: bool = Field(
-            default=False,
-            description="是否启用 nucleus_view_screen，让 life_chatter / life heartbeat 可按需截取并观察当前电脑屏幕。",
-        )
-
-        capture_method: str = Field(
-            default="auto",
-            description="截屏方式：auto / ffmpeg / grim / pil / powershell。"
-            "auto 模式在 WSL 环境下自动优先使用 powershell（避免 x11grab 黑屏问题）；"
-            "非 WSL 环境下优先使用 ffmpeg。"
-            "powershell 仅在 WSL（Windows Subsystem for Linux）中有效，通过 .NET SetProcessDPIAware 截取完整物理分辨率桌面。",
-        )
-
-        display: str = Field(
-            default="",
-            description="X11 DISPLAY。留空时读取环境变量 DISPLAY，仍为空则回退到 :0。",
-        )
-
-        screen_width: int = Field(
-            default=0,
-            ge=0,
-            description="截屏宽度。0 表示自动从 xdpyinfo 检测，检测失败时回退到 2560。",
-        )
-
-        screen_height: int = Field(
-            default=0,
-            ge=0,
-            description="截屏高度。0 表示自动从 xdpyinfo 检测，检测失败时回退到 1440。",
-        )
-
-        max_width: int = Field(
-            default=2560,
-            ge=0,
-            description="截图进入视觉模型前的最大宽度。0 表示不缩放。",
-        )
-
-        max_height: int = Field(
-            default=1600,
-            ge=0,
-            description="截图进入视觉模型前的最大高度。0 表示不缩放。2K/高分屏默认完整保留。",
-        )
-
-        output_format: str = Field(
-            default="png",
-            description="截图图片格式：png / jpeg / webp。默认 png，适合看代码和文字。",
-        )
-
-        jpeg_quality: int = Field(
-            default=92,
-            ge=1,
-            le=100,
-            description="jpeg/webp 输出质量。",
-        )
-
-        capture_cursor: bool = Field(
-            default=True,
-            description="ffmpeg x11grab 截图时是否包含鼠标指针。",
-        )
-
-        capture_timeout_seconds: int = Field(
-            default=20,
-            ge=1,
-            description="截屏命令超时时间。",
-        )
-
-        native_when_available: bool = Field(
-            default=True,
-            description="auto 模式下优先用 screen.native_task_name 指定的模型任务原生看图；与 life_chatter 原生媒体注入开关独立。",
-        )
-
-        native_task_name: str = Field(
-            default="",
-            description="原生看屏幕使用的模型任务名。留空时使用 [model].task_name。",
-        )
-
-        fallback_task_name: str = Field(
-            default="vision",
-            description="原生不可用或失败时使用的 VLM 降级模型任务名。",
-        )
-
-        save_latest: bool = Field(
-            default=False,
-            description="是否把最近一次截图保存到 workspace。默认 false，避免无意持久化屏幕隐私。",
-        )
-
-        latest_path: str = Field(
-            default="screenshots/latest_screen.png",
-            description="save_latest=true 时的 workspace 相对保存路径。",
-        )
-
-        max_observation_chars: int = Field(
-            default=2400,
-            ge=200,
-            description="工具返回给 LLM 的屏幕观察摘要最大字符数。",
         )
 
     @config_section("drives")
@@ -1883,7 +1668,7 @@ class LifeEngineConfig(BaseConfig):
 
         salient_tail_include_direct_messages: bool = Field(
             default=True,
-            description="是否包含 direct_message / inner_dialogue / proactive_opportunity 类消息。历史 dfc_message 仍按同类消息读取。",
+            description="是否包含 direct_message / proactive_opportunity 类消息，以及历史 inner_dialogue / dfc_message 记录。",
         )
 
         salient_tail_include_inner_monologue: bool = Field(
@@ -1996,17 +1781,37 @@ class LifeEngineConfig(BaseConfig):
     )
     chatter: ChatterSection = Field(default_factory=ChatterSection)
     multimodal: MultimodalSection = Field(default_factory=MultimodalSection)
-    media_observer: MediaObserverSection = Field(default_factory=MediaObserverSection)
-    screen: ScreenSection = Field(default_factory=ScreenSection)
     streams: StreamsSection = Field(default_factory=StreamsSection)
     proactive: ProactiveSection = Field(default_factory=ProactiveSection)
     runtime_sync: RuntimeSyncSection = Field(default_factory=RuntimeSyncSection)
     drives: DrivesSection = Field(default_factory=DrivesSection)
     orchestration: OrchestrationSection = Field(default_factory=OrchestrationSection)
     autonomy: AutonomySection = Field(default_factory=AutonomySection)
-    narrative: NarrativeSection = Field(default_factory=NarrativeSection)
     learning: LearningSection = Field(default_factory=LearningSection)
     opportunity: OpportunitySection = Field(default_factory=OpportunitySection)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_retired_tool_config_sections(cls, value: object) -> object:
+        """Accept old tool configuration tables while omitting them from current config."""
+        if not isinstance(value, dict):
+            return value
+        retired = {"narrative", "media_observer", "screen"}
+        return {
+            key: item
+            for key, item in value.items()
+            if key not in retired or not isinstance(item, dict)
+        }
+
+    @field_validator("opportunity")
+    @classmethod
+    def validate_plan_dependencies(cls, value: OpportunitySection) -> OpportunitySection:
+        """Check combined flags after the TOML loader has merged individual values."""
+        if value.session_mail_enabled and not value.enabled:
+            raise ValueError("Session 通信需要启用统一机会运行时")
+        if value.plans_enabled and not value.session_mail_enabled:
+            raise ValueError("计划池需要启用 Session 通信以回传报告")
+        return value
 
     @field_validator("chatter")
     @classmethod

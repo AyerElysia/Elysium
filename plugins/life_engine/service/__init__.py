@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from .core import LifeEngineService
+from typing import TYPE_CHECKING
+
 from .event_builder import (
     EventType,
     LifeEngineEvent,
@@ -42,6 +43,19 @@ from .integrations import (
     MemoryIntegration,
     to_jsonable,
 )
+
+if TYPE_CHECKING:
+    from .core import LifeEngineService
+
+
+def __getattr__(name: str) -> type[LifeEngineService]:
+    """Keep the service export without starting it while event contracts import."""
+    if name == "LifeEngineService":
+        from .core import LifeEngineService
+
+        return LifeEngineService
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     # 核心服务

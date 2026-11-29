@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
 
 import pytest
 
 from plugins.life_engine.core import context_stewardship as stewardship
 from plugins.life_engine.core.context_stewardship import (
-    ContextStewardshipError,
-    SubjectCheckpointCommand,
     build_group_manifest,
-    prepare_subject_checkpoint,
 )
 from src.kernel.llm import ROLE, LLMPayload, Text, ToolCall, ToolResult
 from src.kernel.llm.context import LLMContextManager
@@ -32,26 +28,6 @@ def _paired_payloads() -> list[LLMPayload]:
     ]
 
 
-def _command(
-    payloads: list[LLMPayload],
-    *,
-    release_index: int = 0,
-    retain_indexes: tuple[int, ...] = (),
-) -> SubjectCheckpointCommand:
-    manifest = build_group_manifest(payloads)
-    return SubjectCheckpointCommand(
-        actor_consciousness_instance_id="synthetic-instance",
-        thought="SCRIPTED engineering fixture; no model or subject output.",
-        continuity_text="SCRIPTED continuity for an exact completed tool group.",
-        source_manifest_sha256=manifest.source_manifest_sha256,
-        expected_revision=manifest.current_checkpoint_revision,
-        release_through_group_ref=manifest.groups[release_index].group_ref,
-        retain_exact_group_refs=tuple(
-            manifest.groups[index].group_ref for index in retain_indexes
-        ),
-    )
-
-
 def test_fully_paired_history_followed_by_new_user_is_closed() -> None:
     payloads = _paired_payloads()
     before = deepcopy(payloads)
@@ -59,25 +35,6 @@ def test_fully_paired_history_followed_by_new_user_is_closed() -> None:
     manifest = build_group_manifest(payloads)
     assert len(manifest.groups) == 1
     assert manifest.groups[0].open_tool_chain is False
-    assert payloads == before
-
-
-def test_fully_paired_history_can_be_released_without_an_invented_assistant_tail() -> (
-    None
-):
-    payloads = _paired_payloads()
-    before = deepcopy(payloads)
-    LLMContextManager().validate_for_send(payloads)
-    prepared = prepare_subject_checkpoint(payloads, _command(payloads))
-    assert len(prepared.released_groups) == 1
-    assert prepared.released_groups[0].open_tool_chain is False
-    assert prepared.retained_groups == ()
-    assert (
-        prepared.released_groups[0].record["payloads"][2]["role"]
-        == ROLE.TOOL_RESULT.value
-    )
-    LLMContextManager().validate_for_send(prepared.payloads)
-    assert prepared.payloads[0].content[0] == Text("synthetic new request")
     assert payloads == before
 
 
@@ -110,9 +67,9 @@ def test_result_outcome_does_not_change_completed_pairing(ok: bool) -> None:
     payloads = _history(_calls("call-a"), LLMPayload(ROLE.TOOL_RESULT, _result(ok=ok)))
     before = deepcopy(payloads)
     LLMContextManager().validate_for_send(payloads)
-    prepared = prepare_subject_checkpoint(payloads, _command(payloads))
-    assert prepared.released_groups[0].open_tool_chain is False
-    archived_result = prepared.released_groups[0].record["payloads"][2]["content"][0]
+    record = build_group_manifest(payloads).groups[0]
+    assert record.open_tool_chain is False
+    archived_result = record.record["payloads"][2]["content"][0]
     assert archived_result["value"]["ok"] is ok
     assert payloads == before
 
@@ -148,9 +105,6 @@ def test_each_complete_tool_batch_is_releasable(middle: list[LLMPayload]) -> Non
     LLMContextManager().validate_for_send(payloads)
     manifest = build_group_manifest(payloads)
     assert manifest.groups[0].open_tool_chain is False
-    prepared = prepare_subject_checkpoint(payloads, _command(payloads))
-    assert prepared.released_groups == manifest.groups
-    LLMContextManager().validate_for_send(prepared.payloads)
     assert payloads == before
 
 
@@ -169,21 +123,6 @@ def test_latest_completed_result_tail_remains_conservative_and_unselectable() ->
     assert diagnostic.groups[-1].group_ref not in {
         group.group_ref for group in eligible.groups
     }
-    with pytest.raises(ContextStewardshipError, match="not in the current manifest"):
-        prepare_subject_checkpoint(
-            payloads,
-            replace(
-                _command(payloads),
-                release_through_group_ref=diagnostic.groups[-1].group_ref,
-            ),
-        )
-    prepared = prepare_subject_checkpoint(payloads, _command(payloads))
-    assert prepared.payloads[0].content[0] == before[1].content[0]
-    assert prepared.payloads[-1] == before[-1]
-    assert [
-        part for part in prepared.payloads[-2].content if isinstance(part, ToolCall)
-    ] == before[-2].content
-    LLMContextManager().validate_for_send(prepared.payloads)
     assert payloads == before
 
 
@@ -277,8 +216,9 @@ def test_malformed_historical_tool_chain_stays_open_and_cannot_be_released(
     before = deepcopy(payloads)
     manifest = build_group_manifest(payloads)
     assert manifest.groups[0].open_tool_chain is True
-    with pytest.raises(ContextStewardshipError, match="open tool chain"):
-        prepare_subject_checkpoint(payloads, _command(payloads))
+    assert not stewardship.managed_compaction_prefix_identity(
+        payloads, token_model_identifier="fixture", keep_recent_tokens=1,
+    )
     # In particular, classification must not invoke kernel's missing-ID repair.
     assert payloads == before
 
@@ -294,8 +234,9 @@ def test_results_in_a_later_user_group_cannot_close_an_earlier_group() -> None:
     before = deepcopy(payloads)
     manifest = build_group_manifest(payloads)
     assert [group.open_tool_chain for group in manifest.groups] == [True, True]
-    with pytest.raises(ContextStewardshipError, match="open tool chain"):
-        prepare_subject_checkpoint(payloads, _command(payloads, release_index=1))
+    assert not stewardship.managed_compaction_prefix_identity(
+        payloads, token_model_identifier="fixture", keep_recent_tokens=1,
+    )
     assert payloads == before
 
 
@@ -307,12 +248,13 @@ def test_tool_content_in_user_role_is_not_a_completed_history(
     payloads[0].content.append(wrong_part)
     before = deepcopy(payloads)
     assert build_group_manifest(payloads).groups[0].open_tool_chain is True
-    with pytest.raises(ContextStewardshipError, match="open tool chain"):
-        prepare_subject_checkpoint(payloads, _command(payloads))
+    assert not stewardship.managed_compaction_prefix_identity(
+        payloads, token_model_identifier="fixture", keep_recent_tokens=1,
+    )
     assert payloads == before
 
 
-def test_open_selected_group_can_be_retained_exactly_while_closed_neighbor_is_released() -> (
+def test_open_historical_group_blocks_prefix_release_until_it_is_closed() -> (
     None
 ):
     # This deliberately models malformed stored history. Retention must preserve
@@ -325,14 +267,9 @@ def test_open_selected_group_can_be_retained_exactly_while_closed_neighbor_is_re
     before = deepcopy(payloads)
     manifest = build_group_manifest(payloads)
     assert [group.open_tool_chain for group in manifest.groups] == [True, False]
-    command = _command(payloads, release_index=1, retain_indexes=(0,))
-    prepared = prepare_subject_checkpoint(payloads, command)
-    assert prepared.retained_groups == (manifest.groups[0],)
-    assert prepared.released_groups == (manifest.groups[1],)
-    assert prepared.payloads[:2] == before[:2]
-    assert prepared.payloads[0] is payloads[0]
-    assert prepared.payloads[1] is payloads[1]
-    assert prepared.payloads[2].content[0] == before[-1].content[0]
+    assert not stewardship.managed_compaction_prefix_identity(
+        payloads, token_model_identifier="fixture", keep_recent_tokens=1,
+    )
     assert payloads == before
 
 
@@ -348,30 +285,7 @@ def test_ordinary_closed_history_keeps_existing_release_behavior(
     payloads = _history(*middle)
     before = deepcopy(payloads)
     LLMContextManager().validate_for_send(payloads)
-    prepared = prepare_subject_checkpoint(payloads, _command(payloads))
-    assert prepared.released_groups[0].open_tool_chain is False
-    LLMContextManager().validate_for_send(prepared.payloads)
-    assert payloads == before
-
-
-def test_live_group_read_keeps_latest_completed_result_tail_open(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payloads = _paired_payloads()[:-1]
-    before = deepcopy(payloads)
-    group_ref = (
-        build_group_manifest(payloads, exclude_latest_group=False).groups[0].group_ref
-    )
-    monkeypatch.setattr(stewardship, "_live_window_payloads", lambda _key: payloads)
-    monkeypatch.setattr(stewardship, "get_live_context", lambda _key: None)
-    record, window = stewardship._live_context_group(
-        group_ref, runtime_key="synthetic-readonly-runtime"
-    )
-    assert record is not None
-    assert record.group_ref == group_ref
-    assert record.open_tool_chain is True
-    assert window is not None
-    assert window.payloads == before
+    assert build_group_manifest(payloads).groups[0].open_tool_chain is False
     assert payloads == before
 
 
@@ -386,12 +300,9 @@ def test_pure_pinned_content_inside_tool_batch_does_not_break_completed_pairing(
     )
     before = deepcopy(payloads)
     LLMContextManager().validate_for_send(payloads)
-    prepared = prepare_subject_checkpoint(payloads, _command(payloads))
-    assert prepared.released_groups[0].open_tool_chain is False
-    assert (
-        prepared.released_groups[0].record["payloads"][2]["role"] == pinned_role.value
-    )
-    LLMContextManager().validate_for_send(prepared.payloads)
+    record = build_group_manifest(payloads).groups[0]
+    assert record.open_tool_chain is False
+    assert record.record["payloads"][2]["role"] == pinned_role.value
     assert payloads == before
 
 
@@ -408,6 +319,7 @@ def test_pinned_role_cannot_hide_tool_call_or_result_content(
     )
     before = deepcopy(payloads)
     assert build_group_manifest(payloads).groups[0].open_tool_chain is True
-    with pytest.raises(ContextStewardshipError, match="open tool chain"):
-        prepare_subject_checkpoint(payloads, _command(payloads))
+    assert not stewardship.managed_compaction_prefix_identity(
+        payloads, token_model_identifier="fixture", keep_recent_tokens=1,
+    )
     assert payloads == before

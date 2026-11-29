@@ -21,7 +21,7 @@ from plugins.life_engine.tools.bounded_projection import (
     project_bounded_text,
     sha256_json,
 )
-from plugins.life_engine.tools.event_grep_tools import LifeEngineGrepEventsTool
+from plugins.life_engine.tools.event_grep_tools import LifeEngineRecallContextTool
 from plugins.life_engine.tools.file_tools import (
     DEFAULT_READ_LINE_LIMIT,
     LifeEngineListFilesTool,
@@ -299,7 +299,7 @@ async def test_event_grep_projection_tolerates_source_frontier_change(
         "plugins.life_engine.tools.event_grep_tools.grep_life_events",
         fake_grep_life_events,
     )
-    tool = LifeEngineGrepEventsTool(plugin=SimpleNamespace())
+    tool = LifeEngineRecallContextTool(plugin=SimpleNamespace())
     tool._runtime_task_name = "core"
 
     ok, first = await tool.execute(query="事件")

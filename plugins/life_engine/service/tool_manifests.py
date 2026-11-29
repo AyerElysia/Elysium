@@ -28,18 +28,16 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         "tool-nucleus_opportunity_query",
         "tool-nucleus_appointment",
         "tool-nucleus_care_pool",
+        "tool-nucleus_plan_pool",
+        "tool-nucleus_session_message",
         "tool-nucleus_opportunity_command",
         "tool-nucleus_capability_call",
         "action-life_send_text",
+        "action-life_send_to",
         "action-life_send_file",
         "action-life_send_image",
         "action-life_send_voice",
         "action-life_pass_and_wait",
-        "action-author_self_continuity_checkpoint",
-        "action-report_state",
-        "action-record_inner_monologue",
-        "tool-inner_dialogue",
-        "tool-inner_query",
         "tool-conversation_evidence",
         "tool-read_context_group",
         "tool-recognize_voice",
@@ -49,31 +47,23 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         "tool-nucleus_search_memory",
         "tool-nucleus_read_memory_boundary",
         "tool-nucleus_relations",
-        "tool-nucleus_memory_stats",
         "action-send_emoji_meme",
         "tool-platform_action",
         "tool-nucleus_proactive_query",
-        "tool-nucleus_proactive_command",
-        # 基础能力（文件/终端/屏幕/任务/日程/联网/子代理/媒体）：
+        # 基础文件、终端、待办和联网工具：
         # 与 chatter._build_primary_tool_guide 静态文案对齐——文案列出的工具必须
         # 在 chat manifest 里，否则模型照文案调用会被过滤成"未知的工具"
         # （真实日志：tool-nucleus_grep_file / tool-nucleus_bash，2026-08-12）。
-        "tool-inspect_media",
-        "tool-life_run_agent",
         "tool-nucleus_bash",
         "tool-nucleus_browser_fetch",
         "tool-nucleus_web_search",
-        "tool-nucleus_download",
         "tool-nucleus_edit_file",
         "tool-nucleus_apply_patch",
         "tool-nucleus_glob_file",
         "tool-nucleus_grep_file",
         "tool-nucleus_list_files",
         "tool-nucleus_todo",
-        "tool-nucleus_mkdir",
         "tool-nucleus_read_file",
-        "tool-nucleus_run_agent",
-        "tool-nucleus_view_screen",
         "tool-nucleus_write_file",
     ],
     # 直播意识：弹幕互动，跨场景感知
@@ -82,7 +72,6 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         "tool-nucleus_opportunity_command",
         "tool-nucleus_capability_call",
         "tool-nucleus_proactive_query",
-        "tool-nucleus_proactive_command",
         "action-life_send_text",
         "action-report_state",
         "tool-inner_query",
@@ -94,7 +83,6 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         "tool-nucleus_opportunity_command",
         "tool-nucleus_capability_call",
         "tool-nucleus_proactive_query",
-        "tool-nucleus_proactive_command",
         "action-report_state",  # 报告通话状态到 WorldState
         "tool-inner_query",  # 向潜意识查询
         "tool-conversation_evidence",  # 有界查阅对话证据
@@ -132,13 +120,14 @@ def is_tool_in_manifest(tool_name: str, kind: str) -> bool:
     return tool_name in manifest
 
 
-# Heartbeat resident schemas. Invitation how-to is either a skill document
-# (learning) or one of these already-resident tools (file_care / narrative /
-# MEMORY continuity). Names omit the LLM tool/action prefix.
+# Heartbeat tool names omit the LLM tool/action prefix.
 HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "nucleus_opportunity_query",
     "nucleus_appointment",
     "nucleus_care_pool",
+    "nucleus_plan_pool",
+    "nucleus_goal",
+    "nucleus_session_message",
     "nucleus_opportunity_command",
     "nucleus_capability_call",
     "nucleus_rest_heartbeat",
@@ -148,49 +137,34 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "nucleus_apply_patch",
     "nucleus_glob_file",
     "nucleus_list_files",
-    "nucleus_mkdir",
     "nucleus_grep_file",
     "recall_context",
     "nucleus_read_event",
     "read_context_group",
-    "author_self_continuity_checkpoint",
     "nucleus_search_memory",
     "nucleus_read_memory_boundary",
     "nucleus_proactive_query",
-    "nucleus_proactive_command",
     "nucleus_todo",
-    "nucleus_schedule",
     "nucleus_skill",
-    "nucleus_learn",
-    "nucleus_write_narrative",
     "nucleus_web_search",
     "nucleus_browser_fetch",
 )
 
 LIFE_ENGINE_INTERNAL_MANIFEST: tuple[str, ...] = tuple(
-    f"action-{name}" if name == "author_self_continuity_checkpoint" else f"tool-{name}"
-    for name in HEARTBEAT_TOOL_NAMES
+    f"tool-{name}" for name in HEARTBEAT_TOOL_NAMES
 )
 
 
 def heartbeat_tool_classes() -> list[type[Any]]:
     """Resolve HEARTBEAT_TOOL_NAMES to tool classes. Import is lazy."""
 
-    from ..core.context_stewardship import (
-        LifeAuthorSelfContinuityCheckpointAction,
-        LifeReadContextGroupTool,
-    )
-    from ..learning.learn_tool import NucleusLearnTool
+    from ..core.context_stewardship import LifeReadContextGroupTool
     from ..opportunity.appointment_tool import LifeEngineAppointmentTool
     from ..opportunity.tools import OPPORTUNITY_TOOLS
     from ..tools.care_pool_tools import LifeEngineCarePoolTool
     from ..memory.boundary_tools import LifeReadMemoryBoundaryTool
     from ..memory.tools import LifeEngineSearchMemoryTool
-    from ..narrative.tools import LifeEngineWriteNarrativeTool
-    from ..proactive.tools import (
-        LifeEngineProactiveCommandTool,
-        LifeEngineProactiveQueryTool,
-    )
+    from ..proactive.tools import LifeEngineProactiveQueryTool
     from ..tools.event_grep_tools import (
         LifeEngineRecallContextTool,
         LifeEngineReadEventTool,
@@ -200,13 +174,13 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         LifeEngineEditFileTool,
         LifeEngineGlobFileTool,
         LifeEngineListFilesTool,
-        LifeEngineMakeDirectoryTool,
         LifeEngineReadFileTool,
         LifeEngineWriteFileTool,
     )
     from ..tools.grep_tools import LifeEngineGrepFileTool
+    from ..tools.plan_pool_tools import LifeGoalTool, LifePlanPoolTool
     from ..tools.rest_tools import LifeEngineRestHeartbeatTool
-    from ..tools.schedule_tools import NucleusScheduleTool
+    from ..tools.session_mailbox_tools import LifeEngineSessionMessageTool
     from ..tools.skill_tools import LifeEngineSkillTool
     from ..tools.todo_tools import NucleusTodoTool
     from ..tools.web_tools import LifeEngineBrowserFetchTool, LifeEngineWebSearchTool
@@ -215,6 +189,9 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         *OPPORTUNITY_TOOLS,
         LifeEngineAppointmentTool,
         LifeEngineCarePoolTool,
+        LifePlanPoolTool,
+        LifeGoalTool,
+        LifeEngineSessionMessageTool,
         LifeEngineRestHeartbeatTool,
         LifeEngineReadFileTool,
         LifeEngineWriteFileTool,
@@ -222,21 +199,15 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         LifeEngineApplyPatchTool,
         LifeEngineGlobFileTool,
         LifeEngineListFilesTool,
-        LifeEngineMakeDirectoryTool,
         LifeEngineGrepFileTool,
         LifeEngineRecallContextTool,
         LifeEngineReadEventTool,
         LifeReadContextGroupTool,
-        LifeAuthorSelfContinuityCheckpointAction,
         LifeEngineSearchMemoryTool,
         LifeReadMemoryBoundaryTool,
         LifeEngineProactiveQueryTool,
-        LifeEngineProactiveCommandTool,
         NucleusTodoTool,
-        NucleusScheduleTool,
         LifeEngineSkillTool,
-        NucleusLearnTool,
-        LifeEngineWriteNarrativeTool,
         LifeEngineWebSearchTool,
         LifeEngineBrowserFetchTool,
     )

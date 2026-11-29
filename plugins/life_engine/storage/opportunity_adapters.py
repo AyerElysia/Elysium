@@ -11,8 +11,9 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import TextClause
 
 from src.kernel.storage import canonical_json
 
@@ -65,6 +66,18 @@ from .writer_claims import SingletonWriterClaim
 
 _T = TypeVar("_T")
 _MAX_CHUNK_BYTES = 256 * 1024
+
+
+def _provider_scoped_query(
+    candidates: str,
+    order_and_limit: str,
+    provider_ids: tuple[str, ...] | None,
+) -> TextClause:
+    if provider_ids is None:
+        return text(candidates + order_and_limit)
+    return text(
+        candidates + " AND p.provider_id IN :provider_ids" + order_and_limit
+    ).bindparams(bindparam("provider_ids", value=provider_ids, expanding=True))
 
 
 def _parse_time(value: Any) -> datetime:
@@ -1800,6 +1813,7 @@ class SQLOpportunityStore:
         self,
         *,
         limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityOccurrence, ...]:
         """Materialize due timed opportunities once under the scheduler claim."""
 
@@ -1811,7 +1825,7 @@ class SQLOpportunityStore:
             candidates = (
                 (
                     await session.execute(
-                        text(
+                        _provider_scoped_query(
                             """SELECT r.opportunity_id, r.provider_id,
                             r.revision AS registration_revision,
                             r.referent_kind, r.referent_id,
@@ -1827,9 +1841,10 @@ class SQLOpportunityStore:
                                 ON p.provider_id=r.provider_id
                             WHERE r.status='open' AND p.status='enabled'
                               AND r.schedule IN ('at','interval')
-                              AND r.first_due_at <= :database_now
-                            ORDER BY r.opportunity_id LIMIT :limit"""
-                            + self._for_update
+                              AND r.first_due_at <= :database_now""",
+                            " ORDER BY r.opportunity_id LIMIT :limit"
+                            + self._for_update,
+                            provider_ids,
                         ),
                         {
                             "database_now": self._bind_time(now),
@@ -2044,6 +2059,7 @@ class SQLOpportunityStore:
         self,
         *,
         limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityPublication, ...]:
         """Read only publications whose frozen registration is still active."""
 
@@ -2052,7 +2068,7 @@ class SQLOpportunityStore:
             rows = (
                 (
                     await uow.session.execute(
-                        text(
+                        _provider_scoped_query(
                             f"""SELECT {self._publication_columns("o")}
                             FROM opportunity_publication_outbox o
                             INNER JOIN opportunity_occurrences x
@@ -2063,8 +2079,9 @@ class SQLOpportunityStore:
                                 ON p.provider_id=x.provider_id
                             WHERE o.status='pending'
                               AND r.status='open' AND p.status='enabled'
-                              AND r.revision=x.registration_revision
-                            ORDER BY o.created_at, o.outbox_id LIMIT :limit"""
+                              AND r.revision=x.registration_revision""",
+                            " ORDER BY o.created_at, o.outbox_id LIMIT :limit",
+                            provider_ids,
                         ),
                         {"limit": bounded},
                     )
@@ -2078,6 +2095,7 @@ class SQLOpportunityStore:
         self,
         *,
         limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityPublication, ...]:
         """Return published occurrences still awaiting exact perception.
 
@@ -2090,7 +2108,7 @@ class SQLOpportunityStore:
             rows = (
                 (
                     await uow.session.execute(
-                        text(
+                        _provider_scoped_query(
                             f"""SELECT {self._publication_columns("o")}
                             FROM opportunity_publication_outbox o
                             INNER JOIN opportunity_occurrences x
@@ -2104,8 +2122,9 @@ class SQLOpportunityStore:
                             WHERE o.status='published'
                               AND d.occurrence_id IS NULL
                               AND r.status='open' AND p.status='enabled'
-                              AND r.revision=x.registration_revision
-                            ORDER BY o.created_at, o.outbox_id LIMIT :limit"""
+                              AND r.revision=x.registration_revision""",
+                            " ORDER BY o.created_at, o.outbox_id LIMIT :limit",
+                            provider_ids,
                         ),
                         {"limit": bounded},
                     )

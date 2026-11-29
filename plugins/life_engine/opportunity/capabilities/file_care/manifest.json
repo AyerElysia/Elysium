@@ -10,7 +10,6 @@
     "nucleus_list_files",
     "nucleus_glob_file",
     "nucleus_read_file",
-    "nucleus_mkdir",
     "nucleus_write_file",
     "nucleus_edit_file",
     "nucleus_apply_patch"

@@ -281,7 +281,7 @@ async def test_disabled_router_delivers_to_main_then_honors_explicit_pass(monkey
     monkeypatch.setattr(chatter, "_build_history_text_async", AsyncMock(return_value=""))
     monkeypatch.setattr(chatter, "_build_dynamic_context_text", AsyncMock(return_value=("", 0)))
     monkeypatch.setattr(chatter, "_await_model_turn", immediate)
-    monkeypatch.setattr(chatter, "_maybe_compact_runtime_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(chatter, "_compact_at_boundary", AsyncMock(return_value=None))
     monkeypatch.setattr(chatter, "_save_rolling_context_snapshot", AsyncMock(return_value=None))
     monkeypatch.setattr(chatter, "run_tool_call", tools)
     monkeypatch.setattr(

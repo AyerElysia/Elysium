@@ -27,6 +27,24 @@
       "enabled": true
     },
     {
+      "component_type": "tool",
+      "component_name": "nucleus_plan_pool",
+      "dependencies": [],
+      "enabled": true
+    },
+    {
+      "component_type": "tool",
+      "component_name": "nucleus_goal",
+      "dependencies": [],
+      "enabled": true
+    },
+    {
+      "component_type": "tool",
+      "component_name": "nucleus_session_message",
+      "dependencies": [],
+      "enabled": true
+    },
+    {
       "component_type": "service",
       "component_name": "life_engine",
       "dependencies": [],
@@ -76,18 +94,6 @@
     },
     {
       "component_type": "tool",
-      "component_name": "nucleus_mkdir",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_run_agent",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
       "component_name": "nucleus_grep_file",
       "dependencies": [],
       "enabled": true
@@ -107,12 +113,6 @@
     {
       "component_type": "tool",
       "component_name": "nucleus_relations",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_memory_stats",
       "dependencies": [],
       "enabled": true
     },
@@ -148,19 +148,7 @@
     },
     {
       "component_type": "tool",
-      "component_name": "nucleus_proactive_command",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
       "component_name": "nucleus_skill",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_learn",
       "dependencies": [],
       "enabled": true
     },
@@ -173,6 +161,12 @@
     {
       "component_type": "action",
       "component_name": "life_send_text",
+      "dependencies": [],
+      "enabled": true
+    },
+    {
+      "component_type": "action",
+      "component_name": "life_send_to",
       "dependencies": [],
       "enabled": true
     },

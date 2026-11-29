@@ -5,9 +5,7 @@ from __future__ import annotations
 from src.app.plugin_system.base import BasePlugin, register_plugin
 from src.kernel.logger import get_logger
 
-from ..agents import register_builtin_agents
 from ..agents.mission_tool import MISSION_TOOLS
-from ..learning.learn_tool import LEARN_TOOLS
 from ..learning.tools import LEARNING_TOOLS
 from ..memory.boundary_tools import MEMORY_BOUNDARY_TOOLS
 from ..memory.continuity_tools import CONTINUITY_REVIEW_TOOLS
@@ -26,16 +24,10 @@ from ..service.event_handler import LifeEngineMessageCollectorHandler
 from ..tools import ALL_TOOLS
 from ..tools.event_grep_tools import EVENT_GREP_TOOLS
 from ..tools.grep_tools import GREP_TOOLS
-from ..tools.schedule_tools import SCHEDULE_TOOLS
 from ..tools.skill_tools import SKILL_TOOLS
 from ..tools.todo_tools import TODO_TOOLS
 from ..tools.web_tools import WEB_TOOLS
-from .compat_tools import (
-    LifeInnerDialogueTool,
-    LifeInnerQueryTool,
-    LifeRecordInnerMonologueAction,
-    LifeReportStateAction,
-)
+from .compat_tools import LifeInnerQueryTool, LifeReportStateAction
 from .config import LifeEngineConfig
 
 logger = get_logger("life_engine", display="life_engine")
@@ -78,7 +70,6 @@ class LifeEnginePlugin(BasePlugin):
             # guessing a storage backend.
             self.global_storage_config = None
         self._service: LifeEngineService | None = None
-        self._agent_coordinator_shutdown = False
 
     @property
     def service(self) -> LifeEngineService:
@@ -92,6 +83,8 @@ class LifeEnginePlugin(BasePlugin):
         from ..monitor.router import MessageTimelineRouter
         from ..opportunity.appointment_tool import LifeEngineAppointmentTool
         from ..tools.care_pool_tools import LifeEngineCarePoolTool
+        from ..tools.plan_pool_tools import LifeGoalTool, LifePlanPoolTool
+        from ..tools.session_mailbox_tools import LifeEngineSessionMessageTool
 
         components: list[type] = [
             LifeEngineService,
@@ -107,15 +100,16 @@ class LifeEnginePlugin(BasePlugin):
             *CONTINUITY_REVIEW_TOOLS,
             *GREP_TOOLS,
             *WEB_TOOLS,
-            *SCHEDULE_TOOLS,
             *SKILL_TOOLS,
             *EVENT_GREP_TOOLS,
             *LEARNING_TOOLS,
-            *LEARN_TOOLS,
             *PROACTIVE_TOOLS,
             *OPPORTUNITY_TOOLS,
             LifeEngineAppointmentTool,
             LifeEngineCarePoolTool,
+            LifePlanPoolTool,
+            LifeGoalTool,
+            LifeEngineSessionMessageTool,
             *MISSION_TOOLS,
         ]
 
@@ -131,27 +125,23 @@ class LifeEnginePlugin(BasePlugin):
                 LifeSendFileAction,
                 LifeSendImageAction,
                 LifeSendTextAction,
+                LifeSendToAction,
                 LifeSendVoiceAction,
             )
-            from .context_stewardship import (
-                LifeAuthorSelfContinuityCheckpointAction,
-                LifeReadContextGroupTool,
-            )
+            from .context_stewardship import LifeReadContextGroupTool
 
             components.extend(
                 [
                     LifeChatter,
                     LifeSendTextAction,
+                    LifeSendToAction,
                     LifeSendFileAction,
                     LifeSendImageAction,
                     LifeSendVoiceAction,
                     LifePassAndWaitAction,
-                    LifeAuthorSelfContinuityCheckpointAction,
                     LifeReadContextGroupTool,
                     LifeRecognizeVoiceTool,
                     LifeSaveMediaTool,
-                    LifeRecordInnerMonologueAction,
-                    LifeInnerDialogueTool,
                 ]
             )
 
@@ -159,12 +149,6 @@ class LifeEnginePlugin(BasePlugin):
 
     async def on_plugin_loaded(self) -> None:
         """插件加载后启动心跳。"""
-        self._agent_coordinator_shutdown = False
-        try:
-            register_builtin_agents()
-        except RuntimeError as exc:
-            if "already registered" not in str(exc):
-                raise
         setup_life_audit_logger()
         if (
             isinstance(self.config, LifeEngineConfig)
@@ -183,9 +167,7 @@ class LifeEnginePlugin(BasePlugin):
         await self.service.start()
 
     async def on_plugin_unloaded(self) -> None:
-        """插件卸载前停止心跳和后台子代理。"""
-        self._agent_coordinator_shutdown = True
-        await self._shutdown_agent_coordinator()
+        """插件卸载前停止生命引擎服务。"""
         if self._service is not None:
             await self._service.stop()
         try:
@@ -199,16 +181,3 @@ class LifeEnginePlugin(BasePlugin):
             log_file_path=str(get_life_log_file()),
         )
         teardown_life_audit_logger()
-
-    async def _shutdown_agent_coordinator(self) -> None:
-        """取消本插件创建的后台子代理，避免卸载后继续执行。"""
-        coordinator = getattr(self, "_agent_coordinator", None)
-        if coordinator is None:
-            return
-
-        try:
-            await coordinator.shutdown()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"停止后台子代理失败: {exc}")
-        finally:
-            self._agent_coordinator = None

@@ -13,6 +13,7 @@ from src.core.models.media import MediaAttachment
 
 from ..service import LifeEngineService
 from ..service.event_builder import EventType
+from ..service.session_mailbox import SESSION_MAIL_EVENT
 from .bounded_projection import (
     project_bounded_items,
     project_bounded_text,
@@ -582,6 +583,8 @@ async def grep_life_events(
     if around:
         if around.startswith("life-event-occurrence:"):
             around = around.removeprefix("life-event-occurrence:").strip()
+        if around.startswith("session-mail:"):
+            raise ValueError(f"occurrence not found: {around}")
         digest_fn = getattr(store, "occurrence_digest", None) if store is not None else None
         if not callable(digest_fn):
             raise RuntimeError("around_occurrence_id requires a readable Life Event store")
@@ -709,6 +712,8 @@ async def grep_life_events(
 
     windowed: list[dict[str, Any]] = []
     for payload in ordered:
+        if payload.get("event_type") == SESSION_MAIL_EVENT:
+            continue
         if occurred_after and str(payload.get("timestamp") or "") < occurred_after:
             continue
         if occurred_before and str(payload.get("timestamp") or "") > occurred_before:
@@ -795,236 +800,11 @@ async def grep_life_events(
     }
 
 
-class LifeEngineGrepEventsTool(BaseTool):
-    """Search the authoritative Life Event ledger with optional filters."""
-
-    tool_name: str = "nucleus_grep_events"
-    tool_description: str = (
-        "搜索权威 Life Event 账本（不是只搜近期内存投影）。命中只返回节选；"
-        "全文用 nucleus_read_event(occurrence_id) 续读。\n"
-        "stats.ledger_status=unavailable 时仅有不完整运行态结果，不能据此判断历史不存在。\n"
-        "query 可空：只靠过滤浏览。条件全部可选、可组合，按时间序返回，不按重要性排序。\n"
-        "时间：after/before（ISO）、last_hours/last_days、after_position/before_position、"
-        "around_occurrence_id。扫不全时 stats.scan_truncated=true，用 scan.next_before_position 继续。\n"
-        "窗口：source_instance_ids、stream_ids、cross_stream、channels、sources、chat_types。\n"
-        "限定 stream 时，include_life_internal 只附加无 stream_id 的全局内部活动；"
-        "其他具名流须显式列入 stream_ids 或使用 cross_stream。相邻上下文也遵守此范围。\n"
-        "种类：event_types 接受原名或别名 thought/tool/chat 或事件源命名空间；"
-        "content_types/kinds；exclude_event_types/exclude_sources。\n"
-        "人：person（sender/sender_id/canonical_person_key/actor_id）、sender_ids、senders。\n"
-        "工具：tool_names、tool_success、call_id、parent_event_id。\n"
-        "因果：causation_ids、correlation_ids、heartbeat_run_ids、occurrence_ids。\n"
-        "投递：delivery_status=failed/unknown/confirmed/requested。\n"
-        "查找文件用 nucleus_grep_file；TODO 用 nucleus_todo。这不是向量检索。"
-    )
-    chatter_allow: list[str] = ["life_engine_internal", "life_chatter"]
-
-    async def execute(
-        self,
-        query: Annotated[str, "关键词或正则；可空，只靠过滤浏览"] = "",
-        use_regex: Annotated[bool, "是否按正则表达式匹配 query"] = False,
-        case_insensitive: Annotated[bool, "匹配时是否忽略大小写"] = True,
-        cross_stream: Annotated[bool, "是否跨所有聊天流搜索；默认 false"] = False,
-        stream_ids: Annotated[list[str] | None, "限定 stream_id"] = None,
-        event_types: Annotated[
-            list[str] | None,
-            "事件类型或别名 thought/tool/chat 或事件源命名空间",
-        ] = None,
-        fields: Annotated[list[str] | None, "搜索字段；空则常用文本字段"] = None,
-        include_pending: Annotated[bool, "是否包含尚未 checkpoint 的 pending"] = True,
-        include_life_internal: Annotated[
-            bool | None, "限定 stream 时是否附加无 stream_id 的全局内部事件"
-        ] = None,
-        limit: Annotated[int, "最大返回命中数"] = _DEFAULT_LIMIT,
-        context_before: Annotated[int, "每条命中前带几条相邻事件"] = 1,
-        context_after: Annotated[int, "每条命中后带几条相邻事件"] = 1,
-        order: Annotated[Literal["asc", "desc"], "返回顺序：asc/desc"] = "desc",
-        after: Annotated[str | None, "只看该 ISO 时间之后"] = None,
-        before: Annotated[str | None, "只看该 ISO 时间之前"] = None,
-        last_hours: Annotated[int | None, "最近 N 小时"] = None,
-        last_days: Annotated[int | None, "最近 N 天"] = None,
-        after_position: Annotated[int | None, "账本 ingest_position 之后"] = None,
-        before_position: Annotated[int | None, "账本 ingest_position 之前"] = None,
-        around_occurrence_id: Annotated[str | None, "先定位该 occurrence 再取邻域"] = None,
-        source_instance_ids: Annotated[list[str] | None, "意识实例 id"] = None,
-        channels: Annotated[list[str] | None, "chat/life/tool/agent/proactive/system"] = None,
-        sources: Annotated[list[str] | None, "事件来源标识，如 qq/feishu/life_engine"] = None,
-        chat_types: Annotated[list[str] | None, "private/group 或场景通道标识"] = None,
-        content_types: Annotated[list[str] | None, "精确 content_type/kind"] = None,
-        kinds: Annotated[list[str] | None, "content_type 别名，同 content_types"] = None,
-        exclude_event_types: Annotated[list[str] | None, "排除的类型或别名"] = None,
-        exclude_sources: Annotated[list[str] | None, "排除的 source"] = None,
-        person: Annotated[str | None, "匹配 sender/sender_id/canonical_person_key/actor_id"] = None,
-        sender_ids: Annotated[list[str] | None, "精确 sender_id"] = None,
-        senders: Annotated[list[str] | None, "精确 sender 显示名"] = None,
-        tool_names: Annotated[list[str] | None, "工具名"] = None,
-        tool_success: Annotated[bool | None, "工具成败；省略表示不限"] = None,
-        call_id: Annotated[str | None, "工具 call_id"] = None,
-        parent_event_id: Annotated[str | None, "父事件 id"] = None,
-        causation_ids: Annotated[list[str] | None, "causation_id"] = None,
-        correlation_ids: Annotated[list[str] | None, "correlation_id"] = None,
-        heartbeat_run_ids: Annotated[list[str] | None, "heartbeat_run_id"] = None,
-        occurrence_ids: Annotated[list[str] | None, "精确 occurrence 集合"] = None,
-        delivery_status: Annotated[
-            str | None,
-            "chat 投递：failed/unknown/confirmed/requested",
-        ] = None,
-        continuation: Annotated[
-            str,
-            "Optional continuation returned by the previous event grep page",
-        ] = "",
-        max_bytes: Annotated[
-            int | None,
-            "Optional result byte budget; the task hard cap still applies",
-        ] = None,
-    ) -> tuple[bool, dict[str, Any] | str]:
-        resolved_stream_ids = [
-            str(stream_id or "").strip()
-            for stream_id in (stream_ids or [])
-            if str(stream_id or "").strip()
-        ]
-        chat_stream = getattr(self, "chat_stream", None)
-        current_stream_id = str(
-            getattr(chat_stream, "stream_id", "") or ""
-        ).strip()
-        if not cross_stream and not resolved_stream_ids and current_stream_id:
-            resolved_stream_ids = [current_stream_id]
-
-        include_internal = (
-            True
-            if include_life_internal is None and not current_stream_id
-            else (
-                bool(current_stream_id)
-                if include_life_internal is None
-                else include_life_internal
-            )
-        )
-        try:
-            result = await grep_life_events(
-                query=query,
-                use_regex=use_regex,
-                case_insensitive=case_insensitive,
-                stream_ids=[] if cross_stream else resolved_stream_ids,
-                event_types=event_types,
-                fields=fields,
-                include_pending=include_pending,
-                include_life_internal=bool(include_internal and not cross_stream)
-                if current_stream_id
-                else bool(include_internal),
-                limit=limit,
-                context_before=context_before,
-                context_after=context_after,
-                order=order,
-                after=after,
-                before=before,
-                last_hours=last_hours,
-                last_days=last_days,
-                after_position=after_position,
-                before_position=before_position,
-                around_occurrence_id=around_occurrence_id,
-                source_instance_ids=source_instance_ids,
-                channels=channels,
-                sources=sources,
-                chat_types=chat_types,
-                content_types=content_types,
-                kinds=kinds,
-                exclude_event_types=exclude_event_types,
-                exclude_sources=exclude_sources,
-                person=person,
-                sender_ids=sender_ids,
-                senders=senders,
-                tool_names=tool_names,
-                tool_success=tool_success,
-                call_id=call_id,
-                parent_event_id=parent_event_id,
-                causation_ids=causation_ids,
-                correlation_ids=correlation_ids,
-                heartbeat_run_ids=heartbeat_run_ids,
-                occurrence_ids=occurrence_ids,
-                delivery_status=delivery_status,
-            )
-            source_items = list(result.get("matches") or [])
-            item_refs = []
-            for item in source_items:
-                item_hash = sha256_json(item)
-                event = item.get("event") or {}
-                event_id = str(
-                    event.get("occurrence_id") or event.get("event_id") or ""
-                ).strip()
-                item_refs.append(
-                    f"life-event-match:{event_id or 'unknown'}:sha256:{item_hash}"
-                )
-            raw_stats = dict(result.get("stats") or {})
-            raw_stats["retrieved_matches"] = len(source_items)
-            raw_stats.pop("returned_matches", None)
-            projected = project_bounded_items(
-                projection_name="life-event-grep",
-                task_name=getattr(self, "_runtime_task_name", ""),
-                requested_max_bytes=max_bytes,
-                binding={
-                    "query": str(query),
-                    "use_regex": bool(use_regex),
-                    "case_insensitive": bool(case_insensitive),
-                    "cross_stream": bool(cross_stream),
-                    "stream_ids": sorted(resolved_stream_ids),
-                    "event_types": sorted(
-                        str(value or "").strip() for value in (event_types or [])
-                    ),
-                    "fields": [
-                        str(value or "").strip() for value in (fields or [])
-                    ],
-                    "include_pending": bool(include_pending),
-                    "include_life_internal": bool(include_internal),
-                    "limit": int(limit),
-                    "context_before": int(context_before),
-                    "context_after": int(context_after),
-                    "order": str(order),
-                    "after": str(after or ""),
-                    "before": str(before or ""),
-                    "last_hours": last_hours,
-                    "last_days": last_days,
-                    "after_position": after_position,
-                    "before_position": before_position,
-                    "around_occurrence_id": str(around_occurrence_id or ""),
-                    "source_instance_ids": list(source_instance_ids or []),
-                    "channels": list(channels or []),
-                    "sources": list(sources or []),
-                    "person": str(person or ""),
-                    "tool_names": list(tool_names or []),
-                    "tool_success": tool_success,
-                    "delivery_status": str(delivery_status or ""),
-                },
-                frontier=result.get("source_frontier") or {},
-                base_payload={
-                    **{
-                        key: value
-                        for key, value in result.items()
-                        if key not in {"matches", "stats"}
-                    },
-                    "stats": raw_stats,
-                },
-                items_key="matches",
-                items=source_items,
-                item_refs=item_refs,
-                continuation=continuation,
-                tolerate_frontier_change=True,
-            )
-            if len(str(projected).encode("utf-8")) > projected["budget_bytes"]:
-                raise ValueError("event grep projection exceeded its byte budget")
-            return True, projected
-        except re.error as exc:
-            return False, f"正则表达式错误: {exc}"
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"搜索 life 事件流失败: {type(exc).__name__}")
-            return False, f"搜索事件流失败: {type(exc).__name__}: {exc}"
-
-
 class LifeEngineRecallContextTool(BaseTool):
     """Retrieve relevant historical context through one small, stable tool schema.
 
-    The broad filtering implementation remains private so its options do not
-    consume context on every model request.  The exact event reader remains a
-    separate tool for deliberate full-content reads.
+    Search the Life Event ledger, then return scoped excerpts and stable
+    occurrence references for the exact event reader.
     """
 
     tool_name: str = "recall_context"
@@ -1049,23 +829,97 @@ class LifeEngineRecallContextTool(BaseTool):
         continuation: Annotated[str, "上一页返回的 continuation"] = "",
         max_bytes: Annotated[int | None, "结果 UTF-8 字节预算"] = None,
     ) -> tuple[bool, dict[str, Any] | str]:
-        legacy = LifeEngineGrepEventsTool(plugin=getattr(self, "plugin", None))
-        legacy.chat_stream = getattr(self, "chat_stream", None)
-        return await legacy.execute(
-            query=query,
-            cross_stream=bool(cross_stream),
-            stream_ids=[stream_id] if str(stream_id or "").strip() else None,
-            event_types=event_types,
-            after=after,
-            before=before,
-            around_occurrence_id=occurrence_id,
-            include_pending=include_pending,
-            limit=max(1, min(int(limit or 8), 24)),
-            context_before=1,
-            context_after=1,
-            continuation=continuation,
-            max_bytes=max_bytes,
-        )
+        chat_stream = getattr(self, "chat_stream", None)
+        current_stream_id = str(getattr(chat_stream, "stream_id", "") or "").strip()
+        resolved_stream_id = str(stream_id or "").strip()
+        if not cross_stream and not resolved_stream_id:
+            resolved_stream_id = current_stream_id
+        resolved_stream_ids = [resolved_stream_id] if resolved_stream_id else []
+        limit = max(1, min(int(limit or 8), 24))
+
+        try:
+            result = await grep_life_events(
+                query=query,
+                stream_ids=[] if cross_stream else resolved_stream_ids,
+                event_types=event_types,
+                include_pending=include_pending,
+                include_life_internal=not cross_stream or not current_stream_id,
+                limit=limit,
+                after=after,
+                before=before,
+                around_occurrence_id=occurrence_id,
+            )
+            source_items = list(result.get("matches") or [])
+            item_refs = []
+            for item in source_items:
+                item_hash = sha256_json(item)
+                event = item.get("event") or {}
+                event_id = str(
+                    event.get("occurrence_id") or event.get("event_id") or ""
+                ).strip()
+                item_refs.append(
+                    f"life-event-match:{event_id or 'unknown'}:sha256:{item_hash}"
+                )
+            raw_stats = dict(result.get("stats") or {})
+            raw_stats["retrieved_matches"] = len(source_items)
+            raw_stats.pop("returned_matches", None)
+            # Keep the previous page identity and budget for persisted continuations.
+            projected = project_bounded_items(
+                projection_name="life-event-grep",
+                task_name="core",
+                requested_max_bytes=max_bytes,
+                binding={
+                    "query": str(query),
+                    "use_regex": False,
+                    "case_insensitive": True,
+                    "cross_stream": bool(cross_stream),
+                    "stream_ids": sorted(resolved_stream_ids),
+                    "event_types": sorted(
+                        str(value or "").strip() for value in (event_types or [])
+                    ),
+                    "fields": [],
+                    "include_pending": bool(include_pending),
+                    "include_life_internal": True,
+                    "limit": limit,
+                    "context_before": 1,
+                    "context_after": 1,
+                    "order": "desc",
+                    "after": str(after or ""),
+                    "before": str(before or ""),
+                    "last_hours": None,
+                    "last_days": None,
+                    "after_position": None,
+                    "before_position": None,
+                    "around_occurrence_id": str(occurrence_id or ""),
+                    "source_instance_ids": [],
+                    "channels": [],
+                    "sources": [],
+                    "person": "",
+                    "tool_names": [],
+                    "tool_success": None,
+                    "delivery_status": "",
+                },
+                frontier=result.get("source_frontier") or {},
+                base_payload={
+                    **{
+                        key: value
+                        for key, value in result.items()
+                        if key not in {"matches", "stats"}
+                    },
+                    "stats": raw_stats,
+                },
+                items_key="matches",
+                items=source_items,
+                item_refs=item_refs,
+                continuation=continuation,
+                tolerate_frontier_change=True,
+            )
+            if len(str(projected).encode("utf-8")) > projected["budget_bytes"]:
+                raise ValueError("event grep projection exceeded its byte budget")
+            return True, projected
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"搜索 life 事件流失败: {type(exc).__name__}")
+            return False, f"搜索事件流失败: {type(exc).__name__}: {exc}"
 
 
 async def _read_authoritative_event(
@@ -1089,7 +943,7 @@ async def _read_authoritative_event(
     )
     if callable(lookup):
         event = await lookup(identity)
-        if event is None:
+        if event is None or _event_type_value(event) == SESSION_MAIL_EVENT:
             return None, {"occurrence_id": identity}
         if str(getattr(event, "occurrence_id", "") or "") != identity:
             # Legacy getters may match a source_event_id too. Never let that
@@ -1119,6 +973,8 @@ async def _read_authoritative_event(
         or str(getattr(event, "occurrence_id", "") or "") != identity
     ):
         raise RuntimeError("authoritative Life Event occurrence read mismatch")
+    if _event_type_value(event) == SESSION_MAIL_EVENT:
+        return None, {"occurrence_id": identity}
     return event, {
         "occurrence_id": identity,
         "position": position,

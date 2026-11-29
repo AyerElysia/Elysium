@@ -53,6 +53,9 @@ async def test_care_prompt_uses_tracked_template_for_missing_file(tmp_path: Path
     assert "care:packaged-fallback" in result
     assert "心跳" in result
     assert "nucleus_care_pool" in result
+    assert "action-life_send_to" in result
+    assert "tool-nucleus_session_message" in result
+    assert "nucleus_proactive_command" not in result
     assert not (tmp_path / "CARE_EMERGENCE.md").exists()
 
 
@@ -165,6 +168,8 @@ async def test_heartbeat_care_guidance_is_transient_and_keeps_exact_raw_page(
 
     suffix = "<care-point-pool>测试状态</care-point-pool>"
     personal = SimpleNamespace(
+        plans=None,
+        mailbox=None,
         is_care_emergence=PersonalOpportunities.is_care_emergence,
         require_current_heartbeat=AsyncMock(),
         render_care_suffix=AsyncMock(return_value=suffix),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -11,13 +12,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from plugins.life_engine.core.chatter import LifeSendTextAction, _Phase
+from plugins.life_engine.core.chatter import LifeChatter, LifeSendTextAction, LifeSendToAction, _Phase
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.initiative import reachability
 from plugins.life_engine.initiative.contracts import (
     InitiativeOutreachCommand,
     InitiativeOutreachDeliveryReceipt,
-    InitiativeOutreachReceipt,
     InitiativeSurfaceUnavailable,
 )
 from plugins.life_engine.proactive.runtime import open_local_proactive_runtime
@@ -26,7 +26,11 @@ from plugins.life_engine.service.silence_revisit import RevisitStore
 from src.core.components.base.chatter import Success, Wait
 from src.core.models.message import Message
 from src.core.models.stream import StreamContext
-from src.core.utils.llm_tool_call import ToolCallExecutionResult
+from src.core.utils.llm_tool_call import (
+    ToolCallExecutionResult,
+    create_llm_usable_execution,
+    run_llm_usable_executions,
+)
 from src.kernel.llm import ROLE, LLMPayload, Text, ToolCall
 from test.plugins.life_engine.test_chatter_qq_delivery_review import (
     driver as chatter_driver,  # noqa: F401
@@ -150,7 +154,7 @@ async def test_revisit_local_time_keeps_latest_inbound_as_provenance(tmp_path: P
         assert await revisit.poll() == wake
 
 
-async def test_explicit_outreach_uses_chosen_conversation_and_retains_wake_source(
+async def test_committed_legacy_outreach_recovers_its_original_selected_conversation(
     monkeypatch,
 ) -> None:
     origin = reachability.ReachabilityRow(
@@ -198,13 +202,6 @@ async def test_explicit_outreach_uses_chosen_conversation_and_retains_wake_sourc
         public_intention="去问候我选中的这个人。",
         occurred_at="2026-11-25T09:30:00+00:00",
     )
-    submit = AsyncMock(return_value=InitiativeOutreachReceipt(
-        event_id="outreach:event:fixture",
-        occurrence_id=command.occurrence_id,
-        audience_ref=command.audience_ref,
-        surface_ref=command.surface_ref,
-        idempotent_replay=False,
-    ))
     service = LifeEngineService.__new__(LifeEngineService)
     inbox = AsyncMock(return_value=InitiativeOutreachDeliveryReceipt(
         event_id="outreach:delivery:fixture",
@@ -216,18 +213,16 @@ async def test_explicit_outreach_uses_chosen_conversation_and_retains_wake_sourc
         inbox_payload_sha256="a" * 64,
         idempotent_replay=False,
     ))
-    service._proactive_authority = SimpleNamespace(
-        begin_outreach=submit, record_outreach_delivery=inbox,
-    )
+    service._proactive_authority = SimpleNamespace(record_outreach_delivery=inbox)
 
     with pytest.raises(InitiativeSurfaceUnavailable):
-        await service.begin_initiative_outreach(replace(command, surface_ref=old_route.surface_ref))
-    submit.assert_not_awaited()
+        await service._deliver_pending_initiative_outreach(
+            replace(command, surface_ref=old_route.surface_ref),
+        )
     inbox.assert_not_awaited()
     destination_lookup.assert_not_awaited()
 
-    result = await service.begin_initiative_outreach(command)
-    submit.assert_awaited_once_with(command)
+    await service._deliver_pending_initiative_outreach(command)
     assert inbox.await_args.kwargs["stream_id"] == selected.stream_id
     assert inbox.await_args.kwargs["platform"] == selected.platform
     destination_lookup.assert_awaited_once_with(stream_id=selected.stream_id)
@@ -237,8 +232,6 @@ async def test_explicit_outreach_uses_chosen_conversation_and_retains_wake_sourc
     assert trigger.stream_id == selected.stream_id
     assert trigger.extra["initiative_audience_ref"] == route.audience_ref
     assert trigger.extra["initiative_surface_ref"] == route.surface_ref
-    assert result["expression_wake_enqueued"] is True
-    assert result["message_sent"] is False
 
 
 async def test_reactive_quoted_reply_uses_the_original_group_stream(monkeypatch) -> None:
@@ -328,8 +321,11 @@ async def test_outreach_send_delivers_to_explicit_surface_once(
         "origin_turn_key": "fixture-turn",
         "origin_conscious_activity_id": "fixture-activity",
     }
+    decision_digest = hashlib.sha256(
+        f"{source_metadata['origin_tool_call_id']}\0{origin.stream_id}\0{source}".encode()
+    ).hexdigest()
     command = InitiativeOutreachCommand(
-        occurrence_id="outreach:fixture-direct-care",
+        occurrence_id=f"proactive:decision:{decision_digest}",
         actor_consciousness_instance_id="chat_global",
         source_instance_id="chat_global",
         source_occurrence_ids=(source,),
@@ -350,6 +346,33 @@ async def test_outreach_send_delivers_to_explicit_surface_once(
         service.plugin = SimpleNamespace(config=LifeEngineConfig())
         service._proactive_authority = owned.authority
         service._proactive_claim_owner = "boot:direct-care-fixture"
+        service._consciousness_registry = SimpleNamespace(
+            get_for_stream=lambda stream_id: (
+                SimpleNamespace(instance_id="chat_global", is_active=True)
+                if stream_id == origin.stream_id else None
+            ),
+        )
+        from plugins.life_engine.service import registry
+        monkeypatch.setattr(registry, "get_life_engine_service", lambda: service)
+        action = LifeSendToAction(
+            chat_stream=SimpleNamespace(stream_id=origin.stream_id),
+            plugin=service.plugin,
+        )
+        action._tool_call_id = source_metadata["origin_tool_call_id"]
+        action._trigger_message = SimpleNamespace(
+            time=datetime.fromisoformat(command.occurred_at).timestamp(),
+            extra={
+                "personal_opportunity_occurrence_id": source,
+                "source_instance_id": "chat_global",
+                "life_turn_scope": {
+                    "turn_key": source_metadata["origin_turn_key"],
+                    "stream_id": origin.stream_id,
+                    "conscious_activity_ids": {
+                        action._tool_call_id: source_metadata["origin_conscious_activity_id"],
+                    },
+                },
+            },
+        )
         wake = AsyncMock()
         monkeypatch.setattr(service, "_wake_stream_for_initiative", wake)
 
@@ -424,12 +447,46 @@ async def test_outreach_send_delivers_to_explicit_surface_once(
         resolve.assert_not_awaited()
         send.assert_not_awaited()
 
-        result = await service.send_initiative_outreach(command, content=content, **source_metadata)
-        replay = await service.send_initiative_outreach(command, content=content, **source_metadata)
+        arguments = {
+            "audience_ref": chosen.audience_ref,
+            "surface_ref": chosen.surface_ref,
+            "content": content,
+            "statement": command.public_intention,
+        }
+        action._runtime_task_name = "core"
+        assert (await action.execute(**arguments))[0] is False
+        send.assert_not_awaited()
+        resolve.assert_not_awaited()
 
-        assert result["expression_outcome"] == replay["expression_outcome"] == outcome
-        assert result["message_sent"] is replay["message_sent"] is (outcome == "spoke")
-        assert replay["idempotent_replay"] is True
+        monkeypatch.setattr(
+            "src.core.utils.llm_tool_call._get_action_chat_stream",
+            AsyncMock(return_value=action.chat_stream),
+        )
+        outcomes = []
+        for _ in range(2):
+            execution = await create_llm_usable_execution(
+                LifeSendToAction,
+                plugin=service.plugin,
+                stream_id=origin.stream_id,
+                message=action.trigger_message,
+                kwargs={**arguments, "reason": "给模型工具选择用的理由"},
+                tool_call_id=action._tool_call_id,
+            )
+            await run_llm_usable_executions([execution])
+            outcomes.append(execution.result)
+        result, replay = outcomes
+
+        technical_outcome = {
+            "spoke": "delivered",
+            "delivery_unknown": "delivery_unknown",
+            "failed": "delivery_failed",
+        }[outcome]
+        assert result[0] is replay[0] is (outcome == "spoke")
+        assert result[1].technical_outcome == replay[1].technical_outcome == technical_outcome
+        if outcome == "spoke":
+            assert result[1].delivery_proof_status == replay[1].delivery_proof_status == "durable"
+            assert result[1].delivery_message_id == replay[1].delivery_message_id
+            assert result[1].delivery_receipt_sha256 == replay[1].delivery_receipt_sha256
         assert await owned.authority.pending_outreach() == ()
         assert await owned.authority.pending_expression_outreach() == ()
         send.assert_awaited_once()
@@ -465,7 +522,7 @@ async def test_revisit_can_lookup_then_send_to_an_explicit_surface_before_wait(m
     driver.runtime.phase = _Phase.FOLLOW_UP
     driver.service.render_care_suffix = AsyncMock(return_value="<care_pool />")
     monkeypatch.setattr(driver.chatter, "_refresh_subject_system_prompt", AsyncMock())
-    monkeypatch.setattr(driver.chatter, "_maybe_compact_runtime_context", AsyncMock())
+    monkeypatch.setattr(driver.chatter, "_compact_at_boundary", AsyncMock())
     monkeypatch.setattr(driver.chatter, "_inject_delta_unreads_if_any", AsyncMock())
 
     class ModelOutput(type(driver.response)):
@@ -502,9 +559,8 @@ async def test_revisit_can_lookup_then_send_to_an_explicit_surface_before_wait(m
 
     outreach = ToolCall(
         "explicit-outreach",
-        "tool-nucleus_proactive_command",
+        "action-life_send_to",
         {
-            "action": "outreach.send",
             "audience_ref": roster[0]["audience_ref"],
             "surface_ref": roster[0]["surface_ref"],
             "statement": "分享一个好消息。",
@@ -555,9 +611,8 @@ async def test_unknown_direct_qq_delivery_offers_selected_persons_alternate(chat
 
     outreach = ToolCall(
         "selected-qq-outreach",
-        "tool-nucleus_proactive_command",
+        "action-life_send_to",
         {
-            "action": "outreach.send",
             "audience_ref": destination.audience_ref,
             "surface_ref": destination.surface_ref,
             "statement": "分享一个好消息。",
@@ -565,10 +620,20 @@ async def test_unknown_direct_qq_delivery_offers_selected_persons_alternate(chat
         },
     )
     driver.outputs[outreach.id] = ToolCallExecutionResult(
-        True, True, technical_outcome="delivery_unknown",
+        True, False, technical_outcome="delivery_unknown",
     )
     assert isinstance(await driver.drive(outreach), Success)
     assert driver.executions == [outreach.id]
     review = driver.runtime.qq_delivery_review
     assert review.audience_ref == destination.audience_ref
     assert review.alternative_surfaces == {alternate.surface_ref}
+
+
+
+def test_internal_session_mail_allows_explicit_send_to_only() -> None:
+    assert not LifeChatter._session_mail_blocks_action(
+        "action-life_send_to", {"action-life_send_to": LifeSendToAction},
+    )
+    assert LifeChatter._session_mail_blocks_action(
+        "action-life_send_text", {"action-life_send_text": LifeSendTextAction},
+    )

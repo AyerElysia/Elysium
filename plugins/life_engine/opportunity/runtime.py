@@ -70,7 +70,7 @@ class OpportunityRuntime:
         check_actor: Callable[[str], Awaitable[None]],
         publish_event: Callable[[LifeEvent], Awaitable[LifeEvent]],
         wake: Callable[[], None],
-        lifecycle: Callable[[str, ProviderStatus], Awaitable[None]],
+        lifecycle: Callable[[str, ProviderStatus], Awaitable[None]] | None = None,
         observe_personal_opportunities: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.stores = stores
@@ -97,13 +97,19 @@ class OpportunityRuntime:
         if self._closed:
             raise RuntimeError("OpportunityRuntimeClosed")
 
+    async def _notify_lifecycle(
+        self, capability_id: str, status: ProviderStatus
+    ) -> None:
+        if self._lifecycle is not None:
+            await self._lifecycle(capability_id, status)
+
     async def _reconcile(self, capability_id: str) -> None:
         binding = await self.stores.authority.get_provider(capability_id)
         state = await self.registry.state(capability_id)
         if binding is None or binding.status == ProviderStatus.UNINSTALLED:
             if state.installed:
                 await self.registry.uninstall(capability_id)
-            await self._lifecycle(capability_id, ProviderStatus.UNINSTALLED)
+            await self._notify_lifecycle(capability_id, ProviderStatus.UNINSTALLED)
             return
         descriptor = self.catalog.require(capability_id)
         if (
@@ -112,15 +118,15 @@ class OpportunityRuntime:
         ):
             if state.installed:
                 await self.registry.disable(capability_id)
-            await self._lifecycle(capability_id, ProviderStatus.PAUSED)
+            await self._notify_lifecycle(capability_id, ProviderStatus.PAUSED)
             raise RuntimeError("OpportunityCapabilityPackageChanged")
         await self.registry.install(capability_id)
         if binding.status == ProviderStatus.ENABLED:
-            await self._lifecycle(capability_id, ProviderStatus.ENABLED)
+            await self._notify_lifecycle(capability_id, ProviderStatus.ENABLED)
             await self.registry.enable(capability_id)
         else:
             await self.registry.disable(capability_id)
-            await self._lifecycle(capability_id, ProviderStatus.PAUSED)
+            await self._notify_lifecycle(capability_id, ProviderStatus.PAUSED)
 
     async def restore(self) -> None:
         """Restore exact persisted decisions, never adopt package templates."""
@@ -234,14 +240,20 @@ class OpportunityRuntime:
                     workflow[name] = getattr(previous, name)
                 else:
                     raise ValueError("ExplicitWorkflowReferenceRequired")
+            descriptor_version = descriptor.package_version
+            descriptor_sha256 = descriptor.package_sha256
+            if previous is not None and provider_action == ProviderAction.UNINSTALL:
+                # Retire the exact installed package even after its catalog entry changes.
+                descriptor_version = previous.descriptor_version
+                descriptor_sha256 = previous.descriptor_sha256
             result = await self.stores.authority.manage_provider(
                 ProviderBindingCommand(
                     **caller.attribution(),
                     provider_id=target_id,
                     action=provider_action,
                     expected_revision=expected_revision,
-                    descriptor_version=descriptor.package_version,
-                    descriptor_sha256=descriptor.package_sha256,
+                    descriptor_version=descriptor_version,
+                    descriptor_sha256=descriptor_sha256,
                     **workflow,
                     reason=reason,
                 )
@@ -353,7 +365,6 @@ class OpportunityRuntime:
         limit: int = 20,
         revision: int = 0,
         operation: str = "",
-        action: str = "",
         family: str = "registration",
         actor_consciousness_instance_id: str,
     ) -> dict[str, Any]:
@@ -375,7 +386,7 @@ class OpportunityRuntime:
             descriptor = self.catalog.require(record_id)
             if not descriptor.declares_operation(operation):
                 raise PermissionError("OpportunityOperationNotDeclared")
-            schema = describe_operation_schema(record_id, operation, action=action)
+            schema = describe_operation_schema(record_id, operation)
             result = _artifact_chunk(
                 canonical_json(schema).encode("utf-8"),
                 offset_bytes,
@@ -385,7 +396,6 @@ class OpportunityRuntime:
                 {
                     "capability_id": record_id,
                     "operation": operation,
-                    "action": action,
                     "encoding": "canonical_json_utf8",
                     "origin": "engineering_operation_schema",
                     "grants_permission": False,
@@ -602,21 +612,30 @@ class OpportunityRuntime:
     async def pump(self, *, limit: int = 32) -> int:
         """Materialize and publish bounded availability, never execute a Skill."""
         self._require_open()
+        provider_ids = tuple(
+            descriptor.capability_id for descriptor in self.catalog.list_descriptors()
+        )
         if self._quiesced or self.stores.scheduler is None:
             # Lack of scheduler ownership stops scheduling, not perception of
             # already-published facts from the one authoritative scheduler.
-            if self.stores.delivery is not None:
-                if await self.stores.delivery.awaiting_delivery(limit=1):
-                    self._wake()
+            if (
+                self.stores.delivery is not None
+                and await self.stores.delivery.awaiting_delivery(
+                    limit=1, provider_ids=provider_ids
+                )
+            ):
+                self._wake()
             return 0
         if not 1 <= limit <= 100:
             raise ValueError("OpportunityPumpLimitOutOfRange")
         async with self._pump_lock:
             scheduler = self.stores.scheduler
             await scheduler.reconcile_deliveries(limit=limit)
-            await scheduler.materialize_due(limit=limit)
+            await scheduler.materialize_due(limit=limit, provider_ids=provider_ids)
             published = 0
-            for publication in await scheduler.pending_publications(limit=limit):
+            for publication in await scheduler.pending_publications(
+                limit=limit, provider_ids=provider_ids
+            ):
                 occurrence = await scheduler.get_occurrence(publication.occurrence_id)
                 if occurrence is None:
                     raise RuntimeError("OpportunityOutboxEvidenceMissing")
@@ -664,7 +683,9 @@ class OpportunityRuntime:
                 )
                 published += 1
             awaiting = (
-                await self.stores.delivery.awaiting_delivery(limit=1)
+                await self.stores.delivery.awaiting_delivery(
+                    limit=1, provider_ids=provider_ids
+                )
                 if self.stores.delivery is not None
                 else ()
             )
@@ -717,7 +738,7 @@ class OpportunityRuntime:
                     state = await self.registry.state(descriptor.capability_id)
                     if state.installed:
                         await self.registry.disable(descriptor.capability_id)
-                        await self._lifecycle(
+                        await self._notify_lifecycle(
                             descriptor.capability_id, ProviderStatus.PAUSED
                         )
                         await self.registry.uninstall(descriptor.capability_id)

@@ -1,22 +1,19 @@
-"""One-shot InitiativeSeed delivery into the durable Life Event path."""
+"""Outreach claims, receipts, and recovery of previously committed sends."""
 
 from __future__ import annotations
 
-import ast
 import asyncio
 from dataclasses import replace
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from plugins.life_engine.core.chatter import LifeChatter
-from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.initiative.contracts import (
     InitiativeOutreachCommand,
     InitiativeOutreachDeliveryReceipt,
-    InitiativeOutreachReceipt,
+    InitiativePendingOutreach,
     InitiativePendingExpression,
     InitiativeSeedView,
 )
@@ -34,7 +31,6 @@ from plugins.life_engine.service.core import LifeEngineService
 from plugins.life_engine.service.event_builder import (
     EventType,
     LifeEngineEvent,
-    LifeEngineState,
 )
 from plugins.life_engine.service.event_bus import life_event_from_legacy
 from plugins.life_engine.service.state_manager import event_from_dict, event_to_dict
@@ -61,17 +57,15 @@ def _view() -> InitiativeSeedView:
     )
 
 
-def test_heartbeat_nucleus_pool_exposes_only_unified_proactive_tools() -> None:
+def test_heartbeat_can_query_proactive_history_without_the_retired_command() -> None:
     service = LifeEngineService.__new__(LifeEngineService)
     names = {
         getattr(tool, "tool_name", None) or getattr(tool, "action_name", "")
         for tool in service._get_nucleus_tools()
     }
+    assert "nucleus_proactive_query" in names
     assert {
-        "nucleus_proactive_query",
         "nucleus_proactive_command",
-    } <= names
-    assert {
         "nucleus_manage_thought_stream",
         "nucleus_manage_attention_thread",
         "nucleus_manage_initiative_seed",
@@ -159,26 +153,20 @@ async def test_outreach_wake_enters_expression_without_forcing_a_reply() -> None
     ) == []
 
 
+@pytest.mark.parametrize(
+    "retired_flag", ("is_proactive_followup_trigger", "is_inner_return_trigger")
+)
 @pytest.mark.asyncio
-async def test_retired_followup_trigger_does_not_enter_expression() -> None:
+async def test_retired_internal_wake_does_not_enter_expression(retired_flag: str) -> None:
     chatter = LifeChatter.__new__(LifeChatter)
-    retired = SimpleNamespace(
-        is_proactive_opportunity_trigger=False,
-        is_proactive_followup_trigger=True,
-        is_initiative_outreach_trigger=False,
-        sender_role="other",
-    )
+    retired = SimpleNamespace(sender_role="other", **{retired_flag: True})
     decision = await chatter._should_respond(
-        "retired followup",
+        "retired internal wake",
         [retired],  # type: ignore[list-item]
         SimpleNamespace(),  # type: ignore[arg-type]
     )
-    assert decision == {
-        "reason": "旧延迟续话触发已退役，不进入表达决策",
-        "should_respond": False,
-        "force_reply": False,
-    }
-    assert LifeChatter._is_proactive_trigger_message(retired) is False  # type: ignore[arg-type]
+    assert decision["should_respond"] is False
+    assert decision["force_reply"] is False
 
 
 @pytest.mark.asyncio
@@ -371,16 +359,13 @@ async def test_recovery_scanner_never_settles_a_live_expression_claim() -> None:
             service._stop_event.set()
             return (pending,)
 
-        async def due_reencounters(self, **_kwargs: object) -> tuple[()]:
-            return ()
-
     service._proactive_authority = _Authority()
     service._active_initiative_expression_claims = set()
     service._pending_initiative_expression_resolutions = {}
     service.resolve_initiative_outreach_expressions = AsyncMock()  # type: ignore[method-assign]
     service._wake_stream_for_initiative = AsyncMock()  # type: ignore[method-assign]
 
-    await service._initiative_reencounter_loop()
+    await service._outreach_delivery_loop()
 
     service.resolve_initiative_outreach_expressions.assert_not_awaited()
     service._wake_stream_for_initiative.assert_not_awaited()
@@ -430,16 +415,13 @@ async def test_recovery_scanner_marks_only_expired_claim_delivery_unknown() -> N
             service._stop_event.set()
             return (pending,)
 
-        async def due_reencounters(self, **_kwargs: object) -> tuple[()]:
-            return ()
-
     service._proactive_authority = _Authority()
     service._active_initiative_expression_claims = set()
     service._pending_initiative_expression_resolutions = {}
     service.resolve_initiative_outreach_expressions = AsyncMock()  # type: ignore[method-assign]
     service._wake_stream_for_initiative = AsyncMock()  # type: ignore[method-assign]
 
-    await service._initiative_reencounter_loop()
+    await service._outreach_delivery_loop()
 
     service.resolve_initiative_outreach_expressions.assert_awaited_once_with(
         [command.occurrence_id],
@@ -485,10 +467,9 @@ async def test_service_retries_terminal_outreach_receipt_without_rewake() -> Non
 
 
 @pytest.mark.asyncio
-async def test_outreach_wake_failure_preserves_durable_inbox_before_volatile_wake(
+async def test_recovery_preserves_the_inbox_for_previously_queued_outreach(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    order: list[str] = []
     command = InitiativeOutreachCommand(
         occurrence_id="initiative:outreach:durable-before-wake",
         actor_consciousness_instance_id="chat:active",
@@ -500,109 +481,95 @@ async def test_outreach_wake_failure_preserves_durable_inbox_before_volatile_wak
         public_intention="我明确选择去问候她。",
         occurred_at="2026-08-17T08:00:00+00:00",
     )
+    queued = InitiativePendingOutreach(
+        authority_event_id="initiative:outreach:event:9",
+        event_position=9,
+        command=command,
+    )
+    service = LifeEngineService.__new__(LifeEngineService)
+    service._stop_event = asyncio.Event()
+    trigger_message_id = service._initiative_outreach_trigger_message_id(
+        command.occurrence_id,
+    )
+    inbox = InitiativePendingExpression(
+        authority_event_id=queued.authority_event_id,
+        event_position=queued.event_position,
+        command=command,
+        delivery_event_id="initiative:outreach:inbox:10",
+        delivery_position=10,
+        stream_id="qq-stream",
+        platform="qq",
+        trigger_message_id=trigger_message_id,
+        turn_id="initiative-outreach-turn-10",
+        delivered_at="2026-08-17T08:00:01+00:00",
+    )
+    committed_inbox: list[InitiativePendingExpression] = []
+    wake_calls: list[dict[str, object]] = []
 
     class _Authority:
-        async def begin_outreach(self, _command: object) -> InitiativeOutreachReceipt:
-            order.append("authority")
-            return InitiativeOutreachReceipt(
-                event_id="initiative:outreach:event:9",
-                occurrence_id=command.occurrence_id,
-                audience_ref=command.audience_ref,
-                surface_ref=command.surface_ref,
-                idempotent_replay=False,
-            )
+        async def pending_outreach(
+            self, *, limit: int
+        ) -> tuple[InitiativePendingOutreach, ...]:
+            assert limit == 1
+            return () if committed_inbox else (queued,)
+
+        async def pending_expression_outreach(
+            self, *, limit: int
+        ) -> tuple[InitiativePendingExpression, ...]:
+            assert limit == 1
+            return tuple(committed_inbox)
 
         async def record_outreach_delivery(
-            self,
-            **kwargs: object,
+            self, **kwargs: object
         ) -> InitiativeOutreachDeliveryReceipt:
-            order.append("inbox")
-            assert kwargs["platform"] == "qq"
+            assert not committed_inbox
+            assert kwargs["outreach_occurrence_id"] == command.occurrence_id
+            assert kwargs["trigger_message_id"] == trigger_message_id
+            assert kwargs["stream_id"] == inbox.stream_id
+            assert kwargs["platform"] == inbox.platform
+            committed_inbox.append(inbox)
             return InitiativeOutreachDeliveryReceipt(
-                event_id="initiative:outreach:inbox:10",
+                event_id=inbox.delivery_event_id,
                 occurrence_id="initiative:outreach:inbox:stable",
                 outreach_occurrence_id=command.occurrence_id,
-                stream_id="qq-stream",
-                trigger_message_id=(
-                    service._initiative_outreach_trigger_message_id(
-                        command.occurrence_id
-                    )
-                ),
-                turn_id="initiative-outreach-turn-10",
-                inbox_payload_sha256="a" * 64,
+                stream_id=inbox.stream_id,
+                trigger_message_id=trigger_message_id,
+                turn_id=inbox.turn_id,
                 idempotent_replay=False,
             )
 
     async def resolve(**_kwargs: object) -> object:
-        return SimpleNamespace(stream_id="qq-stream", platform="qq")
+        return SimpleNamespace(stream_id=inbox.stream_id, platform=inbox.platform)
 
-    async def fail_wake(**_kwargs: object) -> str:
-        order.append("wake")
-        raise RuntimeError("expression inbox unavailable")
+    async def wake(**kwargs: object) -> str:
+        assert committed_inbox == [inbox]
+        wake_calls.append(kwargs)
+        service._stop_event.set()
+        if len(wake_calls) == 1:
+            raise RuntimeError("expression inbox unavailable")
+        return trigger_message_id
 
     monkeypatch.setattr(
         "plugins.life_engine.initiative.reachability.resolve_reachable_surface",
         resolve,
     )
-    service = LifeEngineService.__new__(LifeEngineService)
     service._proactive_authority = _Authority()
-    service._wake_stream_for_initiative = fail_wake  # type: ignore[method-assign]
+    service._wake_stream_for_initiative = wake  # type: ignore[method-assign]
 
-    result = await service.begin_initiative_outreach(command)
+    await service._outreach_delivery_loop()
+    assert committed_inbox == [inbox]
 
-    assert result["authority_committed"] is True
-    assert result["inbox_committed"] is True
-    assert result["expression_wake_enqueued"] is False
-    assert result["delivery_pending"] is True
-    assert result["message_sent"] is False
-    assert result["event_id"] == "initiative:outreach:event:9"
-    assert result["occurrence_id"] == command.occurrence_id
-    assert result["delivery_event_id"] == "initiative:outreach:inbox:10"
-    assert result["delivery_error_type"] == "RuntimeError"
-    assert order == ["authority", "inbox", "wake"]
+    service._stop_event = asyncio.Event()
+    await service._outreach_delivery_loop()
 
-
-@pytest.mark.asyncio
-async def test_surface_reencounter_queues_bounded_subject_projection_without_action_rule() -> None:
-    service = LifeEngineService.__new__(LifeEngineService)
-    service.plugin = SimpleNamespace(config=LifeEngineConfig())
-    service._state = LifeEngineState()
-    queued = []
-    receipts: list[dict[str, object]] = []
-
-    async def _missing(_event_id: str) -> bool:
-        return False
-
-    async def _queue(event: object) -> None:
-        queued.append(event)
-
-    async def _record(**kwargs: object) -> None:
-        receipts.append(kwargs)
-
-    service._initiative_life_event_exists = _missing  # type: ignore[method-assign]
-    service._queue_pending_event = _queue  # type: ignore[method-assign]
-    service._proactive_authority = SimpleNamespace(
-        record_reencounter_delivery=_record
-    )
-
-    await service._surface_initiative_reencounter(_view())
-
-    assert len(queued) == 1
-    event = queued[0]
-    assert event.event_id.startswith("initiative_reencounter_")
-    assert event.content_type == "initiative_reencounter"
-    payload = ast.literal_eval(event.content)
-    assert payload["authority"] == "subject_initiative"
-    assert payload["action_required"] is False
-    assert "自己写到哪里的故事" in payload["content"]
-    assert len(event.content.encode("utf-8")) <= (
-        INITIATIVE_CONTENT_PROJECTION_MAX_BYTES
-    )
-    assert "QQ" not in event.content
-    assert "Kook" not in event.content
-    assert "stream_id" not in event.content
-    assert receipts[0]["seed_revision"] == 2
-    assert receipts[0]["life_event_id"] == event.event_id
+    expected_wake = {
+        "stream_id": inbox.stream_id,
+        "platform": inbox.platform,
+        "command": command,
+        "trigger_message_id": trigger_message_id,
+        "turn_id": inbox.turn_id,
+    }
+    assert wake_calls == [expected_wake, expected_wake]
 
 
 def test_large_seed_content_is_exactly_resumable_and_utf8_bounded() -> None:
@@ -638,32 +605,3 @@ def test_large_seed_content_is_exactly_resumable_and_utf8_bounded() -> None:
 
     assert "".join(chunks) == initiative_seed_content(seed)
     assert starts == sorted(set(starts))
-
-
-@pytest.mark.asyncio
-async def test_existing_durable_reencounter_repairs_receipt_without_requeue() -> None:
-    service = LifeEngineService.__new__(LifeEngineService)
-    service.plugin = SimpleNamespace(config=LifeEngineConfig())
-    service._state = LifeEngineState()
-    receipts: list[dict[str, object]] = []
-
-    async def _exists(_event_id: str) -> bool:
-        return True
-
-    async def _forbidden_queue(_event: object) -> None:
-        raise AssertionError("an existing immutable event must not be queued again")
-
-    async def _record(**kwargs: object) -> None:
-        receipts.append(kwargs)
-
-    service._initiative_life_event_exists = _exists  # type: ignore[method-assign]
-    service._queue_pending_event = _forbidden_queue  # type: ignore[method-assign]
-    service._proactive_authority = SimpleNamespace(
-        record_reencounter_delivery=_record
-    )
-
-    await service._surface_initiative_reencounter(_view())
-
-    assert len(receipts) == 1
-    assert datetime.fromisoformat(str(receipts[0]["occurred_at"])).tzinfo is not None
-    assert datetime.now(UTC).tzinfo is not None

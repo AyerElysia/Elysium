@@ -29,7 +29,7 @@ def _manifest(capability_id: str = "learning", **changes: Any) -> dict[str, Any]
         "provider_kind": "cognitive_workflow",
         "manual": CAPABILITY_MANUAL_NAME,
         "default_skill": CAPABILITY_DEFAULT_SKILL_NAME,
-        "operations": ["nucleus_learn", "learning.query"],
+        "operations": ["sample_read", "learning.query"],
         "dependencies": [],
     }
     payload.update(changes)
@@ -72,7 +72,7 @@ def test_loads_three_exact_artifacts_and_keeps_manual_separate(tmp_path: Path) -
 
     assert descriptor.capability_id == "learning"
     assert descriptor.provider_kind == "cognitive_workflow"
-    assert descriptor.operations == ("nucleus_learn", "learning.query")
+    assert descriptor.operations == ("sample_read", "learning.query")
     assert descriptor.technical_manual.content_bytes == manual
     assert descriptor.default_skill_template.content_bytes == workflow
     assert descriptor.technical_manual is not descriptor.default_skill_template
@@ -181,7 +181,7 @@ def test_rejects_forbidden_fields_even_when_nested(tmp_path: Path) -> None:
         ({"provider_kind": "Learning Provider"}, "snake_case"),
         ({"manual": "../CAPABILITY.md"}, "manual"),
         ({"default_skill": "SKILL.md"}, "default_skill"),
-        ({"operations": ["nucleus_learn", "nucleus_learn"]}, "duplicate"),
+        ({"operations": ["sample_read", "sample_read"]}, "duplicate"),
         ({"dependencies": ["learning"]}, "depend on itself"),
     ],
 )

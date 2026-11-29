@@ -18,7 +18,7 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from src.app.plugin_system.api import log_api
@@ -58,9 +58,6 @@ from .managed_files import (
     selected_file_session,
     split_file_continuation,
 )
-
-if TYPE_CHECKING:
-    from ..agents.coordinator import AgentCoordinator
 
 logger = log_api.get_logger("life_engine.tools")
 
@@ -653,8 +650,7 @@ def _workspace_authority_mutation_error(path: str, owner: str) -> str:
     return (
         f"WorkspaceAuthorityMutationBlocked: `{path}` 由 {owner} 独占管理。"
         "通用 file 工具和内部子代理不得创建、覆盖或编辑该路径；"
-        "请使用 nucleus_proactive_query / nucleus_proactive_command，"
-        "旧 ThoughtStream 归档则只能只读。"
+        "历史关注和意向可用 nucleus_proactive_query 只读查询。"
     )
 
 
@@ -2008,65 +2004,6 @@ class LifeEngineListFilesTool(BaseTool):
             return False, f"列出目录失败: {e}"
 
 
-class LifeEngineMakeDirectoryTool(BaseTool):
-    """创建目录工具。"""
-
-    tool_name: str = "nucleus_mkdir"
-    tool_description: str = (
-        "在工作空间内创建新目录（含所有父目录）。\n\n"
-        "何时用：保存文件前确保目录存在；按项目/主题组织文件时建立子目录。\n"
-        "何时不用：不要用于检查目录是否存在（用 nucleus_list_files）。写文件时若父目录不存在，write_file 也会自动创建。"
-    )
-    chatter_allow: list[str] = FILE_CHATTER_ALLOW
-
-    async def execute(
-        self,
-        path: Annotated[str, "相对于工作空间的目录路径"],
-        parents: Annotated[bool, "是否创建父目录"] = True,
-    ) -> tuple[bool, str | dict]:
-        """创建目录。
-
-        Args:
-            path: 相对于工作空间的目录路径
-            parents: 是否自动创建父目录
-
-        Returns:
-            成功返回 (True, {"path": ...})
-            失败返回 (False, error_message)
-        """
-        valid, result = _resolve_path(self.plugin, path)
-        if not valid:
-            return False, str(result)
-
-        target = result
-        reserved = _workspace_authority_mutation_path(self.plugin, target)
-        if reserved is not None:
-            return False, _workspace_authority_mutation_error(*reserved)
-        if target.exists():
-            if target.is_dir():
-                return True, {
-                    "action": "mkdir",
-                    "path": path,
-                    "absolute_path": str(target),
-                    "created": False,
-                    "message": "目录已存在",
-                }
-            else:
-                return False, f"路径已存在且不是目录: {path}"
-
-        try:
-            await asyncio.to_thread(target.mkdir, parents=parents, exist_ok=True)
-            return True, {
-                "action": "mkdir",
-                "path": path,
-                "absolute_path": str(target),
-                "created": True,
-            }
-        except Exception as e:
-            logger.error(f"创建目录失败 {path}: {e}", exc_info=True)
-            return False, f"创建目录失败: {e}"
-
-
 class LifeEngineGlobFileTool(BaseTool):
     """按 glob 查找 workspace 文件路径。"""
 
@@ -2197,138 +2134,6 @@ class LifeEngineGlobFileTool(BaseTool):
         except Exception as exc:
             logger.error(f"查找文件失败: error_type={type(exc).__name__}")
             return False, f"查找文件失败: {exc}"
-
-
-class LifeEngineRunAgentTool(BaseTool):
-    """启动子代理执行复杂操作的工具。"""
-
-    tool_name: str = "nucleus_run_agent"
-    tool_description: str = (
-        "启动一个子代理来处理复杂的内部多步骤任务。"
-        "这是 life_engine 心跳态工具，不是把用户请求转交后台执行的入口。"
-        "\n\n"
-        "**心跳态边界（重要）：**\n"
-        "- life_engine 是潜意识 / 内在状态层，不是后台项目助手。\n"
-        "- 只用于整理 life_engine 私有记忆、普通笔记，或诊断中枢自身问题。\n"
-        "- 主动状态只能通过统一 proactive 工具读写；旧 ThoughtStream 归档只能只读。\n"
-        "- 不要让子代理承接用户任务、查项目配置、跑命令、改代码、画图或生成对外交付物。\n"
-        "- 如果任务来自用户当前请求，交给 life_chatter / 表达层判断和执行。\n"
-        "\n"
-        "**何时使用：**\n"
-        "- ✓ 需要多次私有文件操作的内部整理任务（如整理笔记、归档日记）\n"
-        "- ✓ 需要多步推理的内在分析任务（如总结一段时间的关系变化）\n"
-        "- ✓ 需要验证 life_engine 内部维护结果\n"
-        "\n"
-        "**何时不用：**\n"
-        "- ✗ 单个简单的文件操作 → 直接用对应工具\n"
-        "- ✗ 只是想问一个问题或做简单计算 → 自己思考\n"
-        "- ✗ 用户让表达层做的事 → 不要在心跳态后台执行\n"
-        "\n"
-        "**写任务简报的原则（重要！）：**\n"
-        "像向内部整理助手简报一样写 task：\n"
-        "1. 说明要做什么、为什么这么做\n"
-        "2. 提供你已经知道的信息（文件路径、内容位置）\n"
-        "3. 说清楚期望的结果是什么样的\n"
-        "4. 不要写模糊的指令如「帮我整理一下」，要具体\n"
-        "\n"
-        "**❌ 错误示例：** task='整理我的笔记'\n"
-        "**✅ 正确示例：** task='把 notes/ 目录下所有 .md 文件按创建时间排序，"
-        "合并到 notes/archive/2026-03.md 中，保留原始标题作为二级标题'"
-    )
-    chatter_allow: list[str] = ["life_engine_internal"]
-
-    async def execute(
-        self,
-        task: Annotated[str, "任务简报：说明要做什么、已知信息、期望结果"],
-        context: Annotated[str, "背景信息：你已经了解的、排除的、尝试过的"] = "",
-        expected_output: Annotated[str, "期望的输出形式（如 '生成一个文件' 或 '返回一段总结'）"] = "",
-        max_rounds: Annotated[int, "最大工具调用轮数（默认 5）"] = 5,
-        subagent_type: Annotated[str, "智能体类型: explore, plan, general-purpose, verification"] = "general-purpose",
-        run_in_background: Annotated[bool, "是否后台异步运行（结果在下次心跳注入）"] = False,
-    ) -> tuple[bool, str | dict]:
-        """启动子代理执行复杂任务。
-
-        子代理在独立上下文中运行，工具权限由智能体类型决定。
-        general-purpose 拥有完整读写能力，explore/plan/verification 为只读。
-
-        Returns:
-            成功返回 (True, {"task": ..., "result": ..., "rounds": ..., "agent_type": ...})
-            失败返回 (False, error_message)
-        """
-        if not task.strip():
-            return False, "任务描述不能为空"
-
-        try:
-            from ..agents.registry import get_agent_type_registry
-            from ..agents.runner import AgentRunner
-
-            registry = get_agent_type_registry()
-            type_def = registry.get(subagent_type)
-            if type_def is None:
-                return False, f"未知智能体类型: {subagent_type}"
-
-            # 允许调用方覆盖 max_rounds
-            if max_rounds > 0 and max_rounds != type_def.max_rounds:
-                from dataclasses import replace
-                type_def = replace(type_def, max_rounds=max(1, min(20, max_rounds)))
-
-            # 拼接上下文信息
-            full_context = context
-            if expected_output.strip():
-                full_context = f"{full_context}\n\n期望输出: {expected_output.strip()}" if full_context else f"期望输出: {expected_output.strip()}"
-
-            # 后台模式：通过 AgentCoordinator 异步执行
-            if run_in_background:
-                coordinator = self._get_coordinator()
-                agent_id = await coordinator.spawn(
-                    agent_type=subagent_type,
-                    task=task,
-                    context=full_context,
-                    agent_type_def=type_def,
-                )
-                return True, {
-                    "action": "run_agent_background",
-                    "task": task,
-                    "agent_id": agent_id,
-                    "agent_type": subagent_type,
-                    "status": "running",
-                }
-
-            # 同步模式：直接执行
-            runner = AgentRunner(
-                plugin=self.plugin,
-                agent_type_def=type_def,
-                task_prompt=task,
-                context=full_context,
-            )
-            result = await runner.run()
-
-            if result.success:
-                return True, {
-                    "action": "run_agent",
-                    "task": task,
-                    "result": result.result_text,
-                    "rounds": result.rounds_used,
-                    "agent_type": subagent_type,
-                }
-            else:
-                return False, result.result_text
-
-        except Exception as e:
-            logger.error(f"执行子代理失败: {e}", exc_info=True)
-            return False, f"执行失败: {e}"
-
-    def _get_coordinator(self) -> AgentCoordinator:
-        """获取或创建 AgentCoordinator 单例。"""
-        if bool(getattr(self.plugin, "_agent_coordinator_shutdown", False)):
-            raise RuntimeError("插件正在停止，不能启动后台智能体")
-        coordinator = getattr(self.plugin, "_agent_coordinator", None)
-        if coordinator is None or bool(getattr(coordinator, "is_closed", False)):
-            from ..agents.coordinator import AgentCoordinator
-
-            coordinator = AgentCoordinator(self.plugin)
-            self.plugin._agent_coordinator = coordinator
-        return coordinator
 
 
 class FetchLifeMemoryTool(BaseTool):
@@ -2536,7 +2341,5 @@ ALL_TOOLS = [
     LifeEngineApplyPatchTool,
     LifeEngineListFilesTool,
     LifeEngineGlobFileTool,
-    LifeEngineMakeDirectoryTool,
-    LifeEngineRunAgentTool,
     FetchLifeMemoryTool,
 ]

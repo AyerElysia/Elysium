@@ -11,10 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.life_engine.core.context_stewardship import (
-    HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT,
-    is_compression_required_part,
-)
+from plugins.life_engine.core.context_stewardship import install_context_budget_guard
 from plugins.life_engine.service.core import LifeEngineService
 from plugins.life_engine.service.heartbeat_rolling import (
     copy_rolling_payloads,
@@ -22,6 +19,10 @@ from plugins.life_engine.service.heartbeat_rolling import (
 )
 from src.kernel.llm import ROLE, LLMPayload, Text, ToolResult
 from src.kernel.llm.context import LLMContextManager
+from src.kernel.llm.context_delivery import (
+    ContextDeliveryExpectation,
+    build_effective_context_receipts,
+)
 from src.kernel.llm.exceptions import LLMContextError, LLMTimeoutError
 from src.kernel.llm.policy import create_policy
 from src.kernel.llm.request import LLMRequest
@@ -30,15 +31,46 @@ from test.plugins.life_engine.test_heartbeat_compression_recovery import (
     _prepared,
     _ScriptedRequest,
 )
-from test.plugins.life_engine.test_heartbeat_followup_projection_loss import (
-    _DELIVERY_ID,
-    _MARKER,
-    _WAKE,
-    _characters,
-    _initial_payloads,
-    _manager,
-    _receipt,
-)
+
+_DELIVERY_ID = "heartbeat-raw:1:" + "a" * 24
+_MARKER = f'<heartbeat_raw_events delivery_id="{_DELIVERY_ID}">'
+_WAKE = f"{_MARKER}\n" + "synthetic exact experience " * 800 + "\n</heartbeat_raw_events>"
+
+
+def _characters(payloads):
+    return sum(
+        len(
+            part.text if isinstance(part, Text)
+            else part.to_text() if isinstance(part, ToolResult)
+            else str(part)
+        )
+        for payload in payloads
+        for part in payload.content
+    )
+
+
+def _receipt(payloads):
+    expectation = ContextDeliveryExpectation.create(
+        _DELIVERY_ID, _WAKE, marker=_MARKER,
+    )
+    return build_effective_context_receipts({_DELIVERY_ID: expectation}, payloads)[
+        _DELIVERY_ID
+    ]
+
+
+def _manager():
+    request = SimpleNamespace(context_manager=LLMContextManager())
+    install_context_budget_guard(request)
+    return request.context_manager
+
+
+def _initial_payloads():
+    return [
+        LLMPayload(ROLE.SYSTEM, Text("synthetic system")),
+        LLMPayload(ROLE.USER, Text("synthetic old group " * 40)),
+        LLMPayload(ROLE.ASSISTANT, Text("synthetic old response")),
+        LLMPayload(ROLE.USER, Text(_WAKE)),
+    ]
 
 
 class _Client:
@@ -93,69 +125,15 @@ def _register(holder):
     LifeEngineService._protect_heartbeat_raw_delivery(holder, _WAKE)
 
 
-def test_heartbeat_protection_rebuilds_only_current_user_controls_and_wake():
-    holder = SimpleNamespace(context_manager=LLMContextManager(), payloads=_initial_payloads())
-    control = next(
-        part for payload in holder.payloads for part in payload.content
-        if is_compression_required_part(part)
-    )
-    LifeEngineService._protect_heartbeat_raw_delivery(holder, _WAKE)
-    assert holder.context_manager.protected_exact_texts == {_WAKE, control.text}
-    assert holder.context_manager.reprojectable_exact_texts == {control.text}
-    assert _WAKE not in repr(holder.context_manager)
-
-    holder.payloads = [
-        LLMPayload(ROLE.USER, Text(_WAKE)),
-        LLMPayload(ROLE.ASSISTANT, Text(control.text)),
-    ]
-    LifeEngineService._protect_heartbeat_raw_delivery(holder, _WAKE)
-    assert holder.context_manager.protected_exact_texts == {_WAKE}
-    assert holder.context_manager.reprojectable_exact_texts == frozenset()
-    assert LLMContextManager().protected_exact_texts == frozenset()
-
-
-def test_old_control_can_reproject_without_pinning_its_large_historical_group():
+async def test_actual_followup_attempt_retains_exact_wake(local_kernel):
     initial = _initial_payloads()
-    control = next(
-        part for payload in initial for part in payload.content
-        if is_compression_required_part(part)
-    )
-    payloads = [
-        initial[0],
-        LLMPayload(ROLE.USER, [Text("synthetic old large group " * 2000), control]),
-        LLMPayload(ROLE.ASSISTANT, Text("synthetic old response")),
-        LLMPayload(ROLE.USER, Text("synthetic intermediate old group " * 2000)),
-        LLMPayload(ROLE.ASSISTANT, Text("synthetic intermediate response")),
-        LLMPayload(ROLE.USER, Text(_WAKE)),
-    ]
-    holder = SimpleNamespace(context_manager=_manager(), payloads=payloads)
-    before = snapshot_dict(payloads)
-    LifeEngineService._protect_heartbeat_raw_delivery(holder, _WAKE)
-    budget = _characters([initial[0], LLMPayload(ROLE.USER, [Text(_WAKE), control])]) + 20
-
-    effective = holder.context_manager.maybe_trim(
-        payloads, max_token_budget=budget, token_counter=_characters,
-    )
-
-    holder.context_manager.validate_for_send(effective)
-    assert _characters(effective) <= budget
-    assert _receipt(effective).exact_present is True
-    assert [
-        part.text for payload in effective for part in payload.content
-        if is_compression_required_part(part)
-    ] == [control.text]
-    assert snapshot_dict(payloads) == before
-
-
-async def test_actual_followup_attempt_retains_exact_wake_and_control(local_kernel):
-    initial = _initial_payloads()
-    budget = _characters([initial[0], initial[-1]]) + 200
+    budget = _characters(initial) + 200
     request = _request(budget)
     response = await request.send(stream=False)
     first_receipt = response.effective_context_receipt(_DELIVERY_ID)
     assert first_receipt.exact_present is True
     await response
-    response.add_payload(LLMPayload(ROLE.USER, Text(HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT)))
+    response.add_payload(LLMPayload(ROLE.USER, Text("synthetic ordinary next input")))
     _register(response)
     before = snapshot_dict(response.payloads)
 
@@ -177,7 +155,7 @@ async def test_actual_followup_attempt_retains_exact_wake_and_control(local_kern
 @pytest.mark.parametrize("result_fits", [True, False])
 async def test_structured_followup_fits_exactly_or_fails_before_client(local_kernel, result_fits):
     initial = _initial_payloads()
-    budget = _characters([initial[0], initial[-1]]) + (11000 if result_fits else 200)
+    budget = _characters(initial) + (11000 if result_fits else 200)
     call = {"id": "synthetic-read", "name": "read_context_group", "args": {}}
     local_kernel.outcomes = [("", [call], None)]
     response = await _request(budget).send(stream=False)
@@ -196,7 +174,7 @@ async def test_structured_followup_fits_exactly_or_fails_before_client(local_ker
         assert final_receipt.exact_present is True
         assert len(local_kernel.sent) == 2
     else:
-        with pytest.raises(LLMContextError, match="protected exact delivery text"):
+        with pytest.raises(LLMContextError, match="model window"):
             await response.send(stream=False)
         assert len(local_kernel.sent) == 1
     assert response.effective_context_receipt(_DELIVERY_ID) is first_receipt
@@ -206,7 +184,7 @@ async def test_structured_followup_fits_exactly_or_fails_before_client(local_ker
 @pytest.mark.parametrize("retry_fits", [True, False])
 async def test_retry_model_must_independently_fit_protected_delivery(local_kernel, retry_fits):
     initial = _initial_payloads()
-    exact_size = _characters([initial[0], initial[-1]])
+    exact_size = _characters(initial)
     local_kernel.outcomes = [LLMTimeoutError("synthetic first attempt failed")]
     second_budget = exact_size + 200 if retry_fits else 100
     request = _request(exact_size + 200, models=[
@@ -220,7 +198,7 @@ async def test_retry_model_must_independently_fit_protected_delivery(local_kerne
         assert response.effective_context_receipt(_DELIVERY_ID).exact_present is True
         assert _receipt(local_kernel.sent[-1]).exact_present is True
     else:
-        with pytest.raises(LLMContextError, match="protected exact delivery text"):
+        with pytest.raises(LLMContextError, match="model window"):
             await request.send(stream=False)
         assert len(local_kernel.sent) == 1
     assert snapshot_dict(request.payloads) == before
@@ -228,7 +206,7 @@ async def test_retry_model_must_independently_fit_protected_delivery(local_kerne
 
 async def test_followup_cancellation_keeps_protection_and_current_expectation(local_kernel):
     initial = _initial_payloads()
-    request = _request(_characters([initial[0], initial[-1]]) + 500)
+    request = _request(_characters(initial) + 500)
     response = await request.send(stream=False)
     await response
     _register(response)
@@ -259,7 +237,7 @@ class _BudgetedScriptedRequest(_ScriptedRequest):
 
 async def test_initial_protected_overflow_returns_unresolved_without_model_or_fallback(tmp_path, monkeypatch):
     request = _BudgetedScriptedRequest(100)
-    service, baseline, path, _ = await _prepared(tmp_path, monkeypatch, request)
+    service, _baseline, path, _ = await _prepared(tmp_path, monkeypatch, request)
 
     result = await service._run_heartbeat_model(_WAKE, heartbeat_run_id="synthetic-protected-overflow")
 
@@ -275,7 +253,7 @@ async def test_initial_protected_overflow_returns_unresolved_without_model_or_fa
 
 async def test_successful_final_receipt_keeps_exact_raw_page_in_session(tmp_path, monkeypatch):
     request = _BudgetedScriptedRequest(1000000)
-    service, _, _, _ = await _prepared(tmp_path, monkeypatch, request, compression=False)
+    service, _, _, _ = await _prepared(tmp_path, monkeypatch, request)
 
     result = await service._run_heartbeat_model(_WAKE, heartbeat_run_id="synthetic-raw-session")
 
@@ -296,7 +274,7 @@ async def test_utility_fallback_gets_its_own_exact_projection_protection(tmp_pat
 
     primary = _FailingRequest()
     fallback = _ScriptedRequest()
-    service, _, _, _ = await _prepared(tmp_path, monkeypatch, primary, compression=False)
+    service, _, _, _ = await _prepared(tmp_path, monkeypatch, primary)
     requests = iter([primary, fallback])
     monkeypatch.setattr(
         "plugins.life_engine.service.core.create_llm_request",
@@ -311,3 +289,12 @@ async def test_utility_fallback_gets_its_own_exact_projection_protection(tmp_pat
     assert len(fallback.sent_rounds) == 1
     assert result.compression_unresolved is False
     assert result.raw_receipt is not None
+
+
+
+def test_heartbeat_protection_pins_only_the_exact_current_raw_input():
+    holder = SimpleNamespace(context_manager=LLMContextManager(), payloads=_initial_payloads())
+    LifeEngineService._protect_heartbeat_raw_delivery(holder, _WAKE)
+    assert holder.context_manager.protected_exact_texts == {_WAKE}
+    assert holder.context_manager.reprojectable_exact_texts == frozenset()
+    assert _WAKE not in repr(holder.context_manager)

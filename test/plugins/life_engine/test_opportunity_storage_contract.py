@@ -14,6 +14,10 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from plugins.life_engine.opportunity.catalog import CapabilityCatalog
+from plugins.life_engine.opportunity.native_dispatch import NativeCapabilityExecutor
+from plugins.life_engine.opportunity.registry import CapabilityRuntimeRegistry
+from plugins.life_engine.opportunity.runtime import OpportunityCaller, OpportunityRuntime
 from plugins.life_engine.service.event_bus import LifeEvent
 from plugins.life_engine.storage.authority import (
     FileAuthorityRegistry,
@@ -652,6 +656,198 @@ async def test_subject_can_bind_an_explicit_empty_workflow_version(
         assert chunk.next_offset_bytes == 0
         assert chunk.complete is True
         assert chunk.content_sha256 == _sha(b"")
+
+
+async def test_explicit_uninstall_can_retire_a_superseded_package(
+    tmp_path: Path,
+) -> None:
+    async with _local_runtime(tmp_path) as storage:
+        await _register_actor(storage)
+        stores = await open_opportunity_stores(storage, initialize_schema=True)
+        authority = stores.authority
+        provider_id = "life.file_care"
+        workflow = await _install_provider(authority, provider_id)
+        installed = await authority.get_provider(provider_id)
+        assert installed is not None
+
+        catalog = CapabilityCatalog()
+        descriptor = catalog.discover_package(
+            Path(__file__).resolve().parents[3]
+            / "plugins/life_engine/opportunity/capabilities/file_care"
+        )
+        assert descriptor.package_sha256 != installed.descriptor_sha256
+
+        async def check_actor(actor: str) -> None:
+            assert actor == _ACTOR
+
+        async def reject_unexpected_effect(*_args):
+            pytest.fail("provider management must not execute or publish")
+
+        registry = CapabilityRuntimeRegistry(
+            catalog,
+            dispatch=reject_unexpected_effect,
+            factories={provider_id: NativeCapabilityExecutor},
+        )
+        runtime = OpportunityRuntime(
+            stores,
+            catalog,
+            registry,
+            check_actor=check_actor,
+            publish_event=reject_unexpected_effect,
+            wake=lambda: None,
+        )
+        caller = OpportunityCaller(
+            actor_consciousness_instance_id=_ACTOR,
+            source_instance_id=_ACTOR,
+            source_occurrence_id="life:event:package-replaced",
+            decision_occurrence_id="opportunity:provider-decision:uninstall-old-package",
+            occurred_at=_OCCURRED_AT,
+        )
+        await runtime.restore()
+        assert await authority.get_provider(provider_id) == installed
+        assert not (await registry.state(provider_id)).enabled
+        with pytest.raises(RuntimeError, match="OpportunityCapabilityPackageChanged"):
+            await runtime.call(provider_id, "nucleus_list_files", {}, caller)
+
+        removal = await runtime.manage(
+            "capability.uninstall", provider_id, installed.revision, {}, "", caller,
+        )
+        assert removal["runtime_applied"] is True
+        removed = await authority.get_provider(provider_id)
+        assert removed is not None
+        assert removed.status == ProviderStatus.UNINSTALLED
+        assert removed.descriptor_version == installed.descriptor_version
+        assert removed.descriptor_sha256 == installed.descriptor_sha256
+        replay = await runtime.manage(
+            "capability.uninstall", provider_id, installed.revision, {}, "", caller,
+        )
+        assert replay["provider"]["idempotent_replay"] is True
+
+        installed_again = await runtime.manage(
+            "capability.reinstall",
+            provider_id,
+            removed.revision,
+            {
+                "workflow_id": workflow.workflow_id,
+                "workflow_revision": workflow.revision,
+                "workflow_sha256": workflow.content_sha256,
+            },
+            "",
+            replace(caller, decision_occurrence_id="opportunity:provider-decision:reinstall"),
+        )
+        assert installed_again["runtime_applied"] is True
+        current = await authority.get_provider(provider_id)
+        assert current is not None
+        assert current.descriptor_sha256 == descriptor.package_sha256
+        assert current.revision == installed.revision + 2
+        assert (await registry.state(provider_id)).enabled
+
+
+async def test_runtime_ignores_retired_provider_before_scheduler_limits(
+    tmp_path: Path,
+) -> None:
+    async with _local_runtime(tmp_path) as storage:
+        await _register_actor(storage)
+        unclaimed, claimed, _claim = await _open_ready(storage)
+        authority = unclaimed.authority
+        scheduler = claimed.scheduler
+        assert scheduler is not None
+        retired_id = "life.learning"
+        current_id = "life.memory_review"
+        retired_workflow = await _install_provider(authority, retired_id)
+        current_workflow = await _install_provider(authority, current_id)
+        first_due = (datetime.now(UTC) - timedelta(seconds=2)).isoformat()
+
+        for opportunity_id in (
+            "opportunity:a-retired-awaiting",
+            "opportunity:b-retired-pending",
+        ):
+            await authority.decide_opportunity(
+                _registration_command(
+                    opportunity_id,
+                    retired_id,
+                    retired_workflow,
+                    opportunity_id,
+                    schedule=OpportunitySchedule.AT,
+                    first_due_at=first_due,
+                )
+            )
+        retired_occurrences = await scheduler.materialize_due()
+        retired_publications = await scheduler.pending_publications()
+        assert len(retired_publications) == 2
+        already_sent, pending = retired_publications
+        already_sent_occurrence = next(
+            item
+            for item in retired_occurrences
+            if item.occurrence_id == already_sent.occurrence_id
+        )
+        published_before_upgrade = await scheduler.mark_published(
+            already_sent.outbox_id,
+            expected_revision=already_sent.revision,
+            life_event_sha256=await _append_publication_event(
+                storage, already_sent, already_sent_occurrence
+            ),
+        )
+
+        retired_due_id = "opportunity:c-retired-due"
+        current_due_id = "opportunity:z-current"
+        for opportunity_id, provider_id, workflow in (
+            (retired_due_id, retired_id, retired_workflow),
+            (current_due_id, current_id, current_workflow),
+        ):
+            await authority.decide_opportunity(
+                _registration_command(
+                    opportunity_id,
+                    provider_id,
+                    workflow,
+                    opportunity_id,
+                    schedule=OpportunitySchedule.AT,
+                    first_due_at=first_due,
+                )
+            )
+
+        catalog = CapabilityCatalog()
+        catalog.discover_package(
+            Path(__file__).resolve().parents[3]
+            / "plugins/life_engine/opportunity/capabilities/memory_review"
+        )
+        life_events = await open_life_event_store(storage)
+        sent: list[LifeEvent] = []
+        wakes: list[None] = []
+
+        async def reject_unexpected_execution(*_args):
+            pytest.fail("the scheduler must not execute an operation")
+
+        async def publish(event: LifeEvent) -> LifeEvent:
+            sent.append(event)
+            return await life_events.append(event)
+
+        runtime = OpportunityRuntime(
+            claimed,
+            catalog,
+            CapabilityRuntimeRegistry(catalog, dispatch=reject_unexpected_execution),
+            check_actor=reject_unexpected_execution,
+            publish_event=publish,
+            wake=lambda: wakes.append(None),
+        )
+        assert await runtime.pump(limit=1) == 1
+        assert [event.metadata["capability_id"] for event in sent] == [current_id]
+        assert wakes == [None]
+        assert await scheduler.list_occurrences(retired_due_id) == ()
+        assert await scheduler.pending_publications(limit=1) == (pending,)
+        assert await unclaimed.delivery.awaiting_delivery(limit=1) == (
+            published_before_upgrade,
+        )
+        awaiting = await unclaimed.delivery.awaiting_delivery(
+            limit=1, provider_ids=(current_id,)
+        )
+        assert [item.opportunity_id for item in awaiting] == [current_due_id]
+        assert (
+            await authority.get_provider(retired_id)
+        ).status == ProviderStatus.ENABLED
+        assert (
+            await authority.get_opportunity(retired_due_id)
+        ).status == OpportunityStatus.OPEN
 
 
 async def test_due_publication_exact_delivery_and_restart_reconcile_are_separate(

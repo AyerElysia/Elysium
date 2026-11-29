@@ -79,8 +79,9 @@ async def test_duplicate_start_and_stop_have_one_owner(enabled_plugin, monkeypat
     assert "tool-nucleus_minecraft" in get_tool_manifest("chat")
     assert requires_result_before_reply("nucleus_minecraft")
     scene_tools = set(get_tool_manifest("minecraft"))
-    assert {"tool-nucleus_minecraft", "tool-nucleus_proactive_query",
-            "tool-nucleus_proactive_command"} <= scene_tools
+    assert {"tool-nucleus_minecraft", "tool-nucleus_proactive_query"} <= scene_tools
+    assert "action-life_send_to" not in scene_tools
+    assert "tool-nucleus_proactive_command" not in scene_tools
     assert all(name.startswith(("tool-", "action-")) for name in scene_tools)
     assert "tool-nucleus_schedule_autonomy_intent" not in scene_tools
     await asyncio.gather(*(enabled_plugin.on_plugin_unloaded() for _ in range(8)))

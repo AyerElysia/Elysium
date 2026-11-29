@@ -16,7 +16,7 @@ from typing import Any, AsyncIterator
 
 from src.app.plugin_system.base import BaseTool
 
-from ..storage.opportunity_contracts import ProviderBinding, ProviderStatus
+from ..storage.opportunity_contracts import ProviderStatus
 from .selectable import LearningMutationContext
 
 LEARNING_CAPABILITY_ID = "life.learning"
@@ -39,8 +39,6 @@ class LearningOpportunityCapability:
     scheduler: Any
     actor_consciousness_instance_id: str
     shared_state: Any | None
-    opportunity_runtime: Any | None
-    binding: ProviderBinding | None
 
     @classmethod
     async def bind(
@@ -76,7 +74,6 @@ class LearningOpportunityCapability:
 
         runtime = getattr(service, "_opportunity_runtime", None)
         managed = bool(getattr(service, "opportunity_managed", False))
-        binding: ProviderBinding | None = None
         if runtime is None:
             if managed:
                 raise LearningCapabilityUnavailable("OpportunityRuntimeNotReady")
@@ -87,7 +84,7 @@ class LearningOpportunityCapability:
 
             if current_capability_execution() != LEARNING_CAPABILITY_ID:
                 raise LearningCapabilityUnavailable(
-                    "LearningCapabilityCallRequired:use nucleus_capability_call"
+                    "ManagedLearningOperationsRetired"
                 )
             binding = await runtime.stores.authority.get_provider(
                 LEARNING_CAPABILITY_ID
@@ -138,8 +135,6 @@ class LearningOpportunityCapability:
             scheduler=scheduler,
             actor_consciousness_instance_id=actor,
             shared_state=shared_state,
-            opportunity_runtime=runtime,
-            binding=binding,
         )
 
     @property
@@ -200,41 +195,6 @@ class LearningOpportunityCapability:
         )
         with shared.mutation_context(context):
             yield
-
-    async def read_selected_workflow(
-        self,
-        *,
-        offset_bytes: int = 0,
-        max_bytes: int = 8192,
-    ) -> dict[str, Any]:
-        """Read the exact subject-selected workflow; never adopt a template."""
-
-        runtime = self.opportunity_runtime
-        binding = self.binding
-        if runtime is None or binding is None:
-            raise LearningCapabilityUnavailable("SelectedLearningWorkflowUnavailable")
-        chunk = await runtime.stores.authority.read_workflow_chunk(
-            binding.workflow_id,
-            binding.workflow_revision,
-            offset_bytes=int(offset_bytes),
-            max_bytes=max(1, min(32768, int(max_bytes))),
-        )
-        if chunk.content_sha256 != binding.workflow_sha256:
-            raise LearningCapabilityUnavailable("LearningWorkflowBindingMismatch")
-        return {
-            "action": "help",
-            "skill": "learning",
-            "source": "subject_selected_opportunity_workflow",
-            "subject_adopted": True,
-            "workflow_id": chunk.workflow_id,
-            "workflow_revision": chunk.revision,
-            "workflow_sha256": chunk.content_sha256,
-            "offset_bytes": chunk.offset_bytes,
-            "next_offset_bytes": chunk.next_offset_bytes,
-            "original_bytes": chunk.total_bytes,
-            "truncated": not chunk.complete,
-            "content": chunk.content,
-        }
 
 
 __all__ = [

@@ -146,21 +146,19 @@ async def test_query_is_bounded_and_never_submits_a_decision(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_operation_schema_query_preserves_exact_operation_and_action(monkeypatch):
+async def test_operation_schema_query_preserves_exact_operation(monkeypatch):
     tool, service = _tool(LifeEngineOpportunityQueryTool, monkeypatch)
     ok, _ = await tool.execute(
         resource="operation_schema",
-        record_id="life.learning",
-        operation="nucleus_learn",
-        action="reflect_now",
+        record_id="life.memory_review",
+        operation="nucleus_memory_continuity_review",
         offset_bytes=1024,
     )
     assert ok
     args = service.query_opportunity_runtime.await_args.kwargs
     assert args["resource"] == "operation_schema"
-    assert args["record_id"] == "life.learning"
-    assert args["operation"] == "nucleus_learn"
-    assert args["action"] == "reflect_now"
+    assert args["record_id"] == "life.memory_review"
+    assert args["operation"] == "nucleus_memory_continuity_review"
     assert args["offset_bytes"] == 1024
     service.manage_opportunity_runtime.assert_not_awaited()
     service.call_opportunity_capability.assert_not_awaited()

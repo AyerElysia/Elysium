@@ -27,34 +27,7 @@ from .registry import CapabilityExecutor, CapabilityInvocation
 from .runtime import OpportunityCaller
 
 _SELF_AWAKEN_ID = "life.self_awaken"
-_INITIATIVE_ID = "life.initiative_reencounter"
-_INNER_RETURN_ID = "life.inner_return"
 _SELF_AWAKEN_OPERATIONS = frozenset({"opportunity.schedule", "opportunity.query"})
-_INITIATIVE_ACTIONS = frozenset(
-    {
-        "initiative.hold",
-        "initiative.rewrite",
-        "initiative.reencounter",
-        "initiative.release",
-    }
-)
-_INITIATIVE_QUERY_ARGUMENTS = frozenset(
-    {"resource", "record_id", "include_inactive", "continuation", "max_bytes"}
-)
-_INITIATIVE_COMMAND_ARGUMENTS = frozenset(
-    {
-        "action",
-        "record_id",
-        "expected_revision",
-        "statement",
-        "related_entity_refs",
-        "reencounter_after_minutes",
-    }
-)
-_INNER_QUERY_ARGUMENTS = frozenset(
-    {"resource", "record_id", "continuation", "max_bytes"}
-)
-_INNER_COMMAND_ARGUMENTS = frozenset({"action", "record_id", "statement"})
 _NATIVE_TOOL_OPERATIONS = frozenset(
     {
         "nucleus_apply_patch",
@@ -62,18 +35,13 @@ _NATIVE_TOOL_OPERATIONS = frozenset(
         "nucleus_edit_file",
         "nucleus_glob_file",
         "recall_context",
-        "nucleus_learn",
         "nucleus_list_files",
         "nucleus_memory_continuity_review",
-        "nucleus_mkdir",
-        "nucleus_proactive_command",
-        "nucleus_proactive_query",
         "nucleus_read_file",
         "nucleus_search_memory",
         "nucleus_todo",
         "nucleus_web_search",
         "nucleus_write_file",
-        "nucleus_write_narrative",
     }
 )
 _RESERVED_IDENTITY_ARGUMENTS = frozenset(
@@ -243,45 +211,6 @@ def _tool_schema(tool_cls: type[BaseTool]) -> tuple[str, dict[str, Any]]:
     return str(function.get("description") or ""), detached
 
 
-def _narrow_schema(
-    schema: Mapping[str, Any],
-    *,
-    allowed: frozenset[str],
-    constants: Mapping[str, str],
-) -> dict[str, Any]:
-    narrowed = copy.deepcopy(dict(schema))
-    source = narrowed.get("properties")
-    if not isinstance(source, Mapping):
-        raise NativeCapabilityDispatchError("native tool schema properties are missing")
-    missing = sorted(allowed - source.keys())
-    if missing:
-        raise NativeCapabilityDispatchError(
-            "native slice schema is incomplete: " + ", ".join(missing)
-        )
-    properties = {name: copy.deepcopy(source[name]) for name in sorted(allowed)}
-    for name, value in constants.items():
-        if name not in properties:
-            raise NativeCapabilityDispatchError(
-                f"native slice constant has no property: {name}"
-            )
-        field = properties[name]
-        if not isinstance(field, dict):
-            field = dict(field)
-            properties[name] = field
-        field.pop("enum", None)
-        field["const"] = value
-    required = [
-        str(name) for name in narrowed.get("required", ()) if str(name) in allowed
-    ]
-    for name in constants:
-        if name not in required:
-            required.append(name)
-    narrowed["properties"] = properties
-    narrowed["required"] = required
-    narrowed["additionalProperties"] = False
-    return narrowed
-
-
 def _self_awaken_schema(operation: str) -> tuple[str, dict[str, Any]]:
     if operation == "opportunity.schedule":
         schedule = {
@@ -344,59 +273,9 @@ def _self_awaken_schema(operation: str) -> tuple[str, dict[str, Any]]:
     )
 
 
-def _learning_schema(action: str) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
-    from ..learning import learn_tool
-
-    description, wrapper = _tool_schema(learn_tool.NucleusLearnTool)
-    if not action:
-        listed = ["help", *sorted(learn_tool._OPERATION_TOOLS)]
-        wrapper["properties"]["action"]["enum"] = listed
-        return (
-            description,
-            "",
-            wrapper,
-            {
-                "actions": listed,
-                "next": "query operation_schema again with one action for its exact arguments",
-            },
-        )
-    normalized = learn_tool.normalize_learn_action(action)
-    if normalized == "help":
-        wrapper["properties"]["action"] = {"type": "string", "const": "help"}
-        wrapper["properties"]["arguments"] = {
-            "type": "object",
-            "maxProperties": 0,
-            "additionalProperties": False,
-        }
-        return description, normalized, wrapper, {"inner_operation": "help"}
-    target = learn_tool._OPERATION_TOOLS.get(normalized)
-    if target is None:
-        raise NativeCapabilityArgumentsInvalid(f"unknown learning operation: {action}")
-    inner_description, inner = _tool_schema(target)
-    wrapper["properties"]["action"] = {
-        "type": "string",
-        "const": normalized,
-    }
-    wrapper["properties"]["arguments"] = inner
-    if inner.get("required") and "arguments" not in wrapper["required"]:
-        wrapper["required"].append("arguments")
-    return (
-        description,
-        normalized,
-        wrapper,
-        {
-            "inner_operation": normalized,
-            "inner_description": inner_description,
-            "inner_arguments_schema": copy.deepcopy(inner),
-        },
-    )
-
-
 def describe_operation_schema(
     capability_id: str,
     operation: str,
-    *,
-    action: str = "",
 ) -> dict[str, Any]:
     """Describe one admitted call shape without granting or executing anything.
 
@@ -407,13 +286,11 @@ def describe_operation_schema(
 
     capability = str(capability_id or "").strip()
     operation_id = str(operation or "").strip()
-    requested_action = str(action or "").strip()
     if not capability or not operation_id:
         raise NativeCapabilityArgumentsInvalid(
             "capability_id and operation are required"
         )
 
-    extra: dict[str, Any] = {}
     if capability == _SELF_AWAKEN_ID:
         description, arguments_schema = _self_awaken_schema(operation_id)
     elif operation_id in _SELF_AWAKEN_OPERATIONS:
@@ -427,61 +304,10 @@ def describe_operation_schema(
                 f"operation has no fixed native tool binding: {operation_id}"
             )
         description, arguments_schema = _tool_schema(tool_cls)
-        if operation_id == "nucleus_learn":
-            description, requested_action, arguments_schema, extra = _learning_schema(
-                requested_action
-            )
-        elif capability == _INITIATIVE_ID:
-            if operation_id == "nucleus_proactive_query":
-                arguments_schema = _narrow_schema(
-                    arguments_schema,
-                    allowed=_INITIATIVE_QUERY_ARGUMENTS,
-                    constants={"resource": "initiative"},
-                )
-            elif operation_id == "nucleus_proactive_command":
-                arguments_schema = _narrow_schema(
-                    arguments_schema,
-                    allowed=_INITIATIVE_COMMAND_ARGUMENTS,
-                    constants={},
-                )
-                arguments_schema["properties"]["action"]["enum"] = sorted(
-                    _INITIATIVE_ACTIONS
-                )
-            else:
-                raise NativeCapabilityPermissionDenied(
-                    "initiative capability operation is outside its fixed slice"
-                )
-        elif capability == _INNER_RETURN_ID:
-            if operation_id == "nucleus_proactive_query":
-                arguments_schema = _narrow_schema(
-                    arguments_schema,
-                    allowed=_INNER_QUERY_ARGUMENTS,
-                    constants={"resource": "inner_dialogue"},
-                )
-            elif operation_id == "nucleus_proactive_command":
-                arguments_schema = _narrow_schema(
-                    arguments_schema,
-                    allowed=_INNER_COMMAND_ARGUMENTS,
-                    constants={"action": "inner.return"},
-                )
-                extra["caller_surface"] = "life_engine_internal"
-            else:
-                raise NativeCapabilityPermissionDenied(
-                    "inner-return capability operation is outside its fixed slice"
-                )
-        elif operation_id in {
-            "nucleus_proactive_query",
-            "nucleus_proactive_command",
-        }:
-            raise NativeCapabilityPermissionDenied(
-                "proactive shared tools require an explicit capability slice"
-            )
-
-    result = {
+    return {
         "schema_version": 1,
         "capability_id": capability,
         "operation": operation_id,
-        "action": requested_action,
         "description": description,
         "arguments_schema": arguments_schema,
         "identity_bound_by_runtime": True,
@@ -489,8 +315,6 @@ def describe_operation_schema(
         "grants_permission": False,
         "workflow_text_executable": False,
     }
-    result.update(extra)
-    return result
 
 
 def _require_arguments(
@@ -541,51 +365,6 @@ def _strict_tool_arguments(
     except TypeError as exc:
         raise NativeCapabilityArgumentsInvalid(str(exc)) from exc
     return payload
-
-
-def _strict_learning_arguments(arguments: Mapping[str, Any]) -> None:
-    """Prevent NucleusLearnTool's compatibility layer from dropping fields."""
-
-    from ..learning import learn_tool
-
-    payload = _require_arguments(
-        arguments,
-        allowed=frozenset({"action", "arguments"}),
-        required=frozenset({"action"}),
-    )
-    action = learn_tool.normalize_learn_action(str(payload["action"]))
-    nested = payload.get("arguments")
-    if nested is None:
-        nested_payload: Mapping[str, Any] = {}
-    elif isinstance(nested, Mapping):
-        nested_payload = nested
-    else:
-        raise NativeCapabilityArgumentsInvalid(
-            "learning operation arguments must be an object"
-        )
-    if action == "help":
-        if nested_payload:
-            raise NativeCapabilityArgumentsInvalid(
-                "learning help does not accept operation arguments"
-            )
-        return
-    target = learn_tool._OPERATION_TOOLS.get(action)
-    if target is None:
-        raise NativeCapabilityArgumentsInvalid(f"unknown learning operation: {action}")
-    # The inner tool is not constructed here: signature validation has no side effects.
-    signature = inspect.signature(target.execute)
-    allowed = frozenset(
-        name
-        for name, parameter in signature.parameters.items()
-        if name != "self"
-        and parameter.kind
-        not in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
-    )
-    inner = _require_arguments(nested_payload, allowed=allowed)
-    try:
-        signature.bind(None, **inner)
-    except TypeError as exc:
-        raise NativeCapabilityArgumentsInvalid(str(exc)) from exc
 
 
 def _runtime_surface(caller_tool: BaseTool) -> str:
@@ -707,15 +486,12 @@ class NativeCapabilityDispatch:
                 f"operation has no fixed native tool binding: {plan.operation_id}"
             )
         _check_chatter_boundary(tool_cls, surface)
-        self._check_capability_slice(plan, surface)
         plugin = getattr(caller_tool, "plugin", None)
         if plugin is None:
             raise NativeCapabilityCallerInvalid("original caller plugin is missing")
         target = tool_cls(plugin=plugin)
         _bind_original_runtime(caller_tool, target)
         arguments = _strict_tool_arguments(target, plan.arguments)
-        if plan.operation_id == "nucleus_learn":
-            _strict_learning_arguments(arguments)
         # This task-local proof is narrower than caller permission: it only
         # establishes that this exact call passed the installed/enabled
         # capability admission above.  Legacy domain facades may require it,
@@ -742,66 +518,6 @@ class NativeCapabilityDispatch:
             success=success,
             value=value,
         )
-
-    @staticmethod
-    def _check_capability_slice(
-        plan: _NativeOperationPlan,
-        surface: str,
-    ) -> None:
-        if plan.operation_id in {
-            "nucleus_proactive_query",
-            "nucleus_proactive_command",
-        } and plan.capability_id not in {_INITIATIVE_ID, _INNER_RETURN_ID}:
-            raise NativeCapabilityPermissionDenied(
-                "proactive shared tools require an explicit capability slice"
-            )
-        if plan.capability_id == _INITIATIVE_ID:
-            if plan.operation_id == "nucleus_proactive_query":
-                _require_arguments(
-                    plan.arguments,
-                    allowed=_INITIATIVE_QUERY_ARGUMENTS,
-                    required=frozenset({"resource"}),
-                )
-                if str(plan.arguments.get("resource") or "") != "initiative":
-                    raise NativeCapabilityPermissionDenied(
-                        "initiative capability may only query initiative records"
-                    )
-            elif plan.operation_id == "nucleus_proactive_command":
-                _require_arguments(
-                    plan.arguments,
-                    allowed=_INITIATIVE_COMMAND_ARGUMENTS,
-                    required=frozenset({"action"}),
-                )
-                action = str(plan.arguments.get("action") or "")
-                if action not in _INITIATIVE_ACTIONS:
-                    raise NativeCapabilityPermissionDenied(
-                        "initiative capability may only call its declared actions"
-                    )
-        if plan.capability_id == _INNER_RETURN_ID:
-            if plan.operation_id == "nucleus_proactive_query":
-                _require_arguments(
-                    plan.arguments,
-                    allowed=_INNER_QUERY_ARGUMENTS,
-                    required=frozenset({"resource"}),
-                )
-                if str(plan.arguments.get("resource") or "") != "inner_dialogue":
-                    raise NativeCapabilityPermissionDenied(
-                        "inner-return capability may only query inner_dialogue"
-                    )
-            elif plan.operation_id == "nucleus_proactive_command":
-                _require_arguments(
-                    plan.arguments,
-                    allowed=_INNER_COMMAND_ARGUMENTS,
-                    required=frozenset({"action"}),
-                )
-                if str(plan.arguments.get("action") or "") != "inner.return":
-                    raise NativeCapabilityPermissionDenied(
-                        "inner-return capability may only call inner.return"
-                    )
-                if surface != "life_engine_internal":
-                    raise NativeCapabilityPermissionDenied(
-                        "inner.return is restricted to the heartbeat consciousness"
-                    )
 
     async def _execute_self_awaken(
         self,

@@ -23,7 +23,7 @@ MINECRAFT_EXTENSION = SceneExtension(
     tools=(
         "tool-nucleus_opportunity_query", "tool-nucleus_opportunity_command",
         "tool-nucleus_capability_call", "tool-nucleus_minecraft",
-        "tool-nucleus_proactive_query", "tool-nucleus_proactive_command",
+        "tool-nucleus_proactive_query",
         "action-life_send_text", "action-report_state",
     ),
     chat_tools=("tool-nucleus_minecraft",),

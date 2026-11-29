@@ -46,7 +46,7 @@ EXPECTED_PACKAGES = {
         "provider_kind": "epistemic_explore",
         "operations": (
             "nucleus_search_memory",
-            "nucleus_grep_events",
+            "recall_context",
             "nucleus_web_search",
             "nucleus_browser_fetch",
         ),
@@ -64,7 +64,6 @@ EXPECTED_PACKAGES = {
             "nucleus_list_files",
             "nucleus_glob_file",
             "nucleus_read_file",
-            "nucleus_mkdir",
             "nucleus_write_file",
             "nucleus_edit_file",
             "nucleus_apply_patch",
@@ -73,45 +72,6 @@ EXPECTED_PACKAGES = {
             "life.file_policy",
             "life.timeline",
             "life.workspace",
-        ),
-    },
-    "initiative_reencounter": {
-        "capability_id": "life.initiative_reencounter",
-        "provider_kind": "initiative_reencounter",
-        "operations": (
-            "nucleus_proactive_query",
-            "nucleus_proactive_command",
-        ),
-        "dependencies": (
-            "life.initiative_authority",
-            "life.presence",
-            "life.proactive_actor_gate",
-            "life.timeline",
-        ),
-    },
-    "inner_return": {
-        "capability_id": "life.inner_return",
-        "provider_kind": "inner_return",
-        "operations": (
-            "nucleus_proactive_query",
-            "nucleus_proactive_command",
-        ),
-        "dependencies": (
-            "life.inner_dialogue_ledger",
-            "life.presence",
-            "life.proactive_actor_gate",
-            "life.timeline",
-        ),
-    },
-    "learning": {
-        "capability_id": "life.learning",
-        "provider_kind": "learning",
-        "operations": ("nucleus_learn",),
-        "dependencies": (
-            "life.learning_engine",
-            "life.presence",
-            "life.subject_authority",
-            "life.timeline",
         ),
     },
     "memory_review": {
@@ -123,17 +83,6 @@ EXPECTED_PACKAGES = {
             "life.presence",
             "life.subject_authority",
             "life.timeline",
-        ),
-    },
-    "narrative_review": {
-        "capability_id": "life.narrative_review",
-        "provider_kind": "narrative_review",
-        "operations": ("nucleus_write_narrative",),
-        "dependencies": (
-            "life.narrative_store",
-            "life.presence",
-            "life.timeline",
-            "life.trace",
         ),
     },
     "self_awaken": {
@@ -241,21 +190,7 @@ def test_default_skill_is_an_editable_suggestion_not_an_authority(
     assert "`interval`" in manual
     assert "## 使用前提" in default_skill
     assert "三个独立" in default_skill
-    if directory_name == "initiative_reencounter":
-        assert "唯一已有领域来源桥" in manual
-    else:
-        assert "不会" in manual and "自动生产机会" in manual
-
-
-def test_learning_removal_stops_new_cognition_without_erasing_history() -> None:
-    descriptor = load_capability_package(CAPABILITIES_ROOT / "learning")
-    manual = descriptor.technical_manual.text
-
-    assert "停止产生新的 Learning 机会" in manual
-    assert "停止由该能力启动新的 Learning LLM 请求" in manual
-    assert "停止其后台认知维护" in manual
-    assert "不得回落到第二套隐藏 Learning 实现" in manual
-    assert "不删除已经进入不可变历史" in manual
+    assert "不会" in manual and "自动生产机会" in manual
 
 
 def test_self_awaken_only_wakes_the_subconscious() -> None:

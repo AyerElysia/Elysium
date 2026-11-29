@@ -652,70 +652,102 @@ async def test_care_renewal_respects_new_silence_and_item_removal(
 
 
 
-async def _mark_timed_emergence_seen(store: Any, pool: CarePool, event: LifeEvent) -> None:
-    await _mark_emergence_seen(store, event)
-    for claim in pool.delivery_receipt_writes(event, target="heartbeat"):
-        await store.put_state(**claim)
+async def _mark_timed_emergence_seen(
+    store: Any, events: Any, pool: CarePool, event: LifeEvent,
+) -> None:
+    opportunities = PersonalOpportunities.__new__(PersonalOpportunities)
+    opportunities.state = store
+    opportunities.ledger = events
+    opportunities.care = pool
+    await opportunities._record_seen(event, target="chatter")
 
 
-async def test_calendar_keeps_distinct_draws_and_skips_empty_slots(tmp_path: Path) -> None:
+async def test_calendar_keeps_distinct_draws_and_admits_new_items(tmp_path: Path) -> None:
     async with _local_store(tmp_path) as (runtime, store):
         events = await open_life_event_store(runtime, initialize_schema=True)
         start = datetime(2026, 11, 23, 12, tzinfo=UTC)
         clock = start
         windows = DailyWindows("UTC", ["12:00-12:08", "12:10-12:18"])
         samples = []
+        candidates = []
+        preferred = ""
 
         def sample(low: int, high: int) -> int:
             samples.append((low, high))
             return low
 
-        def restart(quota: int = 3) -> CarePool:
+        def pick(items: Any) -> Any:
+            candidates.append({item.item_id for item in items})
+            return next(item for item in items if item.item_id == preferred)
+
+        def restart(quota: int = 4) -> CarePool:
             return CarePool(
                 store, event_store=events, schedule=windows, window_max_appearances=quota,
-                now=lambda: clock, sample_window_offset=sample, pick=lambda items: items[0],
+                now=lambda: clock, sample_window_offset=sample, pick=pick,
             )
 
         pool = restart()
-        original = await _manage(pool, "calendar-first", action="add", content="first", reason="my note")
-        second = await _manage(pool, "calendar-second", action="add", content="second", reason="my note")
+        first = (await _manage(
+            pool, "calendar-first", action="add", content="first", reason="my note",
+        ))["item"]["item_id"]
+        second = (await _manage(
+            pool, "calendar-second", action="add", content="second", reason="my note",
+        ))["item"]["item_id"]
+        preferred = first
         selected, = await pool.reserve_window_emergences()
         assert not selected.causation_id
-        assert selected.metadata["care_item_id"] == original["item"]["item_id"]
+        assert selected.metadata["care_item_id"] == first
         assert selected.metadata["care_window_index"] == 0
-        assert samples == [(0, 479), (0, 478), (0, 477)]
+        assert samples == [(0, 479), (0, 478), (0, 477), (0, 476)]
+        assert candidates == [{first, second}]
         assert await pool.current_emergence(selected, first_delivery=True)
 
         selected = await events.append(selected)
-        await _mark_timed_emergence_seen(store, pool, selected)
+        await _mark_timed_emergence_seen(store, events, pool, selected)
+        await _mark_timed_emergence_seen(store, events, restart(), selected)
         inbound = await events.append(_inbound("between-draws", clock))
         assert await restart(1).reserve_window_emergences() == ()
+
+        third = (await _manage(
+            pool, "calendar-newcomer", action="add", content="third", reason="my note",
+        ))["item"]["item_id"]
+        preferred = third
         clock += timedelta(seconds=1)
         another, = await restart(1).reserve_window_emergences()
-        assert another.metadata["care_item_id"] == second["item"]["item_id"]
+        assert another.metadata["care_item_id"] == third
         assert another.metadata["care_window_index"] == 1
         assert datetime.fromisoformat(another.timestamp) == clock
+        assert candidates[-1] == {second, third}
         assert await restart(1).current_emergence(another, inbound, first_delivery=True)
         assert await restart(1).current_emergence(selected, inbound)
         assert not await restart(1).current_emergence(replace(selected, content="changed"), inbound)
         assert await restart(1).reserve_window_emergences() == (another,)
-        assert len(samples) == 3
+        assert len(samples) == 4
         another = await events.append(another)
-        await _mark_timed_emergence_seen(store, pool, another)
+        await _mark_timed_emergence_seen(store, events, pool, another)
+
+        preferred = second
+        clock += timedelta(seconds=1)
+        remainder, = await restart(1).reserve_window_emergences()
+        assert remainder.metadata["care_item_id"] == second
+        assert candidates[-1] == {second}
+        remainder = await events.append(remainder)
+        await _mark_timed_emergence_seen(store, events, pool, remainder)
 
         clock += timedelta(seconds=1)
         assert await restart(1).reserve_window_emergences() == ()
-        await _manage(pool, "calendar-too-late", action="add", content="third", reason="my note")
-        clock += timedelta(seconds=1)
-        assert await restart(1).reserve_window_emergences() == ()
-
+        previous_picks = len(candidates)
         clock = start + timedelta(minutes=10)
+        preferred = first
         next_slot, = await restart(1).reserve_window_emergences()
-        assert next_slot.occurrence_id not in {selected.occurrence_id, another.occurrence_id}
-        assert not next_slot.causation_id and len(samples) == 4
+        assert next_slot.occurrence_id not in {
+            selected.occurrence_id, another.occurrence_id, remainder.occurrence_id,
+        }
+        assert not next_slot.causation_id and len(samples) == 5
+        assert candidates[previous_picks:] == [{first, second, third}]
 
 
-async def test_calendar_renewal_survives_missed_slot_and_new_inbound(tmp_path: Path) -> None:
+async def test_calendar_keep_preserves_history_without_priority(tmp_path: Path) -> None:
     async with _local_store(tmp_path) as (runtime, store):
         events = await open_life_event_store(runtime, initialize_schema=True)
         start = datetime(2026, 11, 23, 12, tzinfo=UTC)
@@ -723,48 +755,230 @@ async def test_calendar_renewal_survives_missed_slot_and_new_inbound(tmp_path: P
         windows = DailyWindows("UTC", [
             "12:00-12:08", "12:10-12:18", "12:20-12:28", "12:30-12:38",
         ])
+        preferred = ""
+        candidates = []
+
+        def pick(items: Any) -> Any:
+            candidates.append({item.item_id for item in items})
+            return next(item for item in items if item.item_id == preferred)
 
         def restart() -> CarePool:
             return CarePool(
-                store, event_store=events, schedule=windows, window_max_appearances=2,
-                now=lambda: clock, sample_window_offset=lambda low, high: low,
-                pick=lambda items: items[0],
+                store, event_store=events, schedule=windows,
+                now=lambda: clock, sample_window_offset=lambda low, high: low, pick=pick,
             )
 
         pool = restart()
-        kept = await _manage(pool, "kept-calendar", action="add", content="kept", reason="my note")
-        other = await _manage(pool, "other-calendar", action="add", content="other", reason="my note")
+        kept = (await _manage(
+            pool, "kept-calendar", action="add", content="kept", reason="my note",
+        ))["item"]["item_id"]
+        other = (await _manage(
+            pool, "other-calendar", action="add", content="other", reason="my note",
+        ))["item"]["item_id"]
+        third = (await _manage(
+            pool, "third-calendar", action="add", content="third", reason="my note",
+        ))["item"]["item_id"]
+        preferred = kept
         origin, = await pool.reserve_window_emergences()
         origin = await events.append(origin)
-        item_id = kept["item"]["item_id"]
-        receipt = await _renew(pool, "calendar-keep", item_id=item_id, emergence_id=origin.occurrence_id)
-        assert receipt["status"] == "pending_appearance_window"
-        await _mark_timed_emergence_seen(store, pool, origin)
-        clock += timedelta(seconds=1)
-        another, = await restart().reserve_window_emergences()
-        assert another.metadata["care_item_id"] == other["item"]["item_id"]
-        assert "care_renewal_id" not in another.metadata
+        await _mark_timed_emergence_seen(store, events, pool, origin)
 
-        clock = start + timedelta(minutes=10)
-        missed, = await restart().reserve_window_emergences()
-        assert missed.metadata["care_item_id"] == item_id
-        missed = await events.append(missed)
-        clock = start + timedelta(minutes=18)
-        inbound = await events.append(_inbound("keep-calendar-inbound", clock))
+        arguments = {"item_id": kept, "emergence_id": origin.occurrence_id}
+        receipt = await _renew(pool, "calendar-keep", **arguments)
+        assert receipt["status"] == "kept_in_pool"
+        assert receipt["item_id"] == kept
+        assert "next_due_at" not in receipt and "not_before" not in receipt
+        replay = await _renew(restart(), "calendar-keep", **arguments)
+        assert replay["mutation_occurrence_id"] == receipt["mutation_occurrence_id"]
+        assert replay["idempotent_replay"] is True
+        assert await events.get_by_occurrence_id(receipt["mutation_occurrence_id"]) is not None
+
+        clock += timedelta(minutes=10)
+        preferred = third
+        second_draw, = await restart().reserve_window_emergences()
+        assert second_draw.metadata["care_item_id"] == third
+        assert "care_renewal_id" not in second_draw.metadata
+        assert candidates[-1] == {other, third}
+        await _mark_timed_emergence_seen(store, events, pool, await events.append(second_draw))
+
+        clock += timedelta(minutes=10)
+        preferred = other
+        third_draw, = await restart().reserve_window_emergences()
+        assert third_draw.metadata["care_item_id"] == other
+        assert candidates[-1] == {other}
+        await _mark_timed_emergence_seen(store, events, pool, await events.append(third_draw))
+
+        clock += timedelta(minutes=10)
+        preferred = kept
+        new_round, = await restart().reserve_window_emergences()
+        assert new_round.metadata["care_item_id"] == kept
+        assert not new_round.causation_id
+        assert "care_renewal_id" not in new_round.metadata
+        assert candidates == [{kept, other, third}, {other, third}, {other}, {kept, other, third}]
+
+
+async def test_unreceived_window_draw_redraws_without_priority_after_expiry(
+    tmp_path: Path,
+) -> None:
+    async with _local_store(tmp_path) as (runtime, store):
+        events = await open_life_event_store(runtime, initialize_schema=True)
+        start = datetime(2026, 11, 23, 12, tzinfo=UTC)
+        clock = start
+        windows = DailyWindows("UTC", ["12:00-12:08", "12:10-12:18", "12:20-12:28"])
+        preferred = ""
+        candidates = []
+
+        def pick(items: Any) -> Any:
+            candidates.append({item.item_id for item in items})
+            return next(item for item in items if item.item_id == preferred)
+
+        def restart() -> CarePool:
+            return CarePool(
+                store, event_store=events, schedule=windows,
+                now=lambda: clock, sample_window_offset=lambda low, high: low, pick=pick,
+            )
+
+        pool = restart()
+        first = (await _manage(
+            pool, "window-missed", action="add", content="first", reason="my note",
+        ))["item"]["item_id"]
+        second = (await _manage(
+            pool, "window-next", action="add", content="second", reason="my note",
+        ))["item"]["item_id"]
+        preferred = first
+        original, = await pool.reserve_window_emergences()
+        old_event = await events.append(original)
+        assert await restart().reserve_window_emergences() == (original,)
+        assert candidates == [{first, second}]
+
+        clock += timedelta(minutes=8)
         assert await restart().reserve_window_emergences() == ()
-        assert not await restart().current_emergence(missed, inbound, first_delivery=True)
+        assert not await restart().current_emergence(old_event, first_delivery=True)
 
-        clock = start + timedelta(minutes=20)
-        retry, = await restart().reserve_window_emergences()
-        assert retry.occurrence_id != missed.occurrence_id
-        assert retry.metadata["care_renewal_id"] == missed.metadata["care_renewal_id"]
-        assert retry.causation_id == origin.occurrence_id
-        retry = await events.append(retry)
-        await _mark_timed_emergence_seen(store, pool, retry)
+        clock += timedelta(minutes=2)
+        preferred = second
+        next_draw, = await restart().reserve_window_emergences()
+        assert next_draw.occurrence_id != original.occurrence_id
+        assert next_draw.metadata["care_item_id"] == second
+        assert candidates == [{first, second}, {first, second}]
+        await _mark_timed_emergence_seen(store, events, pool, await events.append(next_draw))
 
-        clock = start + timedelta(minutes=30)
-        natural, = await restart().reserve_window_emergences()
-        assert "care_renewal_id" not in natural.metadata
+        clock += timedelta(minutes=10)
+        preferred = first
+        later, = await restart().reserve_window_emergences()
+        assert later.occurrence_id != original.occurrence_id
+        assert later.metadata["care_item_id"] == first
+        assert candidates[-1] == {first}
+
+
+@pytest.mark.parametrize("action", ["update", "remove"])
+async def test_invalidated_draw_is_replaced_inside_the_same_window(
+    tmp_path: Path, action: str,
+) -> None:
+    async with _local_store(tmp_path) as (runtime, store):
+        events = await open_life_event_store(runtime, initialize_schema=True)
+        now = datetime(2026, 11, 23, 12, tzinfo=UTC)
+        windows = DailyWindows("UTC", ["12:00-12:08"])
+        preferred = ""
+
+        def pick(items: Any) -> Any:
+            return next(item for item in items if item.item_id == preferred)
+
+        def restart() -> CarePool:
+            return CarePool(
+                store, event_store=events, schedule=windows,
+                now=lambda: now, sample_window_offset=lambda low, high: low, pick=pick,
+            )
+
+        pool = restart()
+        first = (await _manage(
+            pool, "changed-draw", action="add", content="first", reason="my note",
+        ))["item"]["item_id"]
+        second = (await _manage(
+            pool, "spare-draw", action="add", content="second", reason="my note",
+        ))["item"]["item_id"]
+        preferred = first
+        original, = await pool.reserve_window_emergences()
+        stale = await events.append(original)
+
+        updates = {"content": "updated note"} if action == "update" else {}
+        await _manage(pool, action, action=action, item_id=first, expected_version=1, **updates)
+        assert not await restart().current_emergence(stale, first_delivery=True)
+        preferred = first if action == "update" else second
+        substitute, = await restart().reserve_window_emergences()
+        assert substitute.metadata["care_item_id"] == preferred
+        assert substitute.metadata["care_item_version"] == (2 if action == "update" else 1)
+        assert substitute.metadata["care_window_index"] == original.metadata["care_window_index"]
+        assert substitute.occurrence_id != original.occurrence_id
+        assert await restart().reserve_window_emergences() == (substitute,)
+        assert await restart().current_emergence(substitute, first_delivery=True)
+        await _mark_timed_emergence_seen(store, events, restart(), await events.append(substitute))
+        assert await restart().reserve_window_emergences() == ()
+
+
+async def test_calendar_preserves_a_legacy_reservation_but_retires_its_priority(
+    tmp_path: Path,
+) -> None:
+    async with _local_store(tmp_path) as (runtime, store):
+        events = await open_life_event_store(runtime, initialize_schema=True)
+        start = datetime(2026, 11, 23, 12, tzinfo=UTC)
+        clock = start
+        windows = DailyWindows("UTC", ["12:00-12:08", "12:10-12:18"])
+        slot = windows.active(start)
+        assert slot is not None
+        candidates = []
+        preferred = ""
+
+        def pick(items: Any) -> Any:
+            candidates.append({item.item_id for item in items})
+            return next(item for item in items if item.item_id == preferred)
+
+        def restart() -> CarePool:
+            return CarePool(
+                store, event_store=events, schedule=windows,
+                now=lambda: clock, sample_window_offset=lambda low, high: low, pick=pick,
+            )
+
+        pool = restart()
+        first = (await _manage(
+            pool, "legacy-renewal", action="add", content="first", reason="my note",
+        ))["item"]["item_id"]
+        second = (await _manage(
+            pool, "legacy-alternative", action="add", content="second", reason="my note",
+        ))["item"]["item_id"]
+        record = await store.get_state("life_engine.care_pool", "chat_global")
+        assert record is not None
+        old_renewal = {"item_id": first, "origin_id": "care:old-origin", "due_at": start.isoformat()}
+        old_window = {
+            "key": slot.key,
+            "appearances": [{
+                "index": 0, "due_at": start.isoformat(), "selection": None,
+                "renewal": old_renewal, "skipped": False, "legacy_inbound_id": None,
+            }],
+            "legacy": False,
+        }
+        await store.put_state(
+            namespace=record.namespace, state_key=record.state_key, expected_revision=record.revision,
+            schema_version=record.schema_version,
+            payload={**record.payload, "window": old_window, "renewals": [old_renewal]},
+        )
+        old_plan = (await pool._load()).window
+        assert old_plan is not None
+        old_event = pool._window_emergence(slot.key, old_plan.appearances[0])
+        assert old_event is not None
+        await events.append(old_event)
+        assert await restart().reserve_window_emergences() == (old_event,)
+        assert await restart().current_emergence(old_event, first_delivery=True)
+        assert not candidates
+
+        clock += timedelta(minutes=10)
+        preferred = second
+        fresh, = await restart().reserve_window_emergences()
+        assert fresh.metadata["care_item_id"] == second
+        assert not fresh.causation_id
+        assert "care_renewal_id" not in fresh.metadata
+        assert candidates == [{first, second}]
+        assert not await restart().current_emergence(old_event, first_delivery=True)
 
 
 async def test_calendar_migrates_legacy_slot_receipt_and_excludes_its_item(tmp_path: Path) -> None:

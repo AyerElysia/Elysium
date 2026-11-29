@@ -155,38 +155,6 @@ class LearningEventOnlyRecorder:
                 type(exc).__name__,
             )
 
-    async def on_attention_thread_closed(
-        self,
-        *,
-        public_statement: str,
-        source_event_ids: list[str],
-        actor_consciousness_instance_id: str,
-    ) -> None:
-        """Record an explicit public close statement, never a private trace."""
-
-        statement = str(public_statement or "").strip()
-        actor = str(actor_consciousness_instance_id or "").strip()
-        sources = [
-            str(value).strip() for value in source_event_ids if str(value).strip()
-        ]
-        if not statement or not actor or not sources:
-            raise ValueError(
-                "attention close learning requires statement, actor, and sources"
-            )
-        try:
-            await self.enqueue_reflection(
-                reflection_kind="introspection",
-                reflection_text=statement,
-                context="subject-authored attention thread close statement",
-                source_event_ids=sources,
-                actor_consciousness_instance_id=actor,
-            )
-        except Exception as exc:  # noqa: BLE001 - authority close already committed
-            logger.warning(
-                "attention-close learning evidence append failed: %s",
-                type(exc).__name__,
-            )
-
     async def run(self, stop_event: Any, **_: Any) -> None:
         """Wait for shutdown; event-only instances never run maintenance."""
 
@@ -235,15 +203,6 @@ class LearningEventOnlyRecorder:
 
     def get_progress_for_prompt(self) -> str:
         return ""
-
-    async def get_subject_review_prompt(self) -> str:
-        return ""
-
-    def get_pending_subject_review_offer(self) -> None:
-        return None
-
-    async def commit_subject_review_offer_delivery(self, *_: Any, **__: Any) -> bool:
-        return False
 
 
 __all__ = ["LearningEventOnlyRecorder"]

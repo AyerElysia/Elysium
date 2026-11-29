@@ -10,10 +10,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from plugins.life_engine.learning.learn_tool import (
-    LEARNING_SKILL_RELATIVE,
-    NucleusLearnTool,
-)
 from plugins.life_engine.learning.opportunity_capability import (
     LEARNING_CAPABILITY_ID,
     LearningCapabilityReadOnly,
@@ -35,7 +31,6 @@ from plugins.life_engine.service import registry as service_registry
 from plugins.life_engine.storage.opportunity_contracts import (
     ProviderBinding,
     ProviderStatus,
-    WorkflowChunk,
 )
 
 
@@ -78,44 +73,12 @@ class _SharedState:
 
 
 class _Authority:
-    def __init__(self, binding: ProviderBinding, content: str) -> None:
+    def __init__(self, binding: ProviderBinding) -> None:
         self.binding = binding
-        self.content = content
 
     async def get_provider(self, provider_id: str) -> ProviderBinding | None:
         assert provider_id == LEARNING_CAPABILITY_ID
         return self.binding
-
-    async def read_workflow_chunk(
-        self,
-        workflow_id: str,
-        revision: int,
-        *,
-        offset_bytes: int,
-        max_bytes: int,
-    ) -> WorkflowChunk:
-        assert workflow_id == self.binding.workflow_id
-        assert revision == self.binding.workflow_revision
-        raw = self.content.encode("utf-8")
-        end = min(len(raw), offset_bytes + max_bytes)
-        while end > offset_bytes:
-            try:
-                content = raw[offset_bytes:end].decode("utf-8")
-                break
-            except UnicodeDecodeError:
-                end -= 1
-        else:
-            content = ""
-        return WorkflowChunk(
-            workflow_id=workflow_id,
-            revision=revision,
-            content_sha256=hashlib.sha256(raw).hexdigest(),
-            offset_bytes=offset_bytes,
-            next_offset_bytes=end,
-            total_bytes=len(raw),
-            content=content,
-            complete=end == len(raw),
-        )
 
 
 class _RuntimeRegistry:
@@ -194,7 +157,7 @@ def _service(
         skill_store=scheduler.skill_store,
         writable=writable,
     )
-    authority = _Authority(_binding(content, status=status), content)
+    authority = _Authority(_binding(content, status=status))
     runtime = SimpleNamespace(
         stores=SimpleNamespace(authority=authority),
         registry=_RuntimeRegistry(enabled=registry_enabled),
@@ -221,13 +184,13 @@ async def test_managed_old_tool_requires_exact_inflight_capability(
 
     with pytest.raises(
         LearningCapabilityUnavailable,
-        match="LearningCapabilityCallRequired",
+        match="ManagedLearningOperationsRetired",
     ):
         await tool.execute()
     with bind_capability_execution("life.memory_review"):
         with pytest.raises(
             LearningCapabilityUnavailable,
-            match="LearningCapabilityCallRequired",
+            match="ManagedLearningOperationsRetired",
         ):
             await tool.execute()
     with bind_capability_execution(LEARNING_CAPABILITY_ID):
@@ -245,51 +208,6 @@ async def test_managed_old_tool_requires_exact_inflight_capability(
             match="NotInstalledOrEnabled",
         ):
             await tool.execute()
-
-
-async def test_help_reads_exact_selected_workflow_without_reseeding(
-    tmp_path: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    content = "# 她选择的学习流程\n只在愿意时审计。\n"
-    service, _scheduler, _shared, _authority = _service(content)
-    monkeypatch.setattr(service_registry, "get_life_engine_service", lambda: service)
-    tool = _tool(NucleusLearnTool, tmp_path)
-
-    with bind_capability_execution(LEARNING_CAPABILITY_ID):
-        ok, result = await tool.execute(action="help")
-
-    assert ok is True
-    assert result["content"] == content
-    assert result["workflow_revision"] == 2
-    assert (
-        result["workflow_sha256"] == hashlib.sha256(content.encode("utf-8")).hexdigest()
-    )
-    assert result["subject_adopted"] is True
-    assert not (tmp_path / LEARNING_SKILL_RELATIVE).exists()
-
-
-async def test_nucleus_learn_dispatches_one_atomic_operation_in_same_execution(
-    tmp_path: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, scheduler, _shared, _authority = _service("chosen workflow")
-    monkeypatch.setattr(service_registry, "get_life_engine_service", lambda: service)
-    tool = _tool(NucleusLearnTool, tmp_path)
-
-    with bind_capability_execution(LEARNING_CAPABILITY_ID):
-        ok, result = await tool.execute(
-            action="nucleus_run_independent_audit",
-            arguments={"reason": "这次只选择独立审计。"},
-        )
-
-    assert ok is True
-    assert result["action"] == "audit_once"
-    assert result["automatic_follow_up"] is False
-    scheduler.run_independent_audit_once.assert_awaited_once_with()
-    scheduler.run_next_reflection_once.assert_not_awaited()
-    scheduler.propose_knowledge_candidate_once.assert_not_awaited()
-    scheduler.distill_skill_candidate_once.assert_not_awaited()
 
 
 async def test_reflect_now_completes_inside_the_tracked_call(

@@ -177,6 +177,9 @@ async def test_windowed_care_routes_and_commits_exact_and_window_receipts(tmp_pa
         else:
             await personal._record_seen(event, target="heartbeat")
         assert await personal._has_seen(event)
+        seen_items = await care._seen_items(event.metadata["care_draw_round"])
+        expected = {event.metadata["care_item_id"]} if has_inbound else set()
+        assert seen_items == expected
 
         heart_writes = personal.heartbeat_receipt_writes((event,))
         assert len(heart_writes) == 3

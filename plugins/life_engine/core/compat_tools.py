@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated
 
 from src.app.plugin_system.api.log_api import get_logger
 from src.app.plugin_system.base import BaseAction, BaseTool
@@ -15,145 +15,8 @@ from src.core.managers import get_plugin_manager
 logger = get_logger("life_engine.compat_tools")
 
 
-class LifeRecordInnerMonologueAction(BaseAction):
-    """把当前对话器生成的内心独白写回 life 运行态。"""
-
-    action_name = "record_inner_monologue"
-    action_description = (
-        "记录一段当前对话器视角下的内心独白。"
-        "适合在主动机会、延迟续话、犹豫要不要开口时先留下当前心理推进，"
-        "让同一主体后续轮次仍能看到连续的内在状态。"
-        "它不会直接给用户发消息。"
-    )
-
-    chatter_allow: list[str] = ["life_chatter"]
-    primary_action: bool = False
-
-    async def execute(
-        self,
-        thought: Annotated[str, "这一次新的内心独白正文，写你此刻真实在想什么。"],
-        mood: Annotated[str, "当前情绪/氛围，例如想念、克制、轻松、犹豫。"] = "",
-        intent: Annotated[str, "你此刻的下一步倾向，例如继续等待、想轻轻开口、先按住不说。"] = "",
-        topic: Annotated[str, "这段独白围绕的主题，可留空。"] = "",
-    ) -> tuple[bool, str]:
-        thought_text = str(thought or "").strip()
-        if not thought_text:
-            return False, "thought 不能为空"
-
-        chat_stream = getattr(self, "chat_stream", None)
-        if chat_stream is None:
-            return False, "缺少当前聊天流，无法记录内心独白"
-
-        life_plugin = get_plugin_manager().get_plugin("life_engine")
-        if life_plugin is None:
-            return False, "life_engine 未加载，无法记录内心独白"
-
-        service = getattr(life_plugin, "service", None)
-        if service is None or not hasattr(service, "record_chatter_inner_monologue"):
-            return False, "life_engine 服务不可用，无法记录内心独白"
-
-        try:
-            await service.record_chatter_inner_monologue(
-                thought_text,
-                stream_id=str(getattr(chat_stream, "stream_id", "") or ""),
-                platform=str(getattr(chat_stream, "platform", "") or ""),
-                chat_type=str(getattr(chat_stream, "chat_type", "") or ""),
-                sender_name=str(getattr(chat_stream, "bot_nickname", "") or "当前对话器"),
-                mood=str(mood or "").strip(),
-                intent=str(intent or "").strip(),
-                topic=str(topic or "").strip(),
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"记录内心独白失败: {exc}")
-            return False, f"记录内心独白失败: {exc}"
-
-        return True, "内心独白已记录。请继续决定是回复用户，还是 pass_and_wait。"
-
-
-class LifeInnerDialogueTool(BaseTool):
-    """主意识把念头沉进潜意识：异步内心对话，不即时返回答案。"""
-
-    tool_name = "inner_dialogue"
-    tool_description = (
-        "把一句话沉进自己心里慢慢想——这是主意识对潜意识的内心对话，不是咨询另一个人。"
-        "工具只负责投递，不会同步返回“想完了的答案”。"
-        "适合：犹豫、惦记、补信息差、理清倾向。"
-        "expect_surface=true 只表示允许浮回；真正交还要由心跳 "
-        "`nucleus_proactive_command(action=inner.return)` 显式完成。"
-        "调用后继续场面，不要假装已经想清楚。"
-    )
-    chatter_allow: list[str] = ["life_chatter"]
-
-    async def execute(
-        self,
-        thought: Annotated[str, "此刻想沉下去的话。直接写内心内容，例如「其实我有点犹豫…」。"] = "",
-        mode: Annotated[
-            str,
-            "notice=只记下；reflect=好好想想（默认）；gap=补信息差；decide=理清倾向。",
-        ] = "reflect",
-        expect_surface: Annotated[
-            bool,
-            "是否允许心跳稍后把回声交还给这个窗口。默认 true；false 则只在中枢内部沉淀。不会自动叫醒。",
-        ] = True,
-        stream_id: Annotated[str, "当前对话流 ID。通常留空，由系统自动填充。"] = "",
-        platform: Annotated[str, "当前平台名。通常留空，由系统自动填充。"] = "",
-        chat_type: Annotated[str, "当前聊天类型。通常留空，由系统自动填充。"] = "",
-        sender_name: Annotated[str, "当前说话身份展示名。通常留空，由系统自动填充。"] = "",
-        # legacy aliases from message_nucleus / consult_nucleus
-        content: Annotated[str, "兼容旧参数：等同 thought。"] = "",
-        query: Annotated[str, "兼容旧参数：等同 thought。"] = "",
-    ) -> tuple[bool, str]:
-        text = str(thought or content or query or "").strip()
-        if not text:
-            return False, "thought 不能为空"
-
-        life_plugin = get_plugin_manager().get_plugin("life_engine")
-        if life_plugin is None:
-            return False, "life_engine 未加载，无法进行内心对话"
-
-        service = getattr(life_plugin, "service", None)
-        if service is None or not hasattr(service, "enqueue_inner_dialogue"):
-            return False, "life_engine 服务不可用，无法进行内心对话"
-
-        chat_stream = getattr(self, "chat_stream", None)
-        resolved_stream = str(stream_id or getattr(chat_stream, "stream_id", "") or "").strip()
-        resolved_platform = str(platform or getattr(chat_stream, "platform", "") or "life_chatter").strip()
-        resolved_chat_type = str(chat_type or getattr(chat_stream, "chat_type", "") or "").strip()
-        resolved_sender = str(
-            sender_name or getattr(chat_stream, "bot_nickname", "") or "主意识"
-        ).strip()
-
-        try:
-            receipt: dict[str, Any] = await service.enqueue_inner_dialogue(
-                text,
-                mode=str(mode or "reflect"),
-                expect_surface=bool(expect_surface),
-                stream_id=resolved_stream,
-                platform=resolved_platform,
-                chat_type=resolved_chat_type,
-                sender_name=resolved_sender,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return False, f"内心对话投递失败: {exc}"
-
-        receipt_id = str(receipt.get("receipt_id") or receipt.get("event_id") or "unknown")
-        mode_name = str(receipt.get("mode") or mode or "reflect")
-        blocked = str(receipt.get("return_blocked") or "").strip()
-        if blocked == "missing_stream":
-            return True, (
-                f"这句话已经沉进心里了（receipt={receipt_id}, mode={mode_name}）。"
-                "当前窗口没有 stream_id，心跳无法把回声交还给这里。"
-                "先继续场面；不要假装已经想清楚。"
-            )
-        return True, (
-            f"这句话已经沉进心里了（receipt={receipt_id}, mode={mode_name}）。"
-            "先继续场面；若要浮回，需心跳 inner.return 显式交还。不要假装已经想清楚。"
-        )
-
-
-
 class LifeReportStateAction(BaseAction):
-    """主意识向潜意识报告场景状态变化。"""
+    """场景意识提交有来源的世界状态观察。"""
 
     action_name = "report_state"
     action_description = (
@@ -226,7 +89,7 @@ class LifeReportStateAction(BaseAction):
 
 
 class LifeInnerQueryTool(BaseTool):
-    """主意识向潜意识查询已知事实。"""
+    """场景意识查询已有的结构化世界状态。"""
 
     tool_name = "inner_query"
     tool_description = (

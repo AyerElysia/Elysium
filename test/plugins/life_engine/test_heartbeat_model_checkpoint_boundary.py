@@ -12,18 +12,13 @@ from typing import Any
 
 import pytest
 
-import plugins.life_engine.core.context_stewardship as stewardship
 from plugins.life_engine.core.context_stewardship import (
     CHECKPOINT_CLOSE,
     CHECKPOINT_OPEN,
     CHECKPOINT_SCHEMA,
     HEARTBEAT_ARCHIVE_NAMESPACE,
-    HEARTBEAT_RUNTIME_KEY,
     current_checkpoint_data,
-    get_pending_subject_checkpoint,
     quote_model_checkpoint_text,
-    reset_pending_subject_checkpoint,
-    unregister_live_context,
     verify_subject_checkpoint_archives,
 )
 from plugins.life_engine.service.heartbeat_rolling import (
@@ -39,15 +34,6 @@ from test.plugins.life_engine.test_heartbeat_compression_recovery import (
     _ScriptedResponse,
 )
 from test.plugins.life_engine.test_heartbeat_rolling import _patch_kernel_like_heartbeat
-
-
-@pytest.fixture(autouse=True)
-def _isolated_context():
-    reset_pending_subject_checkpoint("chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY)
-    unregister_live_context(HEARTBEAT_RUNTIME_KEY)
-    yield
-    reset_pending_subject_checkpoint("chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY)
-    unregister_live_context(HEARTBEAT_RUNTIME_KEY)
 
 
 def _checkpoint_shaped_message(digest_valid: bool) -> str:
@@ -117,7 +103,7 @@ async def test_normal_heartbeat_quotes_model_control_and_remains_readable_next_b
     message = _checkpoint_shaped_message(digest_valid)
     request = _CheckpointShapedRequest(message)
     service, _, _, _ = await _prepared(
-        tmp_path, monkeypatch, request, compression=False,
+        tmp_path, monkeypatch, request,
     )
     events = _record_real_activities(service, monkeypatch)
 
@@ -165,69 +151,3 @@ async def test_normal_heartbeat_quotes_model_control_and_remains_readable_next_b
         isinstance(part, Text) and part.text == quoted
         for payload in following.rolling_payloads for part in payload.content
     )
-
-
-@pytest.mark.parametrize("digest_valid", [False, True])
-async def test_checkpoint_shaped_speech_cannot_acknowledge_pending_maintenance(
-    tmp_path, monkeypatch, digest_valid,
-):
-    message = _checkpoint_shaped_message(digest_valid)
-    request = _CheckpointShapedRequest(message)
-    service, baseline, path, before = await _prepared(tmp_path, monkeypatch, request)
-    events = _record_real_activities(service, monkeypatch)
-
-    result = await service._run_heartbeat_model(
-        "synthetic pending wake", heartbeat_run_id="synthetic-model-control-maintenance",
-    )
-
-    assert result.text == ""
-    assert result.compression_unresolved is True
-    assert len(request.sent_rounds) == 2
-    assert request.feedback_added is True
-    _assert_raw_messages_preserved(request, events, message)
-    assert current_checkpoint_data(request.responses[-1].payloads) is None
-    assert any(
-        isinstance(part, Text) and part.text == quote_model_checkpoint_text(message)
-        for payload in request.sent_rounds[1] for part in payload.content
-    )
-    assert path.read_bytes() == before
-    assert result.rolling_payloads == ()
-    assert get_pending_subject_checkpoint(
-        "chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY,
-    ) is None
-    assert not (tmp_path / "runtime" / "heartbeat_context_archive").exists()
-
-
-async def test_heartbeat_refreshes_current_live_window_after_model_output_isolation(
-    tmp_path, monkeypatch,
-):
-    """Copy-on-write isolation must be followed by the owner's live handoff."""
-    message = _checkpoint_shaped_message(False)
-    request = _CheckpointShapedRequest(message)
-    service, _, _, _ = await _prepared(
-        tmp_path, monkeypatch, request, compression=False,
-    )
-    live_at_decision_boundary = []
-
-    def observe_live_window(_response, **_kwargs):
-        live_at_decision_boundary.append(
-            copy_rolling_payloads(
-                stewardship._live_window_payloads(HEARTBEAT_RUNTIME_KEY) or [],
-            )
-        )
-
-    monkeypatch.setattr(
-        service, "_print_heartbeat_decision_panel", observe_live_window,
-    )
-    await service._run_heartbeat_model(
-        "synthetic live-reference wake", heartbeat_run_id="synthetic-live-reference",
-    )
-
-    assert len(live_at_decision_boundary) == 1
-    live = live_at_decision_boundary[0]
-    assert current_checkpoint_data(live) is None
-    assert any(
-        isinstance(part, Text) and part.text == quote_model_checkpoint_text(message)
-        for payload in live for part in payload.content
-    )
-    assert request.responses[0].message == message

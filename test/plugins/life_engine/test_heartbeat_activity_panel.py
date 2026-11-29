@@ -24,11 +24,11 @@ def test_decision_panel_keeps_thought_monologue_and_hides_reason() -> None:
         call_list=[
             ToolCall(
                 id="call:1",
-                name="nucleus_proactive_command",
+                name="nucleus_care_pool",
                 args={
-                    "action": "attention.open",
+                    "action": "add",
                     "reason": "内部理由",
-                    "statement": "留下关注",
+                    "content": "留下关注",
                 },
             )
         ],
@@ -39,7 +39,7 @@ def test_decision_panel_keeps_thought_monologue_and_hides_reason() -> None:
     assert "本轮：0" in body
     assert "思考：完整推理应当出现。" in body
     assert "独白：我想留下这条关注。" in body
-    assert "nucleus_proactive_command (action: attention.open, statement: 留下关注)" in body
+    assert "nucleus_care_pool (action: add, content: 留下关注)" in body
     assert "内部理由" not in body
 
 
@@ -50,8 +50,8 @@ def test_decision_panel_still_shows_monologue_when_tools_are_present() -> None:
         call_list=[
             ToolCall(
                 id="call:2",
-                name="nucleus_proactive_command",
-                args={"action": "attention.open"},
+                name="nucleus_care_pool",
+                args={"action": "add"},
             )
         ],
     )
@@ -64,40 +64,40 @@ def test_failed_receipt_surfaces_error_message() -> None:
     body = format_tool_receipt_panel(
         [
             ToolResult(
-                name="nucleus_proactive_command",
+                name="nucleus_care_pool",
                 value={
                     "error": "RuntimeError",
-                    "error_message": "ProactiveSourceTimeRequired",
+                    "error_message": "CarePoolUnavailable",
                     "authority_committed": False,
-                    "operation": "attention.open",
+                    "operation": "add",
                 },
             )
         ]
     )
 
-    assert "- nucleus_proactive_command: 失败" in body
+    assert "- nucleus_care_pool: 失败" in body
     assert "error: RuntimeError" in body
-    assert "error_message: ProactiveSourceTimeRequired" in body
+    assert "error_message: CarePoolUnavailable" in body
     assert "authority_committed: False" in body
 
 
 def test_stringified_failed_receipt_is_parsed() -> None:
     payload = {
         "error": "RuntimeError",
-        "error_message": "ProactiveSourceTimeRequired",
+        "error_message": "CarePoolUnavailable",
         "authority_committed": False,
     }
     body = format_tool_receipt_panel(
         [
             ToolResult(
-                name="nucleus_proactive_command",
+                name="nucleus_care_pool",
                 value=f"执行失败: {payload}",
             )
         ]
     )
 
     assert "失败" in body
-    assert "error_message: ProactiveSourceTimeRequired" in body
+    assert "error_message: CarePoolUnavailable" in body
 
 
 def test_receipt_body_is_bounded() -> None:
@@ -131,7 +131,7 @@ def test_stall_panel_names_tools_without_bodies() -> None:
         stall_kind="protocol_failure+no_progress",
         stage="tool_round",
         model_turns=2,
-        tools=["nucleus_proactive_command:fail"],
+        tools=["nucleus_care_pool:fail"],
         consecutive_no_progress=2,
         consecutive_protocol_failures=2,
         consecutive_same_failure=1,
@@ -140,7 +140,7 @@ def test_stall_panel_names_tools_without_bodies() -> None:
     assert "心跳序号：#2710" in body
     assert "原因：consecutive_tool_stalls" in body
     assert "类型：protocol_failure+no_progress" in body
-    assert "末轮工具：nucleus_proactive_command:fail" in body
+    assert "末轮工具：nucleus_care_pool:fail" in body
     assert "计数：无进展=2 协议失败=2 同失败=1" in body
     assert "未知工具" not in body
 
@@ -211,9 +211,9 @@ def test_heartbeat_decision_panel_uses_cyan_title(
             call_list=[
                 ToolCall(
                     id="call:1",
-                    name="nucleus_proactive_command",
+                    name="nucleus_care_pool",
                     args={
-                        "action": "attention.open",
+                        "action": "add",
                         "reason": "内部理由",
                     },
                 )

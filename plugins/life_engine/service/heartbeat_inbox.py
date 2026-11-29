@@ -6,12 +6,14 @@ import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..storage.event_contracts import LifeEventConsumerCursor, LifeEventStorePort
 from ..storage.runtime_contracts import RuntimeStateRecord, RuntimeStateStorePort
 from .event_bus import LifeEvent
+from .plan_pool import is_plan_event
+from .session_mailbox import is_session_mail
 
 HEARTBEAT_RAW_CONSUMER_ID = "life_engine_heartbeat_raw:v1"
 HEARTBEAT_RAW_OPEN = '<heartbeat_raw_events delivery_id="'
@@ -44,6 +46,30 @@ class HeartbeatRawPage:
     delivery_sha256: str = ""
     delivery_bytes: int = 0
     committed: bool = False
+    acknowledged_mail_ids: set[str] = field(default_factory=set)
+
+    def matches_selected_content(self, text: str) -> bool:
+        """Bind every selected event and reference flag to the entire sealed page."""
+        if not self.delivery_id or not self.events or text != self.content:
+            return False
+        references = frozenset(self.reference_only_ids)
+        occurrence_ids = {event.occurrence_id for event in self.events}
+        if len(occurrence_ids) != len(self.events) or not references <= occurrence_ids:
+            return False
+        body = b"".join(
+            _record(event, event.content.encode(), reference=event.occurrence_id in references)
+            for event in self.events
+        )
+        delivery_id = f"heartbeat-raw:{self.through_position}:{hashlib.sha256(body).hexdigest()[:24]}"
+        marker = f'{HEARTBEAT_RAW_OPEN}{delivery_id}">'
+        content = marker.encode() + b"\n" + body + HEARTBEAT_RAW_CLOSE.encode()
+        return (
+            self.delivery_id == delivery_id
+            and self.delivery_marker == marker
+            and text.encode() == content
+            and self.delivery_bytes == len(content)
+            and self.delivery_sha256 == hashlib.sha256(content).hexdigest()
+        )
 
     @property
     def snapshot_high_water(self) -> int:
@@ -131,6 +157,11 @@ def _record(
         for key in ("call_id", "tool_name", "tool_success"):
             if key in event.metadata:
                 header[key] = event.metadata[key]
+    if is_session_mail(event, recipient="heartbeat"):
+        header.update({
+            key: event.metadata[key]
+            for key in ("sender_session", "recipient_session", "reply_to")
+        })
     if reference:
         header["content_ref"] = f"life-event-occurrence:{event.occurrence_id}"
         header["read_with"] = "nucleus_read_event"
@@ -152,9 +183,16 @@ class HeartbeatInbox:
     def __init__(
         self, store: LifeEventStorePort, *,
         personal_candidate: Callable[[LifeEvent], Awaitable[bool]] | None = None,
+        pending_internal: Callable[[int], Awaitable[tuple[LifeEvent, ...]]] | None = None,
     ) -> None:
         self._store = store
         self._personal_candidate = personal_candidate
+        self._pending_internal = pending_internal
+
+    async def _pending_before_cursor(self, position: int) -> tuple[LifeEvent, ...]:
+        if not position or self._pending_internal is None:
+            return ()
+        return await self._pending_internal(position)
 
     async def _eligible(self, event: LifeEvent) -> bool:
         return _candidate(event) or (
@@ -189,6 +227,8 @@ class HeartbeatInbox:
     async def has_pending(self) -> bool:
         """Bound look-ahead; a full scanned page can be drained without an LLM."""
         cursor = await self._store.consumer_cursor(HEARTBEAT_RAW_CONSUMER_ID)
+        if await self._pending_before_cursor(cursor.position):
+            return True
         if not cursor.position and not cursor.revision:
             rows = await self._store.read_tail(RECENT_START_ROWS)
         else:
@@ -212,14 +252,22 @@ class HeartbeatInbox:
         size = 0
         through = cursor.position
         more = len(rows) > SCAN_ROWS
-        candidates = rows[:SCAN_ROWS]
+        old_pending = await self._pending_before_cursor(cursor.position)
+        candidates = [(event, False) for event in old_pending]
+        candidates.extend((event, True) for event in rows[:SCAN_ROWS])
 
-        for event in candidates:
+        for event, advance_cursor in candidates:
             position = int(event.sequence)
-            if position <= through:
+            if advance_cursor and position <= through:
                 raise ValueError("HeartbeatRawLedgerNotOrdered")
+            if not advance_cursor and not (
+                0 < position <= cursor.position
+                and (is_plan_event(event) or is_session_mail(event, recipient="heartbeat"))
+            ):
+                raise ValueError("HeartbeatPendingInternalEventInvalid")
             if not await self._eligible(event):
-                through = position
+                if advance_cursor:
+                    through = position
                 continue
             if not event.occurrence_id:
                 raise ValueError("HeartbeatRawOccurrenceRequired")
@@ -227,6 +275,8 @@ class HeartbeatInbox:
             record = _record(event, raw, reference=False)
             reference = len(record) > _PAGE_BODY_BUDGET
             if reference:
+                if is_plan_event(event) or is_session_mail(event, recipient="heartbeat"):
+                    raise ValueError("HeartbeatInternalEventExceedsPageBudget")
                 record = _record(event, raw, reference=True)
                 if len(record) > _PAGE_BODY_BUDGET:
                     raise ValueError("HeartbeatRawRecordMetadataExceedsBudget")
@@ -238,7 +288,8 @@ class HeartbeatInbox:
             if reference:
                 refs.append(event.occurrence_id)
             size += len(record)
-            through = position
+            if advance_cursor:
+                through = position
 
         if not records:
             return HeartbeatRawPage(cursor, through, has_more=more)

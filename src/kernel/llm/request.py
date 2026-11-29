@@ -32,6 +32,7 @@ from .exceptions import (
     LLMAPIError,
     LLMConfigurationError,
     LLMEmptyResponseError,
+    LLMModelsCoolingDownError,
     LLMRateLimitError,
     LLMTimeoutError,
     UnsupportedModalityError,
@@ -1116,7 +1117,7 @@ class LLMRequest:
                 next_step = session.next_after_error(classified_error)
 
                 if next_step.model is None:
-                    if next_step.error is None:
+                    if not isinstance(next_step.error, LLMModelsCoolingDownError):
                         logger.error(
                             f"LLM 请求重试已耗尽: request={self.request_name or '__default__'}, "
                             f"retry_count={retry_count}, last_error={type(classified_error).__name__}: {classified_error}"
@@ -1124,7 +1125,7 @@ class LLMRequest:
                     else:
                         logger.debug(
                             f"LLM 备用模型仍在冷却: request={self.request_name or '__default__'}, "
-                            f"retry_after={getattr(next_step.error, 'retry_after', 0.0):.1f}s"
+                            f"retry_after={next_step.error.retry_after:.1f}s"
                         )
                 else:
                     next_model_identifier = next_step.model.get("model_identifier")

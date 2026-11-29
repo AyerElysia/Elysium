@@ -1,42 +1,20 @@
-"""Bounded heartbeat compression maintenance with synthetic local model rounds.
-
-Reuse the kernel-like context protocol fixture, but exercise the real checkpoint
-action, exact archive, durable install, and heartbeat loop in a temporary home.
-No model client, runtime startup, or production storage is involved.
-"""
+"""Exercise ordinary heartbeat model requests with a synthetic kernel response."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 import plugins.life_engine.service.core as service_module
-from plugins.life_engine.core.context_stewardship import (
-    COMPRESSION_REQUIRED_CLOSE,
-    COMPRESSION_REQUIRED_OPEN,
-    HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT,
-    HEARTBEAT_RUNTIME_KEY,
-    LifeAuthorSelfContinuityCheckpointAction,
-    current_checkpoint_data,
-    ensure_compression_required_appended,
-    get_pending_subject_checkpoint,
-    has_compression_required_payload,
-    reset_pending_subject_checkpoint,
-    strip_compression_maintenance_transport,
-    unregister_live_context,
-)
 from plugins.life_engine.service.heartbeat_rolling import (
     HEARTBEAT_ROLLING_FILENAME,
     copy_rolling_payloads,
-    estimate_payload_chars,
     save_heartbeat_rolling,
     snapshot_dict,
 )
-from src.kernel.llm import ROLE, LLMPayload, Text, ToolCall
+from src.kernel.llm import ROLE, LLMPayload, Text
 from test.plugins.life_engine.test_heartbeat_rolling import (
     _KernelLikeHeartbeatRequest,
     _KernelLikeHeartbeatResponse,
@@ -49,15 +27,6 @@ _CONTINUITY = "synthetic model-authored continuity: 雨声原文可继续回取�
 _NARRATIVE = "synthetic ordinary narrative, not a checkpoint"
 _FINAL = "synthetic terminal response after checkpoint install"
 _WAKE = "synthetic new experience remains pending until maintenance completes"
-
-
-@pytest.fixture(autouse=True)
-def _isolated_checkpoint_runtime():
-    reset_pending_subject_checkpoint("chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY)
-    unregister_live_context(HEARTBEAT_RUNTIME_KEY)
-    yield
-    reset_pending_subject_checkpoint("chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY)
-    unregister_live_context(HEARTBEAT_RUNTIME_KEY)
 
 
 class _ScriptedResponse(_KernelLikeHeartbeatResponse):
@@ -78,8 +47,6 @@ class _ScriptedResponse(_KernelLikeHeartbeatResponse):
 
     def add_payload(self, payload):
         self.payloads = self.context_manager.add_payload(self.payloads, payload)
-        if _FEEDBACK in str(payload):
-            self.owner.feedback_added = True
 
     async def send(self, *, stream=False):
         del stream
@@ -87,70 +54,20 @@ class _ScriptedResponse(_KernelLikeHeartbeatResponse):
 
 
 class _ScriptedRequest(_KernelLikeHeartbeatRequest):
-    def __init__(
-        self, *, authors_checkpoint=False, followup_error=None,
-        continuity_text=_CONTINUITY,
-    ):
+    def __init__(self):
         super().__init__()
-        self.authors_checkpoint = authors_checkpoint
-        self.followup_error = followup_error
-        self.continuity_text = continuity_text
         self.sent_rounds: list[list[Any]] = []
-        self.feedback_added = False
-        self.checkpoint_args: dict[str, Any] = {}
 
-    async def send(self, *, stream=False):
-        del stream
+    async def send(self, **_kwargs):
         return await self.respond(self.payloads)
 
     async def respond(self, payloads):
         self.context_manager.validate_for_send(payloads)
-        turn = len(self.sent_rounds)
         self.sent_rounds.append(copy_rolling_payloads(payloads))
-        if turn and self.followup_error is not None:
-            raise self.followup_error
-        calls = []
-        message = _NARRATIVE
-        if self.authors_checkpoint and turn == 1:
-            assert self.feedback_added
-            notices = [
-                part.text
-                for payload in payloads
-                for part in payload.content
-                if isinstance(part, Text)
-                and part.text.startswith(COMPRESSION_REQUIRED_OPEN)
-            ]
-            assert len(notices) == 1
-            manifest = json.loads(
-                notices[0].removeprefix(COMPRESSION_REQUIRED_OPEN)
-                .removesuffix(COMPRESSION_REQUIRED_CLOSE).strip()
-            )
-            self.checkpoint_args = {
-                "thought": "synthetic model decision to release the first closed group",
-                "continuity_text": self.continuity_text,
-                "source_manifest_sha256": manifest["source_manifest_sha256"],
-                "expected_revision": manifest["current_checkpoint_revision"],
-                "release_through_group_ref": manifest["releaseable_groups_in_chronological_order"][0]["group_ref"],
-                "retain_exact_group_refs": [],
-            }
-            calls = [
-                ToolCall(
-                    id="synthetic-checkpoint-call",
-                    name="action-author_self_continuity_checkpoint",
-                    args=dict(self.checkpoint_args),
-                )
-            ]
-            message = ""
-        elif self.authors_checkpoint and turn >= 2:
-            assert (
-                current_checkpoint_data(payloads)["continuity_text"]
-                == self.continuity_text
-            )
-            message = _FINAL
-        return _ScriptedResponse(self, payloads, message, calls)
+        return _ScriptedResponse(self, payloads, _NARRATIVE, [])
 
 
-async def _prepared(tmp_path, monkeypatch, request, *, compression=True):
+async def _prepared(tmp_path, monkeypatch, request):
     service = _make_service(tmp_path)
     service.plugin.service = service
     _patch_kernel_like_heartbeat(monkeypatch, service, request)
@@ -159,10 +76,7 @@ async def _prepared(tmp_path, monkeypatch, request, *, compression=True):
         return "synthetic heartbeat subject prompt"
 
     monkeypatch.setattr(service, "_build_heartbeat_system_prompt", synthetic_prompt)
-    monkeypatch.setattr(
-        service, "_get_nucleus_tools",
-        lambda: [LifeAuthorSelfContinuityCheckpointAction],
-    )
+    monkeypatch.setattr(service, "_get_nucleus_tools", list)
     baseline = [
         LLMPayload(ROLE.USER, [Text("synthetic-old-first: 雨声\r\nexact bytes")]),
         LLMPayload(ROLE.ASSISTANT, [Text("synthetic old first response")]),
@@ -170,12 +84,6 @@ async def _prepared(tmp_path, monkeypatch, request, *, compression=True):
         LLMPayload(ROLE.ASSISTANT, [Text("synthetic old second response")]),
         LLMPayload(ROLE.USER, [Text("synthetic retained anchor")]),
     ]
-    if compression:
-        baseline = ensure_compression_required_appended(
-            baseline, estimate=estimate_payload_chars, trigger_chars=120_000,
-            force=True,
-        )
-        assert has_compression_required_payload(baseline)
     await save_heartbeat_rolling(
         baseline, service=service, workspace_path=str(tmp_path),
     )
@@ -183,118 +91,20 @@ async def _prepared(tmp_path, monkeypatch, request, *, compression=True):
     return service, baseline, path, path.read_bytes()
 
 
-def _feedback_parts(payloads):
-    return [
-        (payload.role, part.text)
-        for payload in payloads
-        for part in payload.content
-        if isinstance(part, Text) and _FEEDBACK in part.text
-    ]
-
-
-@pytest.mark.parametrize("with_control", [False, True])
-def test_maintenance_cleanup_keeps_real_user_bytes_and_requires_a_control(
-    with_control,
-):
-    real_text = "synthetic real USER bytes: 雨声\r\n  remains exact"
-    similar_text = HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT + "\nsynthetic user quotation"
-    prefix = [
-        LLMPayload(ROLE.USER, [Text("synthetic old group")]),
-        LLMPayload(ROLE.ASSISTANT, [Text("synthetic old response")]),
-        LLMPayload(ROLE.USER, [Text("synthetic current anchor")]),
-    ]
-    if with_control:
-        prefix = ensure_compression_required_appended(
-            prefix, estimate=estimate_payload_chars, trigger_chars=120_000,
-            force=True,
-        )
-    mixed = LLMPayload(
-        ROLE.USER,
-        [Text(HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT), Text(real_text), Text(similar_text)],
-    )
-    payloads = [
-        *prefix,
-        LLMPayload(ROLE.ASSISTANT, [Text("synthetic maintenance narrative")]),
-        mixed,
-    ]
-    before = snapshot_dict(payloads)
-    cleaned = strip_compression_maintenance_transport(payloads)
-    assert snapshot_dict(payloads) == before
-    if not with_control:
-        assert snapshot_dict(cleaned) == before
-        return
-    assert has_compression_required_payload(cleaned) is False
-    assert cleaned[-1].role == ROLE.USER
-    assert [part.text for part in cleaned[-1].content] == [real_text, similar_text]
-    assert cleaned[-1].content[0].text.encode("utf-8") == real_text.encode("utf-8")
-    assert "synthetic maintenance narrative" not in str(snapshot_dict(cleaned))
-
-
-async def test_authorized_checkpoint_preserves_current_wake_and_archives_old_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    request = _ScriptedRequest(authors_checkpoint=True)
-    service, _, path, before = await _prepared(tmp_path, monkeypatch, request)
-    deadline = asyncio.get_running_loop().time() + 60.0
-    stages = []
-    recorded_turns = []
-    original_await = service_module._await_with_heartbeat_deadline
-    original_record = service._record_heartbeat_model_turn_activity
-
-    async def tracked_await(factory, **kwargs):
-        stages.append((kwargs["stage"], kwargs["deadline"]))
-        return await original_await(factory, **kwargs)
-
-    async def tracked_record(*args, **kwargs):
-        result = await original_record(*args, **kwargs)
-        recorded_turns.append(result[0])
-        return result
-
-    monkeypatch.setattr(service_module, "_await_with_heartbeat_deadline", tracked_await)
-    monkeypatch.setattr(service, "_record_heartbeat_model_turn_activity", tracked_record)
-    result = await service._run_heartbeat_model(
-        _WAKE, heartbeat_run_id="synthetic-compression-recovery",
-        heartbeat_deadline=deadline,
-    )
-
-    assert len(request.sent_rounds) == 3
-    assert request.feedback_added is True
-    assert result.compression_unresolved is False
-    assert result.text == _FINAL
-    assert len(recorded_turns) == 3
-    assert _NARRATIVE in recorded_turns[0].raw_content
-    assert all(value == deadline for _, value in stages)
-    assert [stage for stage, _ in stages].count("followup_request") == 2
-
-    candidate = result.rolling_payloads
-    assert current_checkpoint_data(candidate)["continuity_text"] == _CONTINUITY
-    assert not has_compression_required_payload(candidate)
-    text = str(snapshot_dict(candidate))
-    assert _WAKE in text
-    assert _FINAL in text
-    assert _FEEDBACK not in text
-    assert path.read_bytes() == before  # Round commit owns publication.
-    assert get_pending_subject_checkpoint(
-        "chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY,
-    ) is None
-
-
-async def test_normal_quiet_turn_ends_immediately_without_compression_feedback(
+async def test_normal_quiet_turn_ends_after_one_request(
     tmp_path, monkeypatch,
 ):
     request = _ScriptedRequest()
-    service, baseline, path, before = await _prepared(
-        tmp_path, monkeypatch, request, compression=False,
+    service, _baseline, path, before = await _prepared(
+        tmp_path, monkeypatch, request,
     )
     result = await service._run_heartbeat_model(
         "", heartbeat_run_id="synthetic-normal-quiet",
     )
 
     assert len(request.sent_rounds) == 1
-    assert request.feedback_added is False
     assert result.compression_unresolved is False
     assert result.text == _NARRATIVE
-    assert request.feedback_added is False
     assert _NARRATIVE in str(snapshot_dict(result.rolling_payloads))
     assert path.read_bytes() == before
 

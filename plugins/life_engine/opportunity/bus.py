@@ -118,16 +118,7 @@ class OpportunityBus:
         self._pending_page = page
         self._pending_hooks = hooks
         self._remember_page(page)
-        self._bind_learning_delivery(page)
         return page
-
-    def _bind_learning_delivery(self, page: OpportunityPage) -> None:
-        if "learning:subject_review" not in page.shown_ids:
-            return
-        scheduler = getattr(self._service, "_learning_scheduler", None)
-        bind = getattr(scheduler, "bind_subject_review_offer_delivery", None)
-        if callable(bind):
-            bind(page.delivery_id, page.delivery_marker)
 
     def _remember_page(self, page: OpportunityPage | None) -> None:
         if page is None:

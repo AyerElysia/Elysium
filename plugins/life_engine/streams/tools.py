@@ -1,8 +1,6 @@
 """Bounded diagnostic projection for the retired ThoughtStream archive.
 
-This module is not a model-facing tool surface. Live consciousness uses
-``nucleus_proactive_query`` / ``nucleus_proactive_command``. The snapshot
-file is never written here.
+Provide read-only snapshot diagnostics for historical audit.
 """
 
 from __future__ import annotations

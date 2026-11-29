@@ -7,9 +7,7 @@ from typing import Any
 
 import pytest
 
-from plugins.life_engine.agents.definitions import AgentResult
 from plugins.life_engine.service.chat_events import build_chat_message_event
-from plugins.life_engine.service.core import LifeEngineService
 from plugins.life_engine.service.event_bus import RawEventGapError
 from plugins.life_engine.service.subconscious_ingest import (
     SUBCONSCIOUS_INGEST_CONSUMER_ID,
@@ -151,56 +149,6 @@ async def test_delivery_failed_enters_workset_send_requested_does_not(
     contents = [str(event.content) for event in service._pending_events]
     assert any("投递失败的正文" in text for text in contents)
     assert all("请求发送" not in text for text in contents)
-
-
-async def test_agent_collect_restore_keeps_result_after_persist_failure(
-    tmp_path: Any,
-) -> None:
-    service = _make_service(tmp_path)
-    result = AgentResult(
-        agent_type="explore",
-        success=True,
-        result_text="智能体做完了",
-        rounds_used=1,
-        duration_ms=12,
-    )
-
-    class _Coordinator:
-        def __init__(self) -> None:
-            self.restored: dict[str, AgentResult] = {}
-
-        def has_pending(self) -> bool:
-            return True
-
-        async def collect_results(
-            self, timeout_seconds: float = 5.0
-        ) -> dict[str, AgentResult]:
-            del timeout_seconds
-            if self.restored:
-                payload = dict(self.restored)
-                self.restored.clear()
-                return payload
-            return {"agent-1": result}
-
-        async def restore_results(self, results: dict[str, AgentResult]) -> None:
-            self.restored.update(results)
-
-    coordinator = _Coordinator()
-    service.plugin._agent_coordinator = coordinator  # type: ignore[attr-defined]
-
-    async def boom(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("persist failed")
-
-    service._queue_pending_events = boom  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="persist failed"):
-        await service._collect_background_agent_results()
-    assert coordinator.restored["agent-1"].result_text == "智能体做完了"
-
-    service._queue_pending_events = LifeEngineService._queue_pending_events.__get__(
-        service, LifeEngineService
-    )
-    await service._collect_background_agent_results()
-    assert any("智能体做完了" in str(event.content) for event in service._pending_events)
 
 
 async def test_message_and_activity_order_preserved_through_catch_up(

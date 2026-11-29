@@ -592,12 +592,11 @@ class TestConsciousnessManifestContracts:
     ) -> None:
         manifest = set(get_tool_manifest("chat"))
         assert {
-            "tool-nucleus_grep_events",
+            "tool-recall_context",
             "tool-nucleus_search_memory",
             "tool-nucleus_read_memory_boundary",
-            "tool-nucleus_memory_continuity_review",
+            "tool-nucleus_capability_call",
             "tool-nucleus_relations",
-            "tool-nucleus_memory_stats",
             "action-life_send_file",
             "action-life_send_image",
             "action-life_send_voice",
@@ -610,6 +609,10 @@ class TestConsciousnessManifestContracts:
             "tool-nucleus_relate_file",
             "tool-nucleus_view_relations",
             "tool-nucleus_forget_relation",
+            "tool-nucleus_memory_stats",
+            "action-record_inner_monologue",
+            "action-report_state",
+            "tool-inner_query",
         }.isdisjoint(manifest)
 
     def test_chat_manifest_sends_directly_without_legacy_think_action(self) -> None:

@@ -760,22 +760,6 @@ async def test_selected_storage_skips_local_subject_validation(
     assert not any(tmp_path.iterdir())
 
 
-def test_heartbeat_prompt_treats_standing_files_as_ordinary_writes(tmp_path: Path) -> None:
-    """Heartbeat should trust the subject to edit standing prompt files."""
-    service = _make_service(tmp_path)
-
-    prompt = "\n".join(service._build_prompt_header())
-
-    assert "会固定进入提示词" in prompt
-    assert "改它们和改日记一样" in prompt
-    assert "nucleus_learn" in prompt
-    assert "nucleus_memory_continuity_review" in prompt
-    assert "通用 file 工具不能直接修改" not in prompt
-    assert "可以用文件工具谨慎更新" not in prompt
-    assert "nucleus_run_agent" not in prompt
-    assert "nucleus_bash" not in prompt
-
-
 async def test_memory_maintenance_prompt_emits_once_per_interval(tmp_path: Path) -> None:
     """MEMORY 超限时，维护提醒只在机会页 exact receipt 后进入冷却。"""
     (tmp_path / "SOUL.md").write_text("SOUL_CONTENT", encoding="utf-8")
@@ -1496,7 +1480,7 @@ async def test_heartbeat_success_consumes_raw_input_without_replay(
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
     first_reply, first = await service._run_heartbeat_round(
-        collect_background_agents=False,
+        collect_background_missions=False,
     )
     assert first_reply == "已处理"
     assert first.committed and first.selected_event_ids == [event.occurrence_id]
@@ -1504,7 +1488,7 @@ async def test_heartbeat_success_consumes_raw_input_without_replay(
     assert first.through_position >= event.sequence
 
     second_reply, second = await service._run_heartbeat_round(
-        collect_background_agents=False,
+        collect_background_missions=False,
     )
 
     assert second_reply == "已处理"
@@ -1532,7 +1516,7 @@ async def test_heartbeat_commits_raw_input_and_reply_without_world_projection(
 
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    reply, prepared = await service._run_heartbeat_round(collect_background_agents=False)
+    reply, prepared = await service._run_heartbeat_round(collect_background_missions=False)
 
     assert reply == "已处理"
     assert prepared.committed and prepared.selected_event_ids == [event.occurrence_id]
@@ -1564,10 +1548,10 @@ async def test_heartbeat_failure_preserves_raw_input_for_retry(
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
     with pytest.raises(RuntimeError, match="model unavailable"):
-        await service._run_heartbeat_round(collect_background_agents=False)
+        await service._run_heartbeat_round(collect_background_missions=False)
     assert await _heartbeat_raw_position(service) == before
 
-    reply, prepared = await service._run_heartbeat_round(collect_background_agents=False)
+    reply, prepared = await service._run_heartbeat_round(collect_background_missions=False)
 
     assert reply == "重试成功"
     assert contexts[0] == contexts[1]
@@ -1673,7 +1657,7 @@ async def test_heartbeat_without_exact_raw_receipt_keeps_input_pending(
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
     with pytest.raises(PerceptionDeliveryUnverified, match="exact raw event delivery proof"):
-        await service._run_heartbeat_round(collect_background_agents=False)
+        await service._run_heartbeat_round(collect_background_missions=False)
 
     assert await _heartbeat_raw_position(service) == before
     page = await service._heartbeat_inbox().prepare()
@@ -1698,7 +1682,7 @@ async def test_heartbeat_compression_unresolved_does_not_consume_raw_input(
 
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    reply, prepared = await service._run_heartbeat_round(collect_background_agents=False)
+    reply, prepared = await service._run_heartbeat_round(collect_background_missions=False)
 
     assert reply == "还没检查点"
     assert prepared.selected_event_ids == [event.occurrence_id]
@@ -1726,13 +1710,13 @@ async def test_heartbeat_arrival_during_model_is_deferred_to_next_round(
 
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    _, first = await service._run_heartbeat_round(collect_background_agents=False)
+    _, first = await service._run_heartbeat_round(collect_background_missions=False)
 
     assert arriving_content not in contexts[0]
     assert first.committed and first.selected_event_ids == [initial.occurrence_id]
     assert await _heartbeat_raw_position(service) < arriving[0].sequence
 
-    _, second = await service._run_heartbeat_round(collect_background_agents=False)
+    _, second = await service._run_heartbeat_round(collect_background_missions=False)
 
     assert arriving_content in contexts[1]
     assert second.committed and second.selected_event_ids == [arriving[0].occurrence_id]
@@ -1768,7 +1752,7 @@ async def test_automatic_and_manual_heartbeats_are_serialized(
     monkeypatch.setattr(service, "_run_heartbeat_model", _fake_model)
 
     automatic_result, manual_result = await asyncio.gather(
-        service._run_heartbeat_round(collect_background_agents=True),
+        service._run_heartbeat_round(collect_background_missions=True),
         service.trigger_heartbeat_manually(),
     )
 
@@ -1830,7 +1814,7 @@ async def test_heartbeat_raw_checkpoint_survives_restart(
         return _heartbeat_result("已确认", wake_context)
 
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
-    _, first = await service._run_heartbeat_round(collect_background_agents=False)
+    _, first = await service._run_heartbeat_round(collect_background_missions=False)
     assert first.committed
     committed_position = await _heartbeat_raw_position(service)
     assert committed_position == first.through_position

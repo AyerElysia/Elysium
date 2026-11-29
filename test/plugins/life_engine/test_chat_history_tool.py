@@ -1,4 +1,4 @@
-"""Bounded conversation-evidence and legacy-facade contracts."""
+"""Bounded conversation evidence and explicit platform history sync contracts."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import Any
 
 import pytest
 
-from plugins.life_engine.tools.chat_history_tools import LifeEngineFetchChatHistoryTool
 from plugins.life_engine.tools.conversation_evidence import (
     ConversationEvidenceError,
     LifeEngineConversationEvidenceTool,
@@ -522,13 +521,6 @@ async def test_store_failure_is_not_reported_as_empty_success(
             "message": "conversation evidence store is unavailable",
         }
     }
-
-
-async def test_legacy_backfill_is_explicitly_separated() -> None:
-    legacy = LifeEngineFetchChatHistoryTool(plugin=_plugin())  # type: ignore[arg-type]
-    ok, rendered = await legacy.execute(stream_ids=["s1"], source_mode="napcat")
-    assert ok is False
-    assert json.loads(rendered)["error"]["code"] == "platform_sync_separated"
 
 
 async def test_platform_sync_is_explicit_content_free_and_idempotent(

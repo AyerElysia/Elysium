@@ -41,155 +41,6 @@ def _config(service: Any, override: Any | None = None) -> Any | None:
     return getattr(plugin, "config", None)
 
 
-async def collect_continuity_offers(service: Any) -> list[CollectedOffer]:
-    """Read open AttentionThread / InitiativeSeed. Never create or rewrite them."""
-
-    collected: list[CollectedOffer] = []
-    observed_at = _now_iso()
-    authority = getattr(service, "_proactive_authority", None)
-    if authority is None:
-        return collected
-
-    page_fn = getattr(service, "page_attention_threads", None)
-    if callable(page_fn):
-        try:
-            from ..attention_threads.contracts import (
-                ATTENTION_THREAD_MIN_PAGE_BYTES,
-                AttentionThreadPageQuery,
-            )
-
-            page = await page_fn(
-                AttentionThreadPageQuery(
-                    statuses=("open", "paused"),
-                    limit=16,
-                    max_bytes=ATTENTION_THREAD_MIN_PAGE_BYTES,
-                    projection_kind="heartbeat_opportunity_continuity",
-                    focus_instance_id="chat_global",
-                )
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(
-                "continuity attention projection unavailable: "
-                f"error_type={type(exc).__name__}"
-            )
-        else:
-            for item in tuple(getattr(page, "items", ()) or ()):
-                thread_id = str(getattr(item, "thread_id", "") or "").strip()
-                if not thread_id:
-                    continue
-                excerpt = str(getattr(item, "statement_excerpt", "") or "").strip()
-                collected.append(
-                    CollectedOffer(
-                        OpportunityOffer(
-                            offer_id=f"attention:{thread_id}",
-                            kind="continuity",
-                            domain="attention",
-                            producer="proactive_authority",
-                            observed_at=observed_at,
-                            facts={
-                                "thread_id": thread_id,
-                                "status": str(getattr(item, "status", "") or ""),
-                                "revision": int(getattr(item, "revision", 0) or 0),
-                                "excerpt": clip_utf8(excerpt, 160),
-                                "excerpt_complete": bool(
-                                    getattr(item, "excerpt_complete", True)
-                                ),
-                                "statement_bytes": int(
-                                    getattr(item, "statement_bytes", 0) or 0
-                                ),
-                            },
-                            disclosure_ref=(
-                                "nucleus_proactive_query",
-                                "nucleus_proactive_command",
-                            ),
-                        )
-                    )
-                )
-
-    list_fn = getattr(service, "list_initiatives", None)
-    if callable(list_fn):
-        try:
-            seeds = await list_fn(include_released=False)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(
-                "continuity initiative projection unavailable: "
-                f"error_type={type(exc).__name__}"
-            )
-            seeds = ()
-        for seed in tuple(seeds or ()):
-            status = str(getattr(seed, "status", "") or "").strip()
-            if status and status != "open":
-                continue
-            seed_id = str(getattr(seed, "seed_id", "") or "").strip()
-            if not seed_id:
-                continue
-            statement = str(getattr(seed, "current_statement", "") or "").strip()
-            collected.append(
-                CollectedOffer(
-                    OpportunityOffer(
-                        offer_id=f"initiative:{seed_id}",
-                        kind="continuity",
-                        domain="initiative",
-                        producer="proactive_authority",
-                        observed_at=observed_at,
-                        facts={
-                            "seed_id": seed_id,
-                            "status": status or "open",
-                            "revision": int(getattr(seed, "revision", 0) or 0),
-                            "excerpt": clip_utf8(statement, 160),
-                            "statement_bytes": len(statement.encode("utf-8")),
-                        },
-                        disclosure_ref=(
-                            "nucleus_proactive_query",
-                            "nucleus_proactive_command",
-                        ),
-                    )
-                )
-            )
-    return collected
-
-
-async def collect_learning_invitation(service: Any) -> CollectedOffer | None:
-    scheduler = getattr(service, "_learning_scheduler", None)
-    if scheduler is None or not bool(getattr(scheduler, "projector_owner", True)):
-        return None
-    collect = getattr(scheduler, "collect_subject_review_offer_facts", None)
-    if not callable(collect):
-        return None
-    facts = await collect()
-    if not isinstance(facts, dict) or not facts.get("due_count"):
-        return None
-    observed_at = _now_iso()
-
-    async def commit(receipt: Any) -> bool:
-        pending = getattr(scheduler, "get_pending_subject_review_offer", None)
-        offer = pending() if callable(pending) else None
-        if not isinstance(offer, dict):
-            return False
-        identity = str(offer.get("delivery_id") or "").strip()
-        if not identity:
-            return False
-        return bool(
-            await scheduler.commit_subject_review_offer_delivery(identity, receipt)
-        )
-
-    return CollectedOffer(
-        OpportunityOffer(
-            offer_id="learning:subject_review",
-            kind="invitation",
-            domain="learning",
-            producer="learning_scheduler",
-            observed_at=observed_at,
-            facts=facts,
-            disclosure_ref=(
-                "nucleus_learn",
-                "skills/learning",
-            ),
-        ),
-        commit=commit,
-    )
-
-
 async def collect_memory_invitation(service: Any) -> CollectedOffer | None:
     from ..memory.prompting import (
         analyze_memory_text,
@@ -228,86 +79,6 @@ async def collect_memory_invitation(service: Any) -> CollectedOffer | None:
                 "reasons": list(memory_data.maintenance_reasons[:3]),
             },
             disclosure_ref=("nucleus_memory_continuity_review",),
-        ),
-        commit=commit,
-    )
-
-
-def narrative_invitation_enabled(config: Any | None, service: Any) -> bool:
-    if config is None or getattr(service, "_workspace_dir", None) is None:
-        return False
-    narrative_cfg = getattr(config, "narrative", None)
-    if narrative_cfg is None:
-        return False
-    return bool(getattr(narrative_cfg, "enabled", True)) and bool(
-        getattr(narrative_cfg, "inject_to_heartbeat", True)
-    )
-
-
-async def collect_narrative_invitation(
-    service: Any,
-    *,
-    config: Any | None = None,
-    now: datetime | None = None,
-) -> CollectedOffer | None:
-    from ..narrative.store import _parse_iso
-
-    cfg = _config(service, config)
-    if not narrative_invitation_enabled(cfg, service):
-        return None
-    narrative_cfg = cfg.narrative
-    store = service.narrative_store()
-    state = await store.load_state()
-    moment = now or _now()
-    last_consolidated = _parse_iso(state.get("last_consolidated_at", ""))
-    if last_consolidated is not None:
-        elapsed_hours = (moment - last_consolidated).total_seconds() / 3600.0
-        if elapsed_hours < float(narrative_cfg.min_interval_hours):
-            return None
-    last_invited = _parse_iso(state.get("last_invited_at", ""))
-    if last_invited is not None:
-        since_invite = (moment - last_invited).total_seconds() / 3600.0
-        if since_invite < float(narrative_cfg.invite_cooldown_hours):
-            return None
-    records = await service.life_trace_store().recent(limit=500)
-    pending = store.pending_moments(records, state)
-    if len(pending) < int(narrative_cfg.min_moments):
-        return None
-    shown = pending[-int(narrative_cfg.max_moments_shown) :]
-    moments = []
-    for record in shown:
-        label = record.summary or record.path or record.operation
-        moments.append(
-            {
-                "timestamp": str(record.timestamp)[:16],
-                "kind": record.kind,
-                "label": clip_utf8(str(label), 80),
-            }
-        )
-    last_entry = await store.last_entry()
-    last_excerpt = ""
-    if last_entry is not None and last_entry.text:
-        last_excerpt = clip_utf8(last_entry.text, 80)
-    observed_at = _now_iso(moment)
-
-    async def commit(_receipt: Any) -> bool:
-        await store.mark_invited(now=moment)
-        return True
-
-    return CollectedOffer(
-        OpportunityOffer(
-            offer_id="narrative:river",
-            kind="invitation",
-            domain="narrative",
-            producer="narrative_store",
-            observed_at=observed_at,
-            facts={
-                "pending_count": len(pending),
-                "moments": moments,
-                "older_count": max(0, len(pending) - len(shown)),
-                "last_entry_excerpt": last_excerpt,
-            },
-            disclosure_ref=("nucleus_write_narrative",),
         ),
         commit=commit,
     )
@@ -359,7 +130,7 @@ async def collect_file_care_invitation(
             producer="file_care_census",
             observed_at=observed_at,
             facts=dict(census),
-            disclosure_ref=("nucleus_mkdir", "nucleus_read_file"),
+            disclosure_ref=("nucleus_list_files", "nucleus_read_file"),
         ),
         commit=commit,
     )
@@ -407,7 +178,7 @@ async def collect_epistemic_invitation(
                 "possible_next_look": clip_utf8(opportunity.possible_next_look, 200),
                 "generator_note": clip_utf8(opportunity.generator_note, 200),
             },
-            disclosure_ref=("nucleus_proactive_query", "nucleus_proactive_command"),
+            disclosure_ref=("nucleus_search_memory", "recall_context"),
         )
     )
 
@@ -423,7 +194,9 @@ async def collect_all_offers(
     collected: list[CollectedOffer] = []
     errors: list[str] = []
 
-    async def _run(name: str, factory: Callable[[], Awaitable[Any]]) -> None:
+    async def _run(
+        name: str, factory: Callable[[], Awaitable[CollectedOffer | None]]
+    ) -> None:
         try:
             result = await factory()
         except Exception as exc:  # noqa: BLE001
@@ -433,20 +206,10 @@ async def collect_all_offers(
                 f"error_type={type(exc).__name__}"
             )
             return
-        if result is None:
-            return
-        if isinstance(result, list):
-            collected.extend(result)
-            return
-        collected.append(result)
+        if result is not None:
+            collected.append(result)
 
-    await _run("continuity", lambda: collect_continuity_offers(service))
-    await _run("learning", lambda: collect_learning_invitation(service))
     await _run("memory", lambda: collect_memory_invitation(service))
-    await _run(
-        "narrative",
-        lambda: collect_narrative_invitation(service, config=config, now=now),
-    )
     await _run("file_care", lambda: collect_file_care_invitation(service, now=now))
     await _run(
         "epistemic",

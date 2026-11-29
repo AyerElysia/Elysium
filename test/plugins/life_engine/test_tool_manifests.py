@@ -1,7 +1,7 @@
 """意识工具清单契约测试（chat manifest 与静态文案对齐，防"未知的工具"回归）。
 
 真实缺陷（2026-08-12）：chatter._build_primary_tool_guide 静态文案列出
-`nucleus_bash`/`nucleus_grep_file`/`nucleus_view_screen`/`tool-inspect_media` 等，
+`nucleus_bash` 和 `nucleus_grep_file` 等，
 但 chat 意识 manifest 漏配这些工具 → 过滤后 usable_map 无此名 → 模型照文案调用
 报"未知的工具"（tool-nucleus_grep_file / tool-nucleus_bash）。
 本契约：文案中出现的核心工具必须存在于 chat manifest。
@@ -25,14 +25,11 @@ _CHAT_GUIDE_TOOLS = {
     "tool-nucleus_glob_file",
     "tool-nucleus_web_search",  # 联网搜索公开网页
     "tool-nucleus_browser_fetch",  # 打开 URL 提取正文
-    "tool-nucleus_view_screen",  # 查看 Ayer 当前屏幕
     "tool-nucleus_todo",  # TODO 板
-    "tool-inner_dialogue",  # 把念头沉进心里慢慢想
-    "tool-inspect_media",  # 把图片/视频/语音提升为原生多模态输入
     "action-life_send_text",  # 发送文字给用户
     "action-life_pass_and_wait",  # 结束本轮
     "tool-nucleus_proactive_query",
-    "tool-nucleus_proactive_command",
+    "action-life_send_to",
 }
 
 
@@ -63,12 +60,10 @@ def test_chat_manifest_contains_file_tools() -> None:
         "tool-nucleus_apply_patch",
         "tool-nucleus_glob_file",
         "tool-nucleus_write_file",
-        "tool-nucleus_mkdir",
     }
     missing = required - chat
     assert not missing, f"chat manifest 缺少文件类工具: {sorted(missing)}"
     names = {tool.tool_name for tool in ALL_TOOLS}
-    assert "nucleus_mkdir" in names
     assert "nucleus_apply_patch" in names
     assert "nucleus_glob_file" in names
 
@@ -82,20 +77,52 @@ def test_manifest_kind_declared(kind: str) -> None:
 
 
 @pytest.mark.parametrize("kind", ["chat", "livestream", "voice_live"])
-def test_consciousness_instances_share_one_proactive_surface(kind: str) -> None:
+def test_consciousness_manifests_restrict_direct_delivery_to_main_chat(kind: str) -> None:
     manifest = set(get_tool_manifest(kind))
-    assert {
-        "tool-nucleus_proactive_query",
-        "tool-nucleus_proactive_command",
-    } <= manifest
+    assert "tool-nucleus_proactive_query" in manifest
+    assert ("action-life_send_to" in manifest) == (kind == "chat")
     assert {
         "tool-nucleus_manage_thought_stream",
         "tool-nucleus_manage_attention_thread",
         "tool-nucleus_manage_initiative_seed",
         "tool-nucleus_reachability",
         "tool-nucleus_begin_outreach",
+        "tool-nucleus_proactive_command",
+        "tool-inner_dialogue",
     }.isdisjoint(manifest)
     assert "tool-nucleus_schedule_autonomy_intent" not in manifest
+
+
+def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> None:
+    from plugins.life_engine.core.config import LifeEngineConfig
+    from plugins.life_engine.core.plugin import LifeEnginePlugin
+    from plugins.life_engine.service.tool_manifests import heartbeat_tool_classes
+
+    retired = {
+        "nucleus_download", "life_run_agent", "nucleus_schedule",
+        "nucleus_learn", "nucleus_write_narrative",
+        "nucleus_mkdir", "nucleus_run_agent", "inspect_media", "nucleus_view_screen",
+        "nucleus_proactive_command", "inner_dialogue",
+    }
+    assert {f"tool-{name}" for name in retired}.isdisjoint(get_tool_manifest("chat"))
+    heartbeat = {tool.tool_name for tool in heartbeat_tool_classes()}
+    assert retired.isdisjoint(heartbeat)
+    assert "nucleus_glob_file" in heartbeat
+    assert "life_send_to" not in heartbeat
+
+    manifest = json.loads(Path("plugins/life_engine/manifest.json").read_text(encoding="utf-8"))
+    assert retired.isdisjoint(item["component_name"] for item in manifest["include"])
+
+    plugin = LifeEnginePlugin.__new__(LifeEnginePlugin)
+    plugin.config = LifeEngineConfig()
+    plugin.config.chatter.enabled = True
+    names = {
+        getattr(component, "tool_name", None) or getattr(component, "action_name", None)
+        for component in plugin.get_components()
+    }
+    assert "life_send_to" in names
+    assert retired.isdisjoint(names)
+    assert {"nucleus_appointment", "nucleus_glob_file", "nucleus_save_media", "recognize_voice"} <= names
 
 
 def test_stream_bound_wake_and_followup_are_not_registered() -> None:

@@ -1126,7 +1126,7 @@ async def test_selected_service_close_releases_runtime_after_flush_failure(
 
 
 @pytest.mark.parametrize("backend", [BackendKind.MYSQL])
-async def test_selected_service_injects_attention_and_clears_only_instance_focus(
+async def test_selected_service_reads_historical_attention_from_its_authority(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     backend: BackendKind,
@@ -1141,75 +1141,24 @@ async def test_selected_service_injects_attention_and_clears_only_instance_focus
     )
     service = _selected_service(tmp_path, backend)
     await service._start_selected_storage()
-    actor = ConsciousnessInstance(
-        instance_id="attention:service:actor",
-        kind="contract",
-        stream_ids=["stream:attention:service"],
-    )
-    await service.register_consciousness_instance(actor)
     command = AttentionThreadCommand(
         occurrence_id="attention:service:decision:1",
         thread_id="attention:service:thread:1",
         action="open",
-        actor_consciousness_instance_id=actor.instance_id,
-        source_instance_id=actor.instance_id,
+        actor_consciousness_instance_id="attention:service:actor",
+        source_instance_id="attention:service:actor",
         source_occurrence_ids=("life:event:attention:1",),
         causation_occurrence_id="life:event:attention:1",
         expected_revision=0,
         public_statement="我明确选择跨意识实例保留这条关注。",
         occurred_at="2026-08-06T01:02:03+00:00",
     )
-    commit = await service.decide_attention_thread(command)
-    assert commit.thread_id == command.thread_id
+    # Seed a historical record through the storage authority. The public
+    # service exposes this domain for history reads.
+    await service.proactive_authority.decide_attention(command)
     page = await service.page_attention_threads(
         AttentionThreadPageQuery(projection_kind="service-contract")
     )
-    assert page.source_frontier == 1
-
-    class _LearningObserver:
-        def __init__(self) -> None:
-            self.closes: list[dict[str, Any]] = []
-
-        async def on_attention_thread_closed(self, **payload: Any) -> None:
-            self.closes.append(payload)
-
-    learning = _LearningObserver()
-    service._learning_scheduler = learning
-    close_command = replace(
-        command,
-        occurrence_id="attention:service:decision:close",
-        action="close",
-        expected_revision=1,
-        public_statement="我明确选择结束，并允许学习系统只读取这句公开表述。",
-    )
-    await service.decide_attention_thread(close_command)
-    await service.decide_attention_thread(close_command)
-    assert learning.closes == [
-        {
-            "public_statement": close_command.public_statement,
-            "source_event_ids": [
-                "attention:event:fake",
-                *close_command.source_occurrence_ids,
-            ],
-            "actor_consciousness_instance_id": actor.instance_id,
-        }
-    ]
-
-    focus = InstanceFocus(
-        instance_id=actor.instance_id,
-        focus_occurrence_id="attention:focus:service:1",
-        source_occurrence_id="life:event:attention:1",
-        entered_at="2026-08-06T01:02:03+00:00",
-        expires_at="2099-08-06T01:07:03+00:00",
-        revision=1,
-        thread_id=command.thread_id,
-    )
-    await service.set_instance_attention_focus(focus)
-    assert await service.proactive_authority.get_attention_focus(actor.instance_id) == focus
-    assert await service.suspend_consciousness_instance(actor.instance_id)
-    assert await service.proactive_authority.get_attention_focus(actor.instance_id) is None
-    # Suspending an instance clears only its ephemeral focus; the subject event
-    # and resulting thread remain untouched.
     assert page.source_frontier == 1
     assert (await service.refresh_storage_health())["status"] == "healthy"
     assert ("attention", False) in factory_calls

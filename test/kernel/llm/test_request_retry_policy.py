@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -6,6 +7,7 @@ from src.kernel.llm import request as request_module
 from src.kernel.llm.exceptions import LLMAPIError, LLMModelsCoolingDownError
 from src.kernel.llm.model_client import ModelClientRegistry, StreamEvent
 from src.kernel.llm.payload import LLMPayload, Text
+from src.kernel.llm.policy.base import ModelStep
 from src.kernel.llm.policy.failover import FailoverPolicy
 from src.kernel.llm.request import LLMRequest
 from src.kernel.llm.response import LLMResponse
@@ -70,6 +72,24 @@ async def test_retry_is_driven_by_policy_switch_or_retry():
     resp = await req.send(stream=False)
     assert resp.message == "ok"
     assert dummy.calls == ["a", "b"]
+
+
+async def test_terminal_policy_error_keeps_upstream_failure():
+    model = _model("a", max_retry=0)
+    upstream_error = LLMAPIError("upstream unavailable", status_code=500)
+    client = Mock()
+    client.create = AsyncMock(side_effect=upstream_error)
+    policy = Mock()
+    session = policy.new_session.return_value
+    session.first.return_value = ModelStep(model=model, meta={})
+    session.next_after_error.side_effect = lambda error: ModelStep(model=None, error=error)
+    request = LLMRequest([model], clients=ModelClientRegistry(openai=client), policy=policy)
+
+    with pytest.raises(LLMAPIError) as exc_info:
+        await request.send(stream=False)
+
+    assert exc_info.value is upstream_error
+    client.create.assert_awaited_once()
 
 
 async def test_empty_content_fails_over_to_next_model():

@@ -92,6 +92,5 @@ async def attach_opportunity_runtime(service: Any) -> OpportunityRuntime:
         publish_event=ledger.append,
         observe_personal_opportunities=personal.poll if claim is not None else None,
         wake=service._opportunity_wake_event.set,
-        lifecycle=service._apply_opportunity_capability_state,
     )
     return runtime

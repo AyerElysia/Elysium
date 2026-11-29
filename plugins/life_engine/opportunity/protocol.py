@@ -61,8 +61,7 @@ def describe_protocol(action: str = "") -> dict[str, Any]:
             "execution": "nucleus_capability_call uses capability_id, operation, arguments; "
             "an opportunity never executes a workflow automatically",
             "operation_parameters": "query operation_schema with record_id=capability_id "
-            "and operation=operation name; nucleus_learn accepts action to disclose "
-            "its inner operation. Read all chunks before calling.",
+            "and operation=operation name. Read all chunks before calling.",
         }
     if action not in _ACTIONS:
         raise ValueError("OpportunityProtocolActionUnknown")

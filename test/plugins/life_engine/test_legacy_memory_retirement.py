@@ -13,7 +13,7 @@ from plugins.life_engine.memory.boundary_tools import MEMORY_BOUNDARY_TOOLS
 from plugins.life_engine.memory.continuity_tools import CONTINUITY_REVIEW_TOOLS
 from plugins.life_engine.memory.edges import EdgeType
 from plugins.life_engine.memory.service import LifeMemoryService
-from plugins.life_engine.memory.tools import MEMORY_TOOLS, LifeEngineMemoryStatsTool
+from plugins.life_engine.memory.tools import MEMORY_TOOLS
 from plugins.life_engine.service.integrations import MemoryIntegration
 from plugins.life_engine.service.tool_manifests import get_tool_manifest
 from plugins.life_engine.tools.schedule_tools import (
@@ -87,44 +87,6 @@ async def test_runtime_legacy_lineage_and_correction_writers_fail_closed() -> No
         await service.record_memory_correction("topic", "message")
 
 
-async def test_model_memory_stats_reads_unified_health_not_legacy_stats(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    memory = SimpleNamespace(
-        health_snapshot=AsyncMock(
-            return_value={
-                "status": "healthy",
-                "backend": "local",
-                "behavior": {"status": "healthy"},
-            }
-        ),
-        get_stats=AsyncMock(),
-    )
-
-    async def get_service(_self: object) -> object:
-        return memory
-
-    monkeypatch.setattr(LifeEngineMemoryStatsTool, "_get_service", get_service)
-    success, payload = await LifeEngineMemoryStatsTool(
-        plugin=SimpleNamespace()
-    ).execute()
-
-    assert success is True
-    assert payload == {
-        "action": "memory_stats",
-        "projection_kind": "memory_health_snapshot",
-        "authority": False,
-        "read_only": True,
-        "health": {
-            "status": "healthy",
-            "backend": "local",
-            "behavior": {"status": "healthy"},
-        },
-    }
-    memory.health_snapshot.assert_awaited_once_with()
-    memory.get_stats.assert_not_awaited()
-
-
 async def test_direct_legacy_dream_mutation_entry_point_fails_closed() -> None:
     service = object.__new__(LifeMemoryService)
 
@@ -157,7 +119,6 @@ def test_model_visible_memory_tools_have_one_authoring_and_relation_path() -> No
     assert [tool.tool_name for tool in MEMORY_TOOLS] == [
         "nucleus_search_memory",
         "nucleus_relations",
-        "nucleus_memory_stats",
     ]
 
 
@@ -165,21 +126,21 @@ def test_formal_components_and_manifests_expose_only_canonical_memory_surfaces()
     components = LifeEnginePlugin(LifeEngineConfig()).get_components()
     component_classes = {str(getattr(item, "__name__", "")) for item in components}
     component_tools = {str(getattr(item, "tool_name", "")) for item in components}
-    canonical_tools = {
+    resident_tools = {
         "nucleus_search_memory",
         "nucleus_relations",
-        "nucleus_memory_stats",
         "nucleus_read_memory_boundary",
-        "nucleus_memory_continuity_review",
     }
+    continuity_review = "nucleus_memory_continuity_review"
     retired_tools = {
+        "nucleus_memory_stats",
         "nucleus_relate_file",
         "nucleus_view_relations",
         "nucleus_forget_relation",
     }
 
     assert "MemoryRouter" not in component_classes
-    assert canonical_tools <= component_tools
+    assert resident_tools | {continuity_review} <= component_tools
     assert retired_tools.isdisjoint(component_tools)
 
     repository_root = Path(__file__).resolve().parents[3]
@@ -193,12 +154,22 @@ def test_formal_components_and_manifests_expose_only_canonical_memory_surfaces()
         for item in manifest["include"]
         if item.get("component_type") == "tool" and item.get("enabled") is True
     }
-    assert canonical_tools <= declared_tools
+    assert resident_tools <= declared_tools
+    assert continuity_review not in declared_tools
     assert retired_tools.isdisjoint(declared_tools)
 
     chat_manifest = set(get_tool_manifest("chat"))
-    assert {f"tool-{name}" for name in canonical_tools} <= chat_manifest
+    assert {f"tool-{name}" for name in resident_tools} <= chat_manifest
+    assert f"tool-{continuity_review}" not in chat_manifest
+    assert "tool-nucleus_capability_call" in chat_manifest
     assert {f"tool-{name}" for name in retired_tools}.isdisjoint(chat_manifest)
+
+    capability_manifest = json.loads(
+        (repository_root / "plugins/life_engine/opportunity/capabilities/memory_review/manifest.json")
+        .read_text(encoding="utf-8")
+    )
+    assert capability_manifest["capability_id"] == "life.memory_review"
+    assert capability_manifest["operations"] == [continuity_review]
 
 
 def test_legacy_memory_dashboard_asset_is_absent() -> None:
@@ -253,15 +224,17 @@ async def test_legacy_dream_schedule_is_visible_but_never_executes() -> None:
     service.trigger_dream_manually.assert_not_awaited()
 
 
-async def test_legacy_dream_schedule_is_not_restored(
+@pytest.mark.parametrize("kind", ["dream", "unknown"])
+async def test_unsupported_legacy_schedule_is_not_restored(
     monkeypatch: pytest.MonkeyPatch,
+    kind: str,
 ) -> None:
     from plugins.life_engine.tools import schedule_tools
 
     record = ScheduleRecord(
         record_id="legacy-dream",
         title="historical dream",
-        kind="dream",
+        kind=kind,
         task_name="life_schedule::legacy",
         trigger_mode="interval",
         trigger_config={"interval_seconds": 60.0},
@@ -284,12 +257,3 @@ async def test_legacy_dream_schedule_is_not_restored(
     assert await restore_life_schedules_when_ready(plugin) == {}
     resolve_live.assert_not_awaited()
     schedule_record.assert_not_awaited()
-
-
-@pytest.mark.parametrize("kind", ["dream", "unknown"])
-def test_new_schedule_kind_contract_excludes_legacy_mutators(kind: str) -> None:
-    # Persisted historical records deliberately remain strings for audit, but
-    # the public ScheduleKind contract only exposes heartbeat/message.
-    from plugins.life_engine.tools import schedule_tools
-
-    assert kind not in schedule_tools.ScheduleKind.__args__

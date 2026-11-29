@@ -5,17 +5,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from plugins.life_engine.core.config import LifeEngineConfig
-from plugins.life_engine.prompts.sections import DEFAULT_HEARTBEAT_SECTIONS
+from plugins.life_engine.tools import schedule_tools
 from plugins.life_engine.tools.todo_tools import (
     LifeTodo,
     NucleusTodoTool,
     TodoStorage,
     apply_todo_write,
-    format_todo_board,
     todo_health_snapshot,
 )
 
@@ -96,11 +96,6 @@ def test_board_sorts_by_status_then_id() -> None:
         merge=True,
     )
     assert [item.id for item in board] == ["todo_now", "todo_a", "todo_b"]
-    text = format_todo_board(board)
-    assert text is not None
-    assert text.index("todo_now") < text.index("todo_a")
-    assert "urgent" not in text
-    assert "优先级" not in text
 
 
 async def test_nucleus_todo_write_and_list_roundtrip(tmp_path: Path) -> None:
@@ -199,6 +194,58 @@ def test_v2_migrates_title_without_priority(tmp_path: Path) -> None:
     assert health["open_count"] == 1
 
 
+@pytest.mark.parametrize("opportunity_managed", [False, True])
+async def test_todo_legacy_schedule_cleanup_preserves_managed_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    opportunity_managed: bool,
+) -> None:
+    plugin = _make_plugin(tmp_path)
+    plugin.service = SimpleNamespace(opportunity_managed=opportunity_managed)
+    scheduler = SimpleNamespace(remove_schedule=AsyncMock(return_value=True))
+    monkeypatch.setattr(schedule_tools, "get_unified_scheduler", lambda: scheduler)
+    store = schedule_tools.ScheduleStore(plugin)
+    assert store._path == tmp_path / "life_engine_schedules.json"
+    legacy_record = schedule_tools.ScheduleRecord(
+        record_id="reminder",
+        title="历史提醒",
+        kind="message",
+        task_name="life_schedule::reminder",
+        trigger_mode="delay",
+        trigger_config={"delay_seconds": 60},
+        recurring=False,
+        schedule_id="old-scheduler-id",
+    )
+    unrelated_record = schedule_tools.ScheduleRecord(
+        record_id="unrelated",
+        title="另一条历史提醒",
+        kind="message",
+        task_name="life_schedule::unrelated",
+        trigger_mode="delay",
+        trigger_config={"delay_seconds": 90},
+        recurring=False,
+    )
+    store.save([legacy_record, unrelated_record])
+    storage = TodoStorage(tmp_path)
+    storage.legacy_schedule_ids = [legacy_record.record_id]
+    storage.save([LifeTodo(id="todo", content="留在工作板上", status="pending")])
+
+    tool = NucleusTodoTool(plugin=plugin)
+    success, payload = await tool.execute(action="list")
+    assert success
+    assert isinstance(payload, dict)
+    assert payload["open_count"] == 1
+
+    storage.load()
+    assert storage.legacy_schedule_ids == []
+    if opportunity_managed:
+        scheduler.remove_schedule.assert_not_awaited()
+        assert store.list_records() == [legacy_record, unrelated_record]
+    else:
+        scheduler.remove_schedule.assert_awaited_once_with("old-scheduler-id")
+        assert store.list_records() == [unrelated_record]
+
+
 def test_legacy_list_todos_are_archived_on_load(tmp_path: Path) -> None:
     legacy = [{"id": "old", "title": "旧愿望", "status": "enjoying"}]
     (tmp_path / "todos.json").write_text(
@@ -223,9 +270,3 @@ def test_health_snapshot_has_counts_without_content(tmp_path: Path) -> None:
     dumped = str(todo_health_snapshot(storage.load(persist_migration=False)))
     assert "私人正文" not in dumped
     assert "todo_secret" not in dumped
-
-
-def test_heartbeat_includes_todo_board_as_state_not_offer() -> None:
-    section_ids = [section.section_id for section in DEFAULT_HEARTBEAT_SECTIONS]
-    assert section_ids.index("todo_board") < section_ids.index("opportunity_page")
-    assert section_ids.count("todo_board") == 1

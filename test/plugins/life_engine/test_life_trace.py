@@ -8,7 +8,6 @@ import pytest
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.tools.file_tools import (
     LifeEngineEditFileTool,
-    LifeEngineMakeDirectoryTool,
     LifeEngineWriteFileTool,
 )
 from plugins.life_engine.trace.store import AsyncLocalLifeTraceStore, LifeTraceStore
@@ -187,13 +186,14 @@ async def test_proactive_mutation_guard_uses_custom_config_and_resolves_symlinks
     assert database.read_bytes() == b"database-authority"
 
 
-async def test_mkdir_cannot_preempt_a_configured_authority_file(
+async def test_write_file_cannot_preempt_a_configured_authority_file(
     tmp_path: Path,
 ) -> None:
     plugin = _plugin(tmp_path)
 
-    ok, error = await LifeEngineMakeDirectoryTool(plugin=plugin).execute(
-        "runtime/proactive/proactive.sqlite3"
+    ok, error = await LifeEngineWriteFileTool(plugin=plugin).execute(
+        "runtime/proactive/proactive.sqlite3",
+        "replacement\n",
     )
 
     assert ok is False

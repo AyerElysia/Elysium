@@ -22,7 +22,7 @@ from plugins.life_engine.service.subconscious_ingest import (
     SUBCONSCIOUS_INGEST_CONSUMER_ID,
 )
 from plugins.life_engine.tools.event_grep_tools import (
-    LifeEngineGrepEventsTool,
+    LifeEngineRecallContextTool,
     LifeEngineReadEventTool,
     grep_life_events,
 )
@@ -66,8 +66,8 @@ async def test_unavailable_ledger_does_not_masquerade_as_complete_empty_history(
 
 def _recall_tools(
     service: Any,
-) -> tuple[LifeEngineGrepEventsTool, LifeEngineReadEventTool]:
-    grep = LifeEngineGrepEventsTool(plugin=service.plugin)
+) -> tuple[LifeEngineRecallContextTool, LifeEngineReadEventTool]:
+    grep = LifeEngineRecallContextTool(plugin=service.plugin)
     reader = LifeEngineReadEventTool(plugin=service.plugin)
     grep._runtime_task_name = "core"
     reader._runtime_task_name = "core"
@@ -139,8 +139,6 @@ async def test_recent_raw_event_recalled_after_restart_without_witness(
         query="RAW-RECENT-FIXTURE",
         cross_stream=True,
         include_pending=False,
-        context_before=0,
-        context_after=0,
         max_bytes=8192,
     )
     assert ok is True, result
@@ -215,8 +213,6 @@ async def test_raw_grep_keeps_distinct_occurrences_with_same_source_event_id(
         query="stream evidence",
         cross_stream=True,
         include_pending=False,
-        context_before=0,
-        context_after=0,
         max_bytes=16384,
     )
     assert ok is True, result

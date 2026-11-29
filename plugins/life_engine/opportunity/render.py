@@ -21,7 +21,7 @@ _PAGE_INTRO = """### 机会页
 
 _CONTINUITY_HEAD = """#### 你留下的线索
 
-查阅或改写请用 `nucleus_proactive_query` / `nucleus_proactive_command`。
+可按来源查阅这些线索。
 看见本页不会关闭、暂停或冷却这些线索。"""
 
 _INVITATION_HEAD = """#### 可见机会
@@ -62,7 +62,7 @@ def identity_summary(offer: OpportunityOffer) -> str:
         return clip_utf8(" ".join(part for part in (status, excerpt) if part), 120)
     if offer.domain == "learning":
         count = facts.get("due_count")
-        return f"{count} 份主体文档到期；说明在 learning skill" if count is not None else "主体文档复盘窗口；说明在 learning skill"
+        return f"{count} 份主体文档到期" if count is not None else "主体文档复盘窗口"
     if offer.domain == "memory":
         size_bytes = facts.get("size_bytes")
         if isinstance(size_bytes, int):

@@ -13,7 +13,7 @@ import pytest
 from plugins.life_engine.service import registry
 from plugins.life_engine.service.core import LifeEngineService
 from plugins.life_engine.tools.event_grep_tools import (
-    LifeEngineGrepEventsTool,
+    LifeEngineRecallContextTool,
     grep_life_events,
 )
 
@@ -113,11 +113,9 @@ async def test_explicit_multi_stream_and_cross_stream_still_reach_activities(
         "scope-a",
         "scope-b",
     }
-    tool = LifeEngineGrepEventsTool(plugin=SimpleNamespace())
+    tool = LifeEngineRecallContextTool(plugin=SimpleNamespace())
     tool.chat_stream = SimpleNamespace(stream_id="scope-a")
-    ok, payload = await tool.execute(
-        cross_stream=True, context_before=0, context_after=0
-    )
+    ok, payload = await tool.execute(cross_stream=True)
     assert ok and isinstance(payload, dict)
     assert payload["scope"] == "all_streams"
     assert payload["stats"]["matched_events"] == 3
@@ -132,11 +130,9 @@ async def test_default_current_stream_scope_also_filters_neighbor_context(
         _activity(service, "scope-a", "result"),
         _activity(service, "scope-b", "model"),
     ]
-    tool = LifeEngineGrepEventsTool(plugin=SimpleNamespace())
+    tool = LifeEngineRecallContextTool(plugin=SimpleNamespace())
     tool.chat_stream = SimpleNamespace(stream_id="scope-a")
-    ok, payload = await tool.execute(
-        query="isolated-scope-a-result", context_before=2, context_after=2
-    )
+    ok, payload = await tool.execute(query="isolated-scope-a-result")
     assert ok and isinstance(payload, dict)
     assert payload["scope"] == "filtered_streams"
     assert payload["stream_ids"] == ["scope-a"]

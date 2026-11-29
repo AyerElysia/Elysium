@@ -1,149 +1,16 @@
-"""Compatibility surface for bounded Life Chatter context projections.
-
-The retired implementation copied clipped messages, tool arguments and tool
-results into a synthetic USER summary. Production snapshots now keep exact
-payloads; only a subject-authored checkpoint may release old groups.
-"""
-
-from __future__ import annotations
-
-from collections.abc import Callable
-from dataclasses import dataclass
-
-from src.kernel.llm import LLMPayload
+"""Historical aliases for recognizing previously saved summaries."""
 
 from .context_stewardship import (
-    DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES,
-    LEGACY_SUMMARY_CLOSE,
-    LEGACY_SUMMARY_INTRO,
-    LEGACY_SUMMARY_OPEN,
-    build_conversation_groups,
-    build_mechanical_omission_payloads,
-    is_legacy_summary_payload,
-    split_pinned_and_tail,
+    LEGACY_SUMMARY_CLOSE as SUMMARY_CLOSE,
+)
+from .context_stewardship import (
+    LEGACY_SUMMARY_INTRO as SUMMARY_INTRO,
+)
+from .context_stewardship import (
+    LEGACY_SUMMARY_OPEN as SUMMARY_OPEN,
+)
+from .context_stewardship import (
+    is_legacy_summary_payload as is_summary_payload,
 )
 
-DEFAULT_MAX_GROUPS = 12
-DEFAULT_MAX_PART_CHARS = 360
-DEFAULT_SNAPSHOT_CHAR_BUDGET = 320_000
-DEFAULT_TRIGGER_CHARS = 120_000
-DEFAULT_TARGET_CHARS = 80_000
-DEFAULT_MIN_RECENT_GROUPS = 2
-DEFAULT_SUMMARY_MAX_CHARS = 12_000
-
-# Read-only aliases allow old snapshots to be identified and retired. New
-# output never emits these markers.
-SUMMARY_OPEN = LEGACY_SUMMARY_OPEN
-SUMMARY_CLOSE = LEGACY_SUMMARY_CLOSE
-SUMMARY_INTRO = LEGACY_SUMMARY_INTRO
-
-
-@dataclass(slots=True)
-class ContextCompactionResult:
-    """Legacy-shaped result carrying a mechanical projection outcome."""
-
-    triggered: bool
-    before_chars: int
-    after_chars: int
-    payloads: list[LLMPayload]
-    dropped_groups: int = 0
-    summary_updated: bool = False
-    target_reached: bool = True
-
-
-def is_summary_payload(payload: LLMPayload) -> bool:
-    """Recognize the retired envelope only for compatibility reads."""
-
-    return is_legacy_summary_payload(payload)
-
-
-def compress_dropped_payload_groups(
-    dropped_groups: list[list[LLMPayload]],
-    remaining_payloads: list[LLMPayload],
-    *,
-    max_groups: int = DEFAULT_MAX_GROUPS,
-    max_part_chars: int = DEFAULT_MAX_PART_CHARS,
-) -> list[LLMPayload]:
-    """Kernel hook: refs only, never copied message or tool bodies."""
-
-    del remaining_payloads, max_part_chars
-    return build_mechanical_omission_payloads(
-        dropped_groups,
-        max_group_refs=max(1, int(max_groups)),
-        max_bytes=DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES,
-    )
-
-
-def hierarchical_compact_payloads(
-    payloads: list[LLMPayload],
-    *,
-    estimate: Callable[[list[LLMPayload]], int],
-    trigger_chars: int = DEFAULT_TRIGGER_CHARS,
-    target_chars: int = DEFAULT_TARGET_CHARS,
-    min_recent_groups: int = DEFAULT_MIN_RECENT_GROUPS,
-    summary_max_chars: int = DEFAULT_SUMMARY_MAX_CHARS,
-    max_part_chars: int = DEFAULT_MAX_PART_CHARS,
-    force: bool = False,
-) -> ContextCompactionResult:
-    """Compatibility wrapper: never omit groups. Subject checkpoints release them."""
-
-    del min_recent_groups, summary_max_chars, max_part_chars, target_chars
-    before = estimate(payloads)
-    triggered = bool(force or before > max(1, int(trigger_chars)))
-    return ContextCompactionResult(
-        triggered=triggered,
-        before_chars=before,
-        after_chars=before,
-        payloads=list(payloads),
-        dropped_groups=0,
-        summary_updated=False,
-        target_reached=not triggered,
-    )
-
-
-def compact_payloads(
-    payloads: list[LLMPayload],
-    *,
-    estimate: Callable[[list[LLMPayload]], int],
-    char_budget: int = DEFAULT_SNAPSHOT_CHAR_BUDGET,
-    max_groups: int = DEFAULT_MAX_GROUPS,
-    max_part_chars: int = DEFAULT_MAX_PART_CHARS,
-    trigger_chars: int | None = None,
-    target_chars: int | None = None,
-    min_recent_groups: int = DEFAULT_MIN_RECENT_GROUPS,
-    summary_max_chars: int = DEFAULT_SUMMARY_MAX_CHARS,
-) -> tuple[list[LLMPayload], int, int]:
-    """Keep the exact snapshot. Mechanical omission is not a success path."""
-
-    del (
-        char_budget,
-        max_groups,
-        max_part_chars,
-        trigger_chars,
-        target_chars,
-        min_recent_groups,
-        summary_max_chars,
-    )
-    before = estimate(payloads)
-    return list(payloads), before, before
-
-
-__all__ = [
-    "DEFAULT_MAX_GROUPS",
-    "DEFAULT_MAX_PART_CHARS",
-    "DEFAULT_MIN_RECENT_GROUPS",
-    "DEFAULT_SNAPSHOT_CHAR_BUDGET",
-    "DEFAULT_SUMMARY_MAX_CHARS",
-    "DEFAULT_TARGET_CHARS",
-    "DEFAULT_TRIGGER_CHARS",
-    "SUMMARY_CLOSE",
-    "SUMMARY_INTRO",
-    "SUMMARY_OPEN",
-    "ContextCompactionResult",
-    "build_conversation_groups",
-    "compact_payloads",
-    "compress_dropped_payload_groups",
-    "hierarchical_compact_payloads",
-    "is_summary_payload",
-    "split_pinned_and_tail",
-]
+__all__ = ["SUMMARY_CLOSE", "SUMMARY_INTRO", "SUMMARY_OPEN", "is_summary_payload"]

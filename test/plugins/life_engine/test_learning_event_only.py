@@ -61,7 +61,6 @@ async def test_event_only_recorder_exposes_no_stale_prompt_projection() -> None:
     assert recorder.get_knowledge_for_prompt(max_chars=10_000) == ""
     assert recorder.get_skill_catalog_for_prompt(max_chars=10_000) == ""
     assert recorder.get_progress_for_prompt() == ""
-    assert await recorder.get_subject_review_prompt() == ""
     health = recorder.get_state()
     assert health["status"] == "degraded"
     assert health["mode"] == "event_only"
@@ -89,24 +88,13 @@ async def test_event_only_recorder_accepts_service_interaction_contract() -> Non
         source_event_ids=["event-2"],
         actor_consciousness_instance_id="chat_global",
     )
-    await recorder.on_attention_thread_closed(
-        public_statement="I am done with this thread",
-        source_event_ids=[" event-3 "],
-        actor_consciousness_instance_id="chat_global",
-    )
-
-    assert len(store.commits) == 3
+    assert len(store.commits) == 2
     interaction = store.commits[0]["events"][0]
     introspection = store.commits[1]["events"][0]
-    attention_close = store.commits[2]["events"][0]
     assert interaction.event_kind == "reflection.enqueued"
     assert interaction.payload["reflection_text"] == "public response"
     assert interaction.payload["source_event_ids"] == ["event-1"]
     assert introspection.payload["reflection_text"] == "public summary"
-    assert attention_close.payload["reflection_text"] == (
-        "I am done with this thread"
-    )
-    assert attention_close.payload["source_event_ids"] == ["event-3"]
     assert all(commit["projections"] == [] for commit in store.commits)
 
 

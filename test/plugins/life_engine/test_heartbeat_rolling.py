@@ -14,13 +14,10 @@ from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.core.context_stewardship import (
     ARCHIVE_NAMESPACE,
     CHATTER_RUNTIME_KEY,
-    COMPRESSION_REQUIRED_OPEN,
     HEARTBEAT_ARCHIVE_NAMESPACE,
     HEARTBEAT_RUNTIME_KEY,
     archive_target_for_runtime,
-    ensure_compression_required_appended,
     has_compression_required_payload,
-    install_fail_closed_context_hook,
     is_subject_window_overflow_error,
 )
 from plugins.life_engine.service.core import LifeEngineService
@@ -31,7 +28,6 @@ from plugins.life_engine.service.heartbeat_rolling import (
     HEARTBEAT_ROLLING_FILENAME,
     copy_rolling_payloads,
     ensure_heartbeat_user_turn,
-    estimate_payload_chars,
     format_visible_event,
     heartbeat_confirmed_local_history,
     heartbeat_session_history,
@@ -43,8 +39,6 @@ from src.core.config.core_config import CoreConfig
 from src.kernel.llm import ROLE, LLMPayload, ReasoningText, Text, ToolCall, ToolResult
 from src.kernel.llm.context import LLMContextManager
 from src.kernel.llm.exceptions import LLMContextError
-from src.kernel.llm.model_client.registry import ModelClientRegistry
-from src.kernel.llm.request import LLMRequest
 
 
 async def _no_maintenance() -> None:
@@ -120,8 +114,6 @@ def test_visible_event_text_does_not_dump_protocol_json() -> None:
     assert text == "我想起那句话"
     assert "schema" not in text
     assert "life.conscious_activity" not in text
-
-
 
 
 async def test_heartbeat_rolling_round_trip_keeps_exact_user_bytes(
@@ -680,77 +672,6 @@ def test_heartbeat_archive_namespace_is_isolated_from_chatter() -> None:
     assert heartbeat_dir != chatter_dir
 
 
-def test_over_trigger_appends_one_stable_compression_list() -> None:
-    payloads = [
-        LLMPayload(ROLE.USER, [Text("old-one")]),
-        LLMPayload(ROLE.ASSISTANT, [Text("old-two")]),
-        LLMPayload(ROLE.USER, [Text("current")]),
-    ]
-    first = ensure_compression_required_appended(
-        payloads,
-        estimate=estimate_payload_chars,
-        trigger_chars=8,
-    )
-    second = ensure_compression_required_appended(
-        first,
-        estimate=estimate_payload_chars,
-        trigger_chars=8,
-    )
-    assert has_compression_required_payload(first)
-    assert second == first
-    # The notice is a separate exact Text in the current USER frame, not a
-    # second adjacent USER turn. Original rolling contents remain untouched.
-    assert first[-1].role == ROLE.USER
-    assert first[-1].content[-1].text.startswith(COMPRESSION_REQUIRED_OPEN)
-    assert "old-one" not in first[-1].content[-1].text
-    assert first[:-1] == payloads[:-1]
-    assert first[-1].content[:-1] == payloads[-1].content
-    assert len(first) == len(payloads)
-
-
-def test_heartbeat_subject_checkpoint_keeps_continuity_text() -> None:
-    from plugins.life_engine.core.context_stewardship import (
-        CHECKPOINT_OPEN,
-        apply_pending_subject_checkpoint,
-        build_group_manifest,
-        queue_subject_checkpoint,
-        SubjectCheckpointCommand,
-    )
-
-    payloads = [
-        LLMPayload(ROLE.USER, [Text("old-user-one")]),
-        LLMPayload(ROLE.ASSISTANT, [Text("old-assistant-one")]),
-        LLMPayload(ROLE.USER, [Text("old-user-two")]),
-        LLMPayload(ROLE.ASSISTANT, [Text("old-assistant-two")]),
-        LLMPayload(ROLE.USER, [Text("current-user")]),
-    ]
-    continuity = "这是心跳窗口里我自己写下的连续性。"
-    manifest = build_group_manifest(payloads)
-    command = SubjectCheckpointCommand(
-        actor_consciousness_instance_id="chat_global",
-        thought="窗口满了，我来收束。",
-        continuity_text=continuity,
-        source_manifest_sha256=manifest.source_manifest_sha256,
-        expected_revision=manifest.current_checkpoint_revision,
-        release_through_group_ref=manifest.groups[0].group_ref,
-        retain_exact_group_refs=(),
-    )
-    queue_subject_checkpoint(command, runtime_key=HEARTBEAT_RUNTIME_KEY)
-    result = apply_pending_subject_checkpoint(
-        "chat_global",
-        payloads,
-        runtime_key=HEARTBEAT_RUNTIME_KEY,
-        archive_namespace=HEARTBEAT_ARCHIVE_NAMESPACE,
-    )
-    rendered = str(result.payloads)
-    assert result.triggered
-    assert CHECKPOINT_OPEN in rendered
-    assert continuity in rendered
-    assert "old-user-one" not in rendered
-    assert "<mechanical_context_omission>" not in rendered
-    assert "current-user" in rendered
-
-
 _WINDOW_OVERFLOW = LLMContextError(
     "subject rolling context exceeds the model window; "
     "mechanical group omission is not a success path. "
@@ -927,136 +848,5 @@ def _tiny_window_model(task: str) -> list[dict[str, Any]]:
             "extra_params": {},
         }
     ]
-
-
-async def test_example_two_oversize_heartbeats_use_kernel_send_without_looping(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """实际例子：走 LLMRequest.send() 的内核裁剪，连打两拍不得空转。"""
-
-    (tmp_path / "SOUL.md").write_text("SOUL_CONTENT", encoding="utf-8")
-    (tmp_path / "USER.md").write_text("USER_CONTENT", encoding="utf-8")
-    (tmp_path / "MEMORY.md").write_text("MEMORY_CONTENT", encoding="utf-8")
-    service = _make_service(tmp_path)
-
-    oversized = [
-        LLMPayload(ROLE.SYSTEM, Text("system")),
-        LLMPayload(ROLE.USER, Text("old-user-0")),
-        LLMPayload(ROLE.ASSISTANT, Text("old-asst-0")),
-        LLMPayload(ROLE.USER, Text("old-user-1")),
-        LLMPayload(ROLE.ASSISTANT, Text("old-asst-1")),
-        LLMPayload(ROLE.USER, Text("current")),
-        LLMPayload(ROLE.ASSISTANT, Text("latest")),
-    ]
-    fail_closed_manager = LLMContextManager()
-    install_fail_closed_context_hook(
-        SimpleNamespace(context_manager=fail_closed_manager)
-    )
-    with pytest.raises(LLMContextError, match="mechanical group omission"):
-        fail_closed_manager.maybe_trim(
-            oversized,
-            max_token_budget=4,
-            token_counter=lambda items: len(items),
-        )
-    print(
-        "[example] 旧 fail-closed hook 会在内核裁剪时直接抛错，"
-        "这就是 16:17 心跳空转的原因",
-        flush=True,
-    )
-
-    created: list[str] = []
-    clients: list[_RecordingHeartbeatClient] = []
-
-    def _create_request(model_set: Any, **kwargs: Any) -> LLMRequest:
-        name = str(kwargs.get("request_name") or "")
-        created.append(name)
-        client = _RecordingHeartbeatClient()
-        clients.append(client)
-        request = LLMRequest(
-            model_set=model_set,
-            request_name=name,
-            context_manager=kwargs.get("context_manager"),
-            clients=ModelClientRegistry(openai=client),
-        )
-        request.enable_metrics = False
-        return request
-
-    monkeypatch.setattr(
-        "plugins.life_engine.service.core.create_llm_request",
-        _create_request,
-    )
-    # Response.send constructs its own request; keep maintenance follow-ups
-    # inside the same deterministic client boundary, with no network access.
-    monkeypatch.setattr("src.kernel.llm.request.LLMRequest", _create_request)
-    monkeypatch.setattr(
-        "plugins.life_engine.service.core.get_model_set_by_task",
-        _tiny_window_model,
-    )
-    monkeypatch.setattr(
-        "src.kernel.llm.request.count_payload_tokens",
-        lambda payloads, model_identifier=None: len(list(payloads)),
-    )
-    monkeypatch.setattr(
-        "src.kernel.llm.request._trajectory_settings",
-        lambda: (False, str(tmp_path / "lake"), 0.05, 500, 3, 0),
-    )
-    monkeypatch.setattr(service, "_run_learning_heartbeat_maintenance", _no_maintenance)
-
-    original: list[Any] = []
-    for index in range(6):
-        original.append(LLMPayload(ROLE.USER, [Text(f"old-user-{index}")]))
-        original.append(LLMPayload(ROLE.ASSISTANT, [Text(f"old-asst-{index}")]))
-    _write_legacy_heartbeat_snapshot(tmp_path, original)
-
-    results = []
-    for beat in range(2):
-        first_client_index = len(clients)
-        result = await service._run_heartbeat_model(
-            f"本拍原生输入-{beat}",
-            heartbeat_run_id=f"example-beat-{beat}",
-            heartbeat_deadline=None,
-        )
-        results.append(result)
-        # This direct model fixture commits the returned candidate between beats.
-        await save_heartbeat_rolling(
-            result.rolling_payloads, service=service, workspace_path=str(tmp_path),
-        )
-        beat_clients = clients[first_client_index:]
-        sent = beat_clients[0].sent_payloads[0]
-        assert 1 <= len(beat_clients) <= min(
-            service._cfg().settings.max_rounds_per_heartbeat,
-            service._cfg().settings.max_consecutive_tool_stalls_per_heartbeat,
-        )
-        print(
-            f"[example] beat {beat + 1}: "
-            f"unresolved={result.compression_unresolved} "
-            f"client_calls={sum(client.calls for client in beat_clients)} "
-            f"sent_payloads={len(sent)} "
-            f"omitted_old_user_0={('old-user-0' not in str(sent))} "
-            f"request_names={created}",
-            flush=True,
-        )
-
-    assert [item.compression_unresolved for item in results] == [False, False]
-    assert created and set(created) == {"life_engine_heartbeat"}
-    assert all(client.calls == 1 for client in clients)
-    assert "old-user-0" not in str(clients[0].sent_payloads[0])
-    restored = await load_heartbeat_rolling(
-        service=service,
-        workspace_path=str(tmp_path),
-    )
-    restored_text = str(snapshot_dict(restored))
-    assert "old-user-0" not in restored_text
-    assert "old-asst-0" not in restored_text
-    assert "本拍原生输入-0" in restored_text
-    assert "本拍原生输入-1" in restored_text
-    assert "example-heartbeat-reply" in restored_text
-    assert HEARTBEAT_QUIET_TURN_TEXT not in restored_text
-    assert "<mechanical_context_omission>" not in restored_text
-    captured = capsys.readouterr()
-    assert "旧 fail-closed hook" in captured.out
-    assert "beat 2:" in captured.out
 
 

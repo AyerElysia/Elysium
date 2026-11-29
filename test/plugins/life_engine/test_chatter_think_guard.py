@@ -743,13 +743,13 @@ def test_follow_up_instruction_turns_assistant_tail_into_user_turn() -> None:
     response.add_payload(
         LLMPayload(
             ROLE.ASSISTANT,
-            [Text("需要回复"), ToolCall(id="call-1", name="tool-inspect_media", args="{}")],
+            [Text("需要回复"), ToolCall(id="call-1", name="tool-recognize_voice", args="{}")],
         )
     )
     response.add_payload(
         LLMPayload(
             ROLE.TOOL_RESULT,
-            ToolResult(value="ok", call_id="call-1", name="tool-inspect_media"),
+            ToolResult(value="ok", call_id="call-1", name="tool-recognize_voice"),
         )
     )
     response.add_payload(LLMPayload(ROLE.ASSISTANT, Text("__SUSPEND__")))

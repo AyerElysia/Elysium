@@ -1,7 +1,7 @@
 """One synthetic engineering chain through ingress, files, compaction and reload.
 
 The handler, service, file tools, subject authority, selected SQL adapters,
-checkpoint action and archive reads are real. Only the subject/model decisions
+historical snapshot and archive reads are real. Only the subject/model decisions
 are explicitly scripted substitutes. This does not demonstrate autonomous
 learning or subjective memory, and never starts Elysium, a model or Witness.
 Every database and file is below pytest's temporary directory.
@@ -21,15 +21,10 @@ import pytest
 from plugins.life_engine.core.chatter import LifeChatter
 from plugins.life_engine.core.context_stewardship import (
     ARCHIVE_NAMESPACE,
-    CHATTER_RUNTIME_KEY,
-    LifeAuthorSelfContinuityCheckpointAction,
     LifeReadContextGroupTool,
-    LiveContextWindow,
+    archive_context_groups,
     build_group_manifest,
     current_checkpoint_data,
-    get_pending_subject_checkpoint,
-    register_live_context,
-    reset_pending_subject_checkpoint,
 )
 from plugins.life_engine.service.event_bus import LifeEventBus
 from plugins.life_engine.service.event_handler import LifeEngineMessageCollectorHandler
@@ -54,6 +49,7 @@ from .test_minimal_subject_file_continuity import (
     _current_memory_pin,
     _memory_plugin,
 )
+from .test_model_checkpoint_boundary import _envelope
 from .test_raw_event_minimal_recall import _read_complete, _recall_tools
 from .test_service import _make_service
 
@@ -61,7 +57,6 @@ from .test_service import _make_service
 @pytest.fixture(autouse=True)
 def _isolated_chain(monkeypatch: pytest.MonkeyPatch):
     LifeChatter.reset_global_runtime()
-    reset_pending_subject_checkpoint(_ACTOR_ID)
     original_connect = socket.socket.connect
 
     def forbid_network(sock: socket.socket, address: Any):
@@ -72,7 +67,6 @@ def _isolated_chain(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(socket.socket, "connect", forbid_network)
     yield
     LifeChatter.reset_global_runtime()
-    reset_pending_subject_checkpoint(_ACTOR_ID)
 
 
 def _chain_service(
@@ -228,39 +222,27 @@ async def _scripted_memory_write(
 
 
 async def _checkpoint(chatter: LifeChatter, response: Any, continuity: str):
+    """Seed a former v1 snapshot to verify the restored reader chain."""
     manifest = build_group_manifest(response.payloads)
-    assert len(manifest.groups) == 1
-    released = manifest.groups[0]
-    register_live_context(
-        LiveContextWindow(
-            runtime_key=CHATTER_RUNTIME_KEY,
-            payloads=response.payloads,
-            archive_namespace=ARCHIVE_NAMESPACE,
-            local_archive_subdir="context_archive",
-            workspace_path=chatter.plugin.config.settings.workspace_path,
-        )
+    released, = manifest.groups
+    await archive_context_groups(
+        [released],
+        service=chatter._get_life_service(),
+        workspace_path=chatter.plugin.config.settings.workspace_path,
     )
-    action = LifeAuthorSelfContinuityCheckpointAction.__new__(
-        LifeAuthorSelfContinuityCheckpointAction
-    )
-    action.plugin = chatter.plugin
-    action._action_origin_extra = lambda: {"consciousness_instance_id": _ACTOR_ID}
-    original = response.payloads
-    ok, detail = await action.execute(
-        thought="SCRIPTED engineering choice to archive this closed group.",
-        continuity_text=continuity,
-        source_manifest_sha256=manifest.source_manifest_sha256,
-        expected_revision=manifest.current_checkpoint_revision,
-        release_through_group_ref=released.group_ref,
-        retain_exact_group_refs=[],
-    )
-    assert ok, detail
-    assert response.payloads is original
-    assert get_pending_subject_checkpoint(_ACTOR_ID) is not None
-    result = await chatter._maybe_compact_runtime_context(response)
-    assert result is not None and result.triggered
-    assert result.revision == manifest.current_checkpoint_revision + 1
-    assert get_pending_subject_checkpoint(_ACTOR_ID) is None
+    candidate = [
+        response.payloads[-1],
+        LLMPayload(ROLE.ASSISTANT, Text(_envelope(
+            text=continuity,
+            actor=_ACTOR_ID,
+            revision=manifest.current_checkpoint_revision + 1,
+            source_manifest_sha256=manifest.source_manifest_sha256,
+            group_refs=(released.group_ref,),
+            namespace=ARCHIVE_NAMESPACE,
+        ))),
+    ]
+    await chatter._save_rolling_context_snapshot(SimpleNamespace(payloads=candidate))
+    response.payloads = candidate
     return released
 
 
@@ -351,7 +333,6 @@ async def test_same_chain_raw_memory_two_checkpoints_and_fresh_recall(
         service._pending_events.clear()
         service._event_history.clear()
         LifeChatter.reset_global_runtime()
-        reset_pending_subject_checkpoint(_ACTOR_ID)
         reopened_events = await open_life_event_store(runtime, initialize_schema=False)
         reopened_subjects = await open_subject_document_store(
             runtime, initialize_schema=False

@@ -127,7 +127,7 @@ def _harness(tmp_path, monkeypatch, backend, *, selected=True, memory_mode="succ
         "_renew_storage_authority_loop",
         "_heartbeat_loop",
         "_subject_projection_loop",
-        "_initiative_reencounter_loop",
+        "_outreach_delivery_loop",
     ):
         monkeypatch.setattr(service, method, lambda label=method: idle_worker(label))
 

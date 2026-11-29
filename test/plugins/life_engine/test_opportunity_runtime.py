@@ -46,17 +46,17 @@ _NOW = "2026-09-05T00:00:00+00:00"
 
 
 def _catalog(tmp_path: Path) -> CapabilityCatalog:
-    package = tmp_path / "learning"
+    package = tmp_path / "memory_review"
     package.mkdir()
     manifest = {
         "schema_version": 1,
-        "capability_id": "life.learning",
+        "capability_id": "life.memory_review",
         "package_version": "1.0.0",
         "removability": "subject_removable",
-        "provider_kind": "learning",
+        "provider_kind": "memory_review",
         "manual": "CAPABILITY.md",
         "default_skill": "DEFAULT_SKILL.md",
-        "operations": ["nucleus_learn"],
+        "operations": ["nucleus_memory_continuity_review"],
         "dependencies": ["life.timeline"],
     }
     (package / "manifest.json").write_text(
@@ -82,13 +82,13 @@ def _caller(
         source_occurrence_id="source:1",
         decision_occurrence_id=decision,
         occurred_at=_NOW,
-        caller_tool={"tool_names": {"nucleus_learn"}},
+        caller_tool={"tool_names": {"nucleus_memory_continuity_review"}},
     )
 
 
 def _workflow_arguments() -> dict[str, Any]:
     return {
-        "workflow_id": "workflow:learning",
+        "workflow_id": "workflow:memory_review",
         "workflow_revision": 1,
         "workflow_sha256": _SHA_B,
     }
@@ -197,26 +197,48 @@ class _Scheduler:
         return ()
 
     async def materialize_due(
-        self, *, limit: int = 100
+        self,
+        *,
+        limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityOccurrence, ...]:
         self.materialize_calls += 1
-        return (self.occurrence,) if self.occurrence is not None else ()
+        return (self.occurrence,) if self._has_scoped_occurrence(provider_ids) else ()
 
     async def pending_publications(
-        self, *, limit: int = 100
+        self,
+        *,
+        limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityPublication, ...]:
         publication = self.publication
-        if publication is None or publication.status != PublicationStatus.PENDING:
+        if (
+            not self._has_scoped_occurrence(provider_ids)
+            or publication is None
+            or publication.status != PublicationStatus.PENDING
+        ):
             return ()
         return (publication,)
 
     async def awaiting_delivery(
-        self, *, limit: int = 100
+        self,
+        *,
+        limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityPublication, ...]:
         publication = self.publication
-        if publication is None or publication.status != PublicationStatus.PUBLISHED:
+        if (
+            not self._has_scoped_occurrence(provider_ids)
+            or publication is None
+            or publication.status != PublicationStatus.PUBLISHED
+        ):
             return ()
         return (publication,)
+
+    def _has_scoped_occurrence(self, provider_ids: tuple[str, ...] | None) -> bool:
+        return self.occurrence is not None and (
+            provider_ids is None or self.occurrence.provider_id in provider_ids
+        )
 
     async def scheduler_health_snapshot(self) -> dict[str, Any]:
         publication = self.publication
@@ -270,6 +292,7 @@ class _Delivery:
     def __init__(self) -> None:
         self.close_calls = 0
         self.publications: dict[str, OpportunityPublication] = {}
+        self.providers: dict[str, str] = {}
         self.receipts: list[Any] = []
 
     async def get_publication(
@@ -287,7 +310,10 @@ class _Delivery:
         return ()
 
     async def awaiting_delivery(
-        self, *, limit: int = 100
+        self,
+        *,
+        limit: int = 100,
+        provider_ids: tuple[str, ...] | None = None,
     ) -> tuple[OpportunityPublication, ...]:
         seen = {
             item.life_event_occurrence_id
@@ -299,6 +325,10 @@ class _Delivery:
             for item in self.publications.values()
             if item.status == PublicationStatus.PUBLISHED
             and item.life_event_occurrence_id not in seen
+            and (
+                provider_ids is None
+                or self.providers[item.occurrence_id] in provider_ids
+            )
         ]
         return tuple(pending[:limit])
 
@@ -366,7 +396,7 @@ class _Harness:
         self.registry = CapabilityRuntimeRegistry(
             catalog,
             dispatch=dispatch,
-            factories={"life.learning": lambda _descriptor: self.executor},
+            factories={"life.memory_review": lambda _descriptor: self.executor},
         )
         self.runtime = OpportunityRuntime(
             OpportunityStores(
@@ -387,14 +417,14 @@ class _Harness:
 
 
 def _enabled_provider(catalog: CapabilityCatalog) -> ProviderBinding:
-    descriptor = catalog.require("life.learning")
+    descriptor = catalog.require("life.memory_review")
     return ProviderBinding(
         provider_id=descriptor.capability_id,
         status=ProviderStatus.ENABLED,
         revision=1,
         descriptor_version=descriptor.package_version,
         descriptor_sha256=descriptor.package_sha256,
-        workflow_id="workflow:learning",
+        workflow_id="workflow:memory_review",
         workflow_revision=1,
         workflow_sha256=_SHA_B,
         last_occurrence_id="decision:install",
@@ -406,18 +436,18 @@ def _enabled_provider(catalog: CapabilityCatalog) -> ProviderBinding:
 def _due_state(
     catalog: CapabilityCatalog,
 ) -> tuple[OpportunityRegistration, OpportunityOccurrence, OpportunityPublication]:
-    descriptor = catalog.require("life.learning")
+    descriptor = catalog.require("life.memory_review")
     registration = OpportunityRegistration(
-        opportunity_id="opportunity:learning:1",
+        opportunity_id="opportunity:memory_review:1",
         provider_id=descriptor.capability_id,
         origin=OpportunityOrigin.SUBJECT,
         status=OpportunityStatus.OPEN,
         revision=1,
-        referent_kind="learning.review",
+        referent_kind="memory.review",
         referent_id="referent:1",
         referent_revision=1,
         referent_sha256=_SHA_A,
-        workflow_id="workflow:learning",
+        workflow_id="workflow:memory_review",
         workflow_revision=1,
         workflow_sha256=_SHA_B,
         schedule=OpportunitySchedule.AT,
@@ -485,13 +515,13 @@ async def test_restore_discovers_package_without_adopting_template(
 
     await harness.runtime.restore()
 
-    state = await harness.registry.state("life.learning")
+    state = await harness.registry.state("life.memory_review")
     assert state.installed is False
     assert state.enabled is False
     assert harness.authority.workflow_commands == []
     assert harness.executor.calls == []
     assert (
-        OpportunityRuntime.describe(catalog.require("life.learning"))[
+        OpportunityRuntime.describe(catalog.require("life.memory_review"))[
             "default_skill_adopted"
         ]
         is False
@@ -508,7 +538,7 @@ async def test_install_requires_explicit_workflow_and_never_uses_template(
     with pytest.raises(ValueError, match="ExplicitWorkflowReferenceRequired"):
         await harness.runtime.manage(
             "capability.install",
-            "life.learning",
+            "life.memory_review",
             0,
             {},
             "I choose my workflow",
@@ -519,7 +549,7 @@ async def test_install_requires_explicit_workflow_and_never_uses_template(
 
     result = await harness.runtime.manage(
         "capability.install",
-        "life.learning",
+        "life.memory_review",
         0,
         _workflow_arguments(),
         "I choose my workflow",
@@ -529,7 +559,7 @@ async def test_install_requires_explicit_workflow_and_never_uses_template(
     assert result["authority_committed"] is True
     assert result["runtime_applied"] is True
     assert harness.authority.workflow_commands == []
-    assert (await harness.registry.state("life.learning")).enabled is True
+    assert (await harness.registry.state("life.memory_review")).enabled is True
 
 
 @pytest.mark.asyncio
@@ -538,16 +568,16 @@ async def test_subject_workflow_rewrite_does_not_change_binding_until_explicit_b
 ) -> None:
     catalog = _catalog(tmp_path)
     authority = _Authority()
-    authority.providers["life.learning"] = _enabled_provider(catalog)
+    authority.providers["life.memory_review"] = _enabled_provider(catalog)
     harness = _Harness(catalog, authority=authority)
-    exact_text = "# My revised learning workflow\n\nPause when evidence is weak.\n"
+    exact_text = "# My revised memory review workflow\n\nPause when evidence is weak.\n"
     exact_sha256 = hashlib.sha256(exact_text.encode("utf-8")).hexdigest()
 
     written = await harness.runtime.manage(
         "workflow.replace",
-        "workflow:learning:revised",
+        "workflow:memory_review:revised",
         0,
-        {"capability_id": "life.learning", "content": exact_text},
+        {"capability_id": "life.memory_review", "content": exact_text},
         "I am revising this workflow before choosing whether to use it",
         _caller(decision="decision:rewrite"),
     )
@@ -556,29 +586,32 @@ async def test_subject_workflow_rewrite_does_not_change_binding_until_explicit_b
     assert written["binding_changed"] is False
     assert written["workflow"]["content_sha256"] == exact_sha256
     assert "content_bytes" not in written["workflow"]
-    assert authority.providers["life.learning"].workflow_id == "workflow:learning"
-    assert authority.providers["life.learning"].workflow_revision == 1
-    assert authority.providers["life.learning"].workflow_sha256 == _SHA_B
+    assert (
+        authority.providers["life.memory_review"].workflow_id
+        == "workflow:memory_review"
+    )
+    assert authority.providers["life.memory_review"].workflow_revision == 1
+    assert authority.providers["life.memory_review"].workflow_sha256 == _SHA_B
 
     bound = await harness.runtime.manage(
         "capability.bind_workflow",
-        "life.learning",
+        "life.memory_review",
         1,
         {
-            "workflow_id": "workflow:learning:revised",
+            "workflow_id": "workflow:memory_review:revised",
             "workflow_revision": 1,
             "workflow_sha256": exact_sha256,
         },
-        "I choose this exact revision for future learning calls",
+        "I choose this exact revision for future memory reviews",
         _caller(decision="decision:bind"),
     )
 
     assert bound["authority_committed"] is True
     assert bound["runtime_applied"] is True
-    binding = authority.providers["life.learning"]
+    binding = authority.providers["life.memory_review"]
     assert binding.revision == 2
     assert binding.status == ProviderStatus.ENABLED
-    assert binding.workflow_id == "workflow:learning:revised"
+    assert binding.workflow_id == "workflow:memory_review:revised"
     assert binding.workflow_revision == 1
     assert binding.workflow_sha256 == exact_sha256
 
@@ -592,10 +625,10 @@ async def test_workflow_optional_hash_is_verified_when_subject_supplies_it(
     with pytest.raises(ValueError, match="does not match workflow bytes"):
         await harness.runtime.manage(
             "workflow.replace",
-            "workflow:learning:revised",
+            "workflow:memory_review:revised",
             0,
             {
-                "capability_id": "life.learning",
+                "capability_id": "life.memory_review",
                 "content": "# exact subject text\n",
                 "content_sha256": "f" * 64,
             },
@@ -641,9 +674,8 @@ async def test_operation_schema_query_reconstructs_exact_bounded_artifact(
     while True:
         result = await harness.runtime.query(
             resource="operation_schema",
-            record_id="life.learning",
-            operation="nucleus_learn",
-            action="list_insights",
+            record_id="life.memory_review",
+            operation="nucleus_memory_continuity_review",
             offset_bytes=offset,
             max_bytes=4096,
             actor_consciousness_instance_id="consciousness:chat",
@@ -651,9 +683,8 @@ async def test_operation_schema_query_reconstructs_exact_bounded_artifact(
         assert result["origin"] == "engineering_operation_schema"
         assert result["encoding"] == "canonical_json_utf8"
         assert result["grants_permission"] is False
-        assert result["capability_id"] == "life.learning"
-        assert result["operation"] == "nucleus_learn"
-        assert result["action"] == "list_insights"
+        assert result["capability_id"] == "life.memory_review"
+        assert result["operation"] == "nucleus_memory_continuity_review"
         assert len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= 4096
         if expected_total:
             assert result["total_bytes"] == expected_total
@@ -670,8 +701,8 @@ async def test_operation_schema_query_reconstructs_exact_bounded_artifact(
     assert len(exact_bytes) == expected_total
     assert hashlib.sha256(exact_bytes).hexdigest() == expected_sha256
     disclosed = json.loads(exact_bytes)
-    assert disclosed["capability_id"] == "life.learning"
-    assert disclosed["action"] == "list_insights"
+    assert disclosed["capability_id"] == "life.memory_review"
+    assert disclosed["operation"] == "nucleus_memory_continuity_review"
     assert disclosed["grants_permission"] is False
     assert disclosed["identity_bound_by_runtime"] is True
     assert disclosed["arguments_schema"]["additionalProperties"] is False
@@ -689,7 +720,7 @@ async def test_operation_schema_query_rejects_cross_package_operation(
     with pytest.raises(PermissionError, match="OperationNotDeclared"):
         await harness.runtime.query(
             resource="operation_schema",
-            record_id="life.learning",
+            record_id="life.memory_review",
             operation="nucleus_read_file",
             max_bytes=4096,
             actor_consciousness_instance_id="consciousness:chat",
@@ -707,7 +738,7 @@ async def test_pause_uninstall_and_restart_do_not_resurrect_capability(
     first = _Harness(catalog, authority=authority)
     await first.runtime.manage(
         "capability.install",
-        "life.learning",
+        "life.memory_review",
         0,
         _workflow_arguments(),
         "install",
@@ -715,28 +746,28 @@ async def test_pause_uninstall_and_restart_do_not_resurrect_capability(
     )
     await first.runtime.manage(
         "capability.pause",
-        "life.learning",
+        "life.memory_review",
         1,
         {},
         "pause",
         _caller(decision="decision:pause"),
     )
-    assert (await first.registry.state("life.learning")).enabled is False
+    assert (await first.registry.state("life.memory_review")).enabled is False
 
     await first.runtime.manage(
         "capability.uninstall",
-        "life.learning",
+        "life.memory_review",
         2,
         {},
         "remove from my runtime",
         _caller(decision="decision:uninstall"),
     )
-    assert (await first.registry.state("life.learning")).installed is False
+    assert (await first.registry.state("life.memory_review")).installed is False
 
     after_restart = _Harness(catalog, authority=authority)
     await after_restart.runtime.restore()
 
-    restored = await after_restart.registry.state("life.learning")
+    restored = await after_restart.registry.state("life.memory_review")
     assert restored.installed is False
     assert restored.enabled is False
     assert after_restart.authority.workflow_commands == []
@@ -749,20 +780,20 @@ async def test_foreign_or_inactive_instance_cannot_pause_subject_authority(
 ) -> None:
     catalog = _catalog(tmp_path)
     authority = _Authority()
-    authority.providers["life.learning"] = _enabled_provider(catalog)
+    authority.providers["life.memory_review"] = _enabled_provider(catalog)
     harness = _Harness(catalog, authority=authority)
 
     with pytest.raises(PermissionError, match="foreign consciousness"):
         await harness.runtime.manage(
             "capability.pause",
-            "life.learning",
+            "life.memory_review",
             1,
             {},
             "foreign pause",
             _caller(actor="consciousness:foreign", decision="decision:foreign"),
         )
 
-    assert authority.providers["life.learning"].status == ProviderStatus.ENABLED
+    assert authority.providers["life.memory_review"].status == ProviderStatus.ENABLED
     assert authority.provider_commands == []
 
 
@@ -772,24 +803,26 @@ async def test_package_hash_drift_pauses_local_executor_and_fails_closed(
 ) -> None:
     catalog = _catalog(tmp_path)
     authority = _Authority()
-    authority.providers["life.learning"] = replace(
+    authority.providers["life.memory_review"] = replace(
         _enabled_provider(catalog), descriptor_sha256="f" * 64
     )
     harness = _Harness(catalog, authority=authority)
-    await harness.registry.install("life.learning")
-    await harness.registry.enable("life.learning")
+    await harness.registry.install("life.memory_review")
+    await harness.registry.enable("life.memory_review")
 
     await harness.runtime.restore()
 
-    assert (await harness.registry.state("life.learning")).enabled is False
+    assert (await harness.registry.state("life.memory_review")).enabled is False
     assert harness.lifecycle_calls[-1] == (
-        "life.learning",
+        "life.memory_review",
         ProviderStatus.PAUSED,
     )
     health = await harness.runtime.health()
-    assert health["runtime_errors"] == {"life.learning": "RuntimeError"}
+    assert health["runtime_errors"] == {"life.memory_review": "RuntimeError"}
     with pytest.raises(RuntimeError, match="PackageChanged"):
-        await harness.runtime.call("life.learning", "nucleus_learn", {}, _caller())
+        await harness.runtime.call(
+            "life.memory_review", "nucleus_memory_continuity_review", {}, _caller()
+        )
     assert harness.executor.calls == []
 
 
@@ -800,7 +833,7 @@ async def test_publish_success_ack_failure_replays_exact_same_life_event(
     catalog = _catalog(tmp_path)
     registration, occurrence, publication = _due_state(catalog)
     authority = _Authority()
-    authority.providers["life.learning"] = _enabled_provider(catalog)
+    authority.providers["life.memory_review"] = _enabled_provider(catalog)
     authority.opportunities[registration.opportunity_id] = registration
     scheduler = _Scheduler(occurrence, publication)
     scheduler.mark_failures = 1
@@ -836,15 +869,15 @@ async def test_due_occurrence_only_publishes_and_wakes_never_executes_skill(
     catalog = _catalog(tmp_path)
     registration, occurrence, publication = _due_state(catalog)
     authority = _Authority()
-    authority.providers["life.learning"] = _enabled_provider(catalog)
+    authority.providers["life.memory_review"] = _enabled_provider(catalog)
     authority.opportunities[registration.opportunity_id] = registration
     harness = _Harness(
         catalog,
         authority=authority,
         scheduler=_Scheduler(occurrence, publication),
     )
-    await harness.registry.install("life.learning")
-    await harness.registry.enable("life.learning")
+    await harness.registry.install("life.memory_review")
+    await harness.registry.enable("life.memory_review")
 
     assert await harness.runtime.pump() == 1
 
@@ -862,9 +895,9 @@ async def test_published_unseen_occurrence_wakes_after_runtime_restart(
     tmp_path: Path,
 ) -> None:
     catalog = _catalog(tmp_path)
-    registration, _occurrence, publication = _due_state(catalog)
+    registration, occurrence, publication = _due_state(catalog)
     authority = _Authority()
-    authority.providers["life.learning"] = _enabled_provider(catalog)
+    authority.providers["life.memory_review"] = _enabled_provider(catalog)
     authority.opportunities[registration.opportunity_id] = registration
     published = replace(
         publication,
@@ -873,8 +906,20 @@ async def test_published_unseen_occurrence_wakes_after_runtime_restart(
         life_event_sha256=_SHA_A,
     )
     delivery = _Delivery()
-    delivery.publications[published.life_event_occurrence_id] = published
+    retired = replace(
+        published,
+        occurrence_id="occurrence:retired",
+        life_event_occurrence_id="life-event:opportunity:retired",
+    )
+    delivery.publications[retired.life_event_occurrence_id] = retired
+    delivery.providers[retired.occurrence_id] = "life.learning"
     harness = _Harness(catalog, authority=authority, delivery=delivery)
+
+    assert await harness.runtime.pump() == 0
+    assert harness.wake_calls == 0
+
+    delivery.publications[published.life_event_occurrence_id] = published
+    delivery.providers[published.occurrence_id] = occurrence.provider_id
 
     assert await harness.runtime.pump() == 0
 
@@ -892,7 +937,7 @@ async def test_pump_cancellation_propagates_and_keeps_publication_pending(
     catalog = _catalog(tmp_path)
     registration, occurrence, publication = _due_state(catalog)
     authority = _Authority()
-    authority.providers["life.learning"] = _enabled_provider(catalog)
+    authority.providers["life.memory_review"] = _enabled_provider(catalog)
     authority.opportunities[registration.opportunity_id] = registration
     scheduler = _Scheduler(occurrence, publication)
 
@@ -919,13 +964,13 @@ async def test_pump_cancellation_propagates_and_keeps_publication_pending(
 async def test_call_cannot_cross_manifest_operation_boundary(tmp_path: Path) -> None:
     catalog = _catalog(tmp_path)
     authority = _Authority()
-    authority.providers["life.learning"] = _enabled_provider(catalog)
+    authority.providers["life.memory_review"] = _enabled_provider(catalog)
     harness = _Harness(catalog, authority=authority)
     await harness.runtime.restore()
 
     with pytest.raises(CapabilityOperationDenied):
         await harness.runtime.call(
-            "life.learning",
+            "life.memory_review",
             "nucleus_write_file",
             {"skill_text": "please expand my permissions"},
             _caller(),
@@ -949,18 +994,18 @@ async def test_close_is_idempotent_and_never_closes_injected_stores(
         scheduler=scheduler,
         delivery=delivery,
     )
-    await harness.registry.install("life.learning")
-    await harness.registry.enable("life.learning")
+    await harness.registry.install("life.memory_review")
+    await harness.registry.enable("life.memory_review")
 
     await harness.runtime.close()
     await harness.runtime.close()
 
-    assert (await harness.registry.state("life.learning")).installed is False
+    assert (await harness.registry.state("life.memory_review")).installed is False
     assert harness.executor.close_calls == 0
     assert authority.close_calls == 0
     assert scheduler.close_calls == 0
     assert delivery.close_calls == 0
-    assert harness.lifecycle_calls == [("life.learning", ProviderStatus.PAUSED)]
+    assert harness.lifecycle_calls == [("life.memory_review", ProviderStatus.PAUSED)]
 
 
 @pytest.mark.asyncio
@@ -972,13 +1017,13 @@ async def test_manual_and_default_skill_query_remain_separate_package_artifacts(
 
     manual = await harness.runtime.query(
         resource="manual",
-        record_id="life.learning",
+        record_id="life.memory_review",
         max_bytes=2048,
         actor_consciousness_instance_id="consciousness:chat",
     )
     workflow = await harness.runtime.query(
         resource="default_skill",
-        record_id="life.learning",
+        record_id="life.memory_review",
         max_bytes=2048,
         actor_consciousness_instance_id="consciousness:chat",
     )
@@ -1001,7 +1046,7 @@ async def test_exact_seen_receipt_records_content_free_delivery_fact(
     catalog = _catalog(tmp_path)
     registration, occurrence, publication = _due_state(catalog)
     authority = _Authority()
-    authority.providers["life.learning"] = _enabled_provider(catalog)
+    authority.providers["life.memory_review"] = _enabled_provider(catalog)
     authority.opportunities[registration.opportunity_id] = registration
     delivery = _Delivery()
     harness = _Harness(
@@ -1015,6 +1060,7 @@ async def test_exact_seen_receipt_records_content_free_delivery_fact(
     assert harness.scheduler is not None
     assert harness.scheduler.publication is not None
     delivery.publications[event.occurrence_id] = harness.scheduler.publication
+    delivery.providers[occurrence.occurrence_id] = occurrence.provider_id
     expected_text = f"<recent-life>\n{event.content}\n</recent-life>"
 
     committed = await harness.runtime.record_seen(

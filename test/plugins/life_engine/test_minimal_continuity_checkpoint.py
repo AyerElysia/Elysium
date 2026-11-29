@@ -17,19 +17,15 @@ import plugins.life_engine.core.chatter as chatter_module
 from plugins.life_engine.core.chatter import LifeChatter
 from plugins.life_engine.core.context_stewardship import (
     ARCHIVE_NAMESPACE,
-    CHATTER_RUNTIME_KEY,
-    LifeAuthorSelfContinuityCheckpointAction,
     LifeReadContextGroupTool,
-    LiveContextWindow,
-    ContextStewardshipError,
-    apply_pending_subject_checkpoint,
+    archive_context_groups,
     build_group_manifest,
     current_checkpoint_data,
-    get_pending_subject_checkpoint,
-    register_live_context,
 )
 from src.kernel.llm import ROLE, LLMPayload, Text
 from src.kernel.storage import canonical_json_sha256
+
+from .test_model_checkpoint_boundary import _envelope
 
 
 @pytest.fixture(autouse=True)
@@ -65,33 +61,34 @@ def _response() -> SimpleNamespace:
 
 async def _author(chatter: LifeChatter, response: SimpleNamespace):
     manifest = build_group_manifest(response.payloads)
-    register_live_context(
-        LiveContextWindow(
-            runtime_key=CHATTER_RUNTIME_KEY,
-            payloads=response.payloads,
-            archive_namespace=ARCHIVE_NAMESPACE,
-            local_archive_subdir="context_archive",
-            workspace_path=chatter.plugin.config.settings.workspace_path,
-        )
+    group = manifest.groups[0]
+    await archive_context_groups(
+        [group],
+        service=chatter._get_life_service(),
+        workspace_path=chatter.plugin.config.settings.workspace_path,
     )
-    action = LifeAuthorSelfContinuityCheckpointAction.__new__(
-        LifeAuthorSelfContinuityCheckpointAction
-    )
-    action.plugin = chatter.plugin
-    action._action_origin_extra = lambda: {"consciousness_instance_id": "chat_global"}
-    continuity = "synthetic subject-authored continuity: 纸鹤的具体细节在原文里。"
-    ok, detail = await action.execute(
-        thought="synthetic subject choice to release the first closed group",
-        continuity_text=continuity,
+    continuity = "synthetic historical continuity: 纸鹤的具体细节在原文里。"
+    pending = response.payloads[-1]
+    return SimpleNamespace(
+        payloads=[
+            pending,
+            LLMPayload(ROLE.ASSISTANT, Text(_envelope(
+                text=continuity,
+                revision=1,
+                source_manifest_sha256=manifest.source_manifest_sha256,
+                group_refs=(group.group_ref,),
+                namespace=ARCHIVE_NAMESPACE,
+            ))),
+        ],
         source_manifest_sha256=manifest.source_manifest_sha256,
-        expected_revision=manifest.current_checkpoint_revision,
-        release_through_group_ref=manifest.groups[0].group_ref,
-        retain_exact_group_refs=[],
-    )
-    assert ok, detail
-    command = get_pending_subject_checkpoint("chat_global")
-    assert command is not None
-    return command, continuity
+        expected_revision=0,
+        release_through_group_ref=group.group_ref,
+    ), continuity
+
+
+async def _save_candidate(chatter, response, prepared):
+    await chatter._save_rolling_context_snapshot(prepared)
+    response.payloads = prepared.payloads
 
 
 async def test_subject_checkpoint_survives_restart_and_exact_paginated_recall(tmp_path):
@@ -101,9 +98,7 @@ async def test_subject_checkpoint_survives_restart_and_exact_paginated_recall(tm
     original = response.payloads
     command, continuity = await _author(chatter, response)
     assert response.payloads is original
-    result = await chatter._maybe_compact_runtime_context(response)
-    assert result.triggered
-    assert get_pending_subject_checkpoint("chat_global") is None
+    await _save_candidate(chatter, response, command)
     LifeChatter.reset_global_runtime()
     restored = await _chatter(tmp_path)._load_rolling_context_snapshot()
     checkpoint = current_checkpoint_data(restored)
@@ -156,9 +151,8 @@ async def test_local_commit_failure_preserves_live_chain_and_blocks_old_overwrit
 
     monkeypatch.setattr(chatter_module, "write_synced_context_file", fail_write)
     with pytest.raises(RuntimeError, match="RollingContextSnapshotSaveFailed"):
-        await chatter._maybe_compact_runtime_context(response)
+        await _save_candidate(chatter, response, command)
     assert response.payloads is original
-    assert get_pending_subject_checkpoint("chat_global") == command
     committed_bytes = chatter._rolling_context_snapshot_path().read_bytes()
     with pytest.raises(RuntimeError, match="RollingContextRecoveryRequired"):
         await chatter._save_rolling_context_snapshot(response)
@@ -172,7 +166,6 @@ async def test_local_commit_failure_preserves_live_chain_and_blocks_old_overwrit
     else:
         assert checkpoint is None
         assert "青色纸鹤" in str(restored)
-    assert get_pending_subject_checkpoint("chat_global") is None
 
 
 class _RuntimeStore:
@@ -219,29 +212,27 @@ async def _selected_setup(tmp_path):
 
 
 async def test_selected_lost_ack_is_verified_before_install(tmp_path):
-    store, service, chatter, response, _, continuity = await _selected_setup(tmp_path)
+    store, service, chatter, response, command, continuity = await _selected_setup(tmp_path)
     store.failure = "after"
-    result = await chatter._maybe_compact_runtime_context(response)
-    assert result.triggered
+    await _save_candidate(chatter, response, command)
     assert not LifeChatter._GLOBAL_ROLLING_CONTEXT_RECOVERY_REQUIRED
-    assert get_pending_subject_checkpoint("chat_global") is None
     LifeChatter.reset_global_runtime()
     restored = await _chatter(tmp_path, service)._load_rolling_context_snapshot(service)
     assert current_checkpoint_data(restored)["continuity_text"] == continuity
     assert not (tmp_path / "runtime").exists()
 
 
-async def test_selected_rejected_write_keeps_pending_for_retry(tmp_path):
+async def test_selected_rejected_write_keeps_previous_window_for_retry(tmp_path):
     store, _, chatter, response, command, _ = await _selected_setup(tmp_path)
     original = response.payloads
     store.failure = "before"
     with pytest.raises(RuntimeError, match="RollingContextSnapshotSaveFailed"):
-        await chatter._maybe_compact_runtime_context(response)
+        await _save_candidate(chatter, response, command)
     assert response.payloads is original
-    assert get_pending_subject_checkpoint("chat_global") == command
     assert not LifeChatter._GLOBAL_ROLLING_CONTEXT_RECOVERY_REQUIRED
     store.failure = ""
-    assert (await chatter._maybe_compact_runtime_context(response)).triggered
+    await _save_candidate(chatter, response, command)
+    assert response.payloads == command.payloads
 
 
 async def test_selected_unknown_commit_requires_reload_before_any_old_write(tmp_path):
@@ -249,9 +240,8 @@ async def test_selected_unknown_commit_requires_reload_before_any_old_write(tmp_
     original = response.payloads
     store.failure = "unknown"
     with pytest.raises(OSError, match="readback unavailable"):
-        await chatter._maybe_compact_runtime_context(response)
+        await _save_candidate(chatter, response, command)
     assert response.payloads is original
-    assert get_pending_subject_checkpoint("chat_global") == command
     writes = store.writes
     with pytest.raises(RuntimeError, match="RollingContextRecoveryRequired"):
         await chatter._save_rolling_context_snapshot(response)
@@ -270,10 +260,9 @@ async def test_selected_stale_revision_is_not_adopted_to_overwrite_another_head(
     store.records[key] = SimpleNamespace(revision=2, payload=another)
     writes = store.writes
     with pytest.raises(RuntimeError, match="RollingContextSnapshotRevisionConflict"):
-        await chatter._maybe_compact_runtime_context(response)
+        await _save_candidate(chatter, response, command)
     assert store.writes == writes
     assert store.records[key].payload == another
-    assert get_pending_subject_checkpoint("chat_global") == command
 
 
 async def test_selected_lease_rejection_cannot_report_checkpoint_installed(tmp_path):
@@ -286,10 +275,9 @@ async def test_selected_lease_rejection_cannot_report_checkpoint_installed(tmp_p
     original = response.payloads
     writes = store.writes
     with pytest.raises(RuntimeError, match="writer lease conflict"):
-        await chatter._maybe_compact_runtime_context(response)
+        await _save_candidate(chatter, response, command)
     assert response.payloads is original
     assert store.writes == writes
-    assert get_pending_subject_checkpoint("chat_global") == command
 
 
 @pytest.mark.parametrize("damage", ["json", "digest", "part", "archive", "actor"])
@@ -298,7 +286,7 @@ async def test_damaged_snapshot_or_archive_never_becomes_an_empty_chain(tmp_path
     response = _response()
     await chatter._save_rolling_context_snapshot(response)
     command, _ = await _author(chatter, response)
-    await chatter._maybe_compact_runtime_context(response)
+    await _save_candidate(chatter, response, command)
     path = chatter._rolling_context_snapshot_path()
     if damage == "json":
         path.write_text("{", encoding="utf-8")
@@ -334,14 +322,3 @@ async def test_damaged_snapshot_or_archive_never_becomes_an_empty_chain(tmp_path
 
 async def test_genuinely_absent_snapshot_remains_a_new_empty_window(tmp_path):
     assert await _chatter(tmp_path)._load_rolling_context_snapshot() == []
-
-
-async def test_legacy_apply_prepare_failure_does_not_spend_pending_intent(tmp_path):
-    chatter = _chatter(tmp_path)
-    response = _response()
-    command, _ = await _author(chatter, response)
-    different_payloads = _response().payloads
-    different_payloads[0] = LLMPayload(ROLE.USER, [Text("synthetic changed manifest")])
-    with pytest.raises(ContextStewardshipError, match="manifest"):
-        apply_pending_subject_checkpoint("chat_global", different_payloads)
-    assert get_pending_subject_checkpoint("chat_global") == command

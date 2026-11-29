@@ -351,10 +351,7 @@ class NapcatAdapter(BaseAdapter):
     async def send_napcat_api(
         self, action: str, params: dict[str, Any], timeout: float = 30.0
     ) -> dict[str, Any]:
-        """向后兼容的 API 调用方法。
-
-        旧代码（如 life_engine 的 chat_history_tools）可能直接调用此方法。
-        """
+        """向后兼容的 API 调用方法。"""
         return await self._client.call(action, params, timeout=timeout)
 
     @property

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -35,20 +36,28 @@ def test_memory_witness_defaults_to_operator_retirement() -> None:
     assert section.enabled is False
 
 
-def test_chatter_uses_subject_authored_context_stewardship_defaults() -> None:
+def test_chatter_automatic_context_compaction_defaults() -> None:
     chatter = LifeEngineConfig.ChatterSection()
 
     assert chatter.max_rounds_per_chat == 0
     assert chatter.context_stewardship_enabled is True
     assert chatter.context_pressure_ratio == 0.75
-    assert chatter.context_pressure_max_groups == 24
+    assert chatter.context_compaction_keep_recent_tokens == 20_000
+    assert chatter.context_compaction_attempt_timeout_seconds == 120
     assert chatter.self_continuity_checkpoint_max_bytes == 32 * 1024
-    assert chatter.context_emergency_reference_max_bytes == 8 * 1024
 
 
 @pytest.mark.parametrize("limit", [0, 1, 5, 100])
 def test_chatter_round_limit_explicit_values(limit: int) -> None:
     assert LifeEngineConfig.ChatterSection(max_rounds_per_chat=limit).max_rounds_per_chat == limit
+
+
+def test_main_compaction_attempt_timeout_loads_from_toml(tmp_path: Path) -> None:
+    config_path = tmp_path / "compaction.toml"
+    config_path.write_text(
+        "[chatter]\ncontext_compaction_attempt_timeout_seconds = 137\n", encoding="utf-8",
+    )
+    assert LifeEngineConfig.load(config_path).chatter.context_compaction_attempt_timeout_seconds == 137
 
 
 def test_chatter_round_limit_toml_round_trip(tmp_path: Path) -> None:
@@ -65,12 +74,10 @@ def test_chatter_round_limit_toml_round_trip(tmp_path: Path) -> None:
         ("context_pressure_ratio", 0.09),
         ("max_rounds_per_chat", -1),
         ("context_pressure_ratio", 1.0),
-        ("context_pressure_max_groups", 0),
-        ("context_pressure_max_groups", 65),
+        ("context_compaction_keep_recent_tokens", 0),
+        ("context_compaction_attempt_timeout_seconds", 0),
         ("self_continuity_checkpoint_max_bytes", 1023),
         ("self_continuity_checkpoint_max_bytes", 65 * 1024),
-        ("context_emergency_reference_max_bytes", 255),
-        ("context_emergency_reference_max_bytes", 33 * 1024),
     ],
 )
 def test_chatter_context_stewardship_rejects_invalid_bounds(
@@ -81,14 +88,30 @@ def test_chatter_context_stewardship_rejects_invalid_bounds(
         LifeEngineConfig.ChatterSection(**{field: value})
 
 
-def test_retired_compaction_thresholds_no_longer_govern_subject_continuity() -> None:
-    chatter = LifeEngineConfig.ChatterSection(
-        context_compaction_trigger_chars=2_000,
-        context_compaction_target_chars=3_000,
+def test_chatter_toml_loads_and_drops_retired_sub_agent_keys(tmp_path: Path) -> None:
+    config_path = tmp_path / "legacy.toml"
+    legacy = (
+        '[chatter]\n'
+        'enable_sub_agent = true\n'
+        'sub_agent_task_name = "delegation"\n'
+        'sub_agent_allow_mcp = true\n'
+        'sub_agent_default_max_rounds = 12\n'
+        'enable_mcp = false\n'
+        'max_rounds_per_chat = 17\n'
     )
+    config_path.write_text(legacy, encoding="utf-8")
 
-    assert chatter.context_compaction_target_chars == 3_000
-    assert chatter.context_stewardship_enabled is True
+    loaded = LifeEngineConfig.load(config_path)
+    assert config_path.read_text(encoding="utf-8") == legacy
+    assert loaded.chatter.enable_mcp is False
+    assert loaded.chatter.max_rounds_per_chat == 17
+    assert LifeEngineConfig.load(config_path, auto_update=True) == loaded
+
+    migrated = tomllib.loads(config_path.read_text(encoding="utf-8"))["chatter"]
+    assert migrated == loaded.chatter.model_dump()
+
+    with pytest.raises(ValueError, match="enable_mcpp"):
+        LifeEngineConfig.ChatterSection(enable_mcpp=False)
 
 
 @pytest.mark.parametrize(
@@ -189,6 +212,47 @@ recent_chat_messages = 7
     assert loaded.opportunity.poll_interval_seconds == 5.0
     assert "poll_interval_seconds" not in loaded.learning.model_dump()
     assert LifeEngineConfig.load(config_path).model_dump() == loaded.model_dump()
+
+
+def test_config_toml_loads_and_drops_retired_tool_sections(tmp_path: Path) -> None:
+    config_path = tmp_path / "retired-tools.toml"
+    legacy = (
+        "[narrative]\n"
+        "enabled = true\ninject_to_heartbeat = true\n"
+        "min_interval_hours = 22.0\nmin_moments = 4\n"
+        "invite_cooldown_hours = 8.0\nmax_moments_shown = 13\n"
+        "[media_observer]\nenabled = true\ntask_name = 'vision'\n"
+        "fallback_task_name = 'agent'\nmax_image_bytes = 4096\n"
+        "[screen]\nenabled = true\nsave_latest = true\n"
+        "[multimodal]\nenabled = true\nnative_image = false\n"
+        "[learning]\nllm_timeout_seconds = 777.0\n"
+        "[opportunity]\nenabled = true\n"
+        "session_mail_enabled = true\nplans_enabled = true\n"
+    )
+    config_path.write_text(legacy, encoding="utf-8")
+
+    loaded = LifeEngineConfig.load(config_path)
+    assert config_path.read_text(encoding="utf-8") == legacy
+    assert "narrative" not in loaded.model_dump()
+    assert "media_observer" not in loaded.model_dump()
+    assert "screen" not in loaded.model_dump()
+    assert loaded.multimodal.enabled is True
+    assert loaded.multimodal.native_image is False
+    assert loaded.learning.llm_timeout_seconds == 777.0
+    assert loaded.opportunity.plans_enabled is True
+    assert LifeEngineConfig.load(config_path, auto_update=True) == loaded
+
+    migrated = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert "narrative" not in migrated
+    assert "media_observer" not in migrated
+    assert "screen" not in migrated
+    migrated_bytes = config_path.read_bytes()
+    assert LifeEngineConfig.load(config_path, auto_update=True) == loaded
+    assert config_path.read_bytes() == migrated_bytes
+
+    config_path.write_text(legacy + "[narrativ]\nenabled = true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="narrativ"):
+        LifeEngineConfig.load(config_path)
 
 
 def test_opportunity_config_round_trip_preserves_distinct_learning_values(

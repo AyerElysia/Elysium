@@ -41,7 +41,7 @@ from src.core.models.message import Message, MessageType
 from src.kernel.concurrency import get_task_manager
 from src.kernel.llm import ROLE, LLMPayload, Text, ToolRegistry, ToolResult
 from src.kernel.llm.context_delivery import EffectiveContextReceipt
-from src.kernel.llm.exceptions import LLMContextError
+from src.kernel.llm.exceptions import LLMContextError, LLMError
 
 _STORAGE_RENEWAL_BACKOFF_BASE_SECONDS = 1.0
 _STORAGE_RENEWAL_BACKOFF_MAX_SECONDS = 30.0
@@ -131,12 +131,11 @@ def _transient_error_summary(exc: BaseException) -> str:
     return f"{details[0]}({', '.join(details[1:])})"
 
 if TYPE_CHECKING:
+    from src.core.models.stream import StreamContext
+
     from ..attention_threads import (
-        AttentionThreadCommand,
-        AttentionThreadCommit,
         AttentionThreadPage,
         AttentionThreadPageQuery,
-        InstanceFocus,
     )
     from ..memory.service import LifeMemoryService
 
@@ -145,11 +144,7 @@ from ..autonomy import (
     SelectedAutonomyIntentStore,
     cleanup_autonomy_schedules,
 )
-from ..constants import (
-    HEARTBEAT_IDLE_CRITICAL_THRESHOLD,
-    HEARTBEAT_IDLE_WARNING_THRESHOLD,
-    LIFE_CHATTER_GLOBAL_CURSOR_KEY,
-)
+from ..constants import LIFE_CHATTER_GLOBAL_CURSOR_KEY
 from ..core.chat_history import (
     build_chat_history_text,
     build_global_chat_history_text_from_db,
@@ -177,8 +172,6 @@ from ..initiative.contracts import (
     InitiativeOutreachCommand,
     InitiativeOutreachOutcome,
     InitiativeSurfaceUnavailable,
-    InitiativeSeedCommand,
-    InitiativeSeedCommit,
     InitiativeSeedView,
 )
 from ..memory.prompting import (
@@ -188,11 +181,6 @@ from ..memory.prompting import (
 from ..opportunity import OpportunityBus
 from ..proactive import ProactiveAuthority
 from ..proactive.actor_gate import ProactiveActorDecisionGate
-from ..prompts.sections import (
-    DEFAULT_HEARTBEAT_SECTIONS,
-    SectionContext,
-    render_heartbeat_sections,
-)
 from ..trace.store import LifeTraceRecord
 from .activity_panel import (
     format_decision_panel,
@@ -229,7 +217,6 @@ from .event_builder import (
     EventType,
     LifeEngineEvent,
     LifeEngineState,
-    _format_current_time,
     _format_time_display,
     _now_iso,
     _parse_hhmm,
@@ -282,6 +269,15 @@ from .subconscious_context import (
 )
 from .care_prompt import render_care_emergence_prompt
 from .personal_opportunities import PersonalOpportunityInputChanged
+from .plan_pool import PlanPool, is_plan_event
+from .session_mailbox import (
+    SESSION_MAIL_CHATTER_STREAM_ID,
+    SESSION_MAIL_KIND,
+    SESSION_MAIL_PLATFORM,
+    SessionMailbox,
+    is_session_mail,
+    render_session_mail,
+)
 from .heartbeat_inbox import (
     HeartbeatInbox,
     HeartbeatRawPage,
@@ -299,27 +295,16 @@ from .heartbeat_rolling import (
 )
 from ..core.context_stewardship import (
     DEFAULT_CHECKPOINT_MAX_BYTES,
-    DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES,
-    DEFAULT_PRESSURE_MAX_GROUPS,
-    HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT,
     HEARTBEAT_RUNTIME_KEY,
-    LiveContextWindow,
-    acknowledge_subject_checkpoint,
-    get_pending_subject_checkpoint,
-    prepare_subject_checkpoint,
-    verify_subject_checkpoint_archives,
+    ContextStewardshipError,
     archive_target_for_runtime,
-    consume_subject_context_recovery_marker,
-    ensure_compression_required_appended,
-    has_compression_required_payload,
-    install_subject_context_recovery_hook,
-    is_compression_required_part,
-    is_context_stewardship_tool_name,
-    is_subject_window_overflow_error,
+    install_context_budget_guard,
     isolate_model_checkpoint_output,
-    register_live_context,
-    reset_subject_context_recovery_marker,
-    unregister_live_context,
+    is_subject_window_overflow_error,
+    managed_compaction_prefix_identity,
+    prepare_managed_context_compaction,
+    projected_context_pressure,
+    verify_subject_checkpoint_archives,
 )
 from .world_projection import (
     WORLD_LEGACY_IMPORT_EVENT,
@@ -812,13 +797,16 @@ class LifeEngineService(BaseService):
         super().__init__(plugin)
         self._legacy_config_warning_emitted: bool = False
         self._state = LifeEngineState()
+        self._heartbeat_compaction_retry: tuple[str, float] | None = None
+        self._heartbeat_window_recovery_required = False
+        self._heartbeat_window_recovery_retry_at = 0.0
         self._state_dirty: bool = False
         # record_message 接近 EventBus 硬截止的连续慢计数：单次偶发（远端 MySQL
         # 网络波动）记 INFO，连续 2 次才 WARNING（真实性能问题信号）。
         self._slow_record_message_streak: int = 0
         self._heartbeat_task_id: str | None = None
         self._learning_maintenance_task_id: str | None = None
-        self._initiative_reencounter_task_id: str | None = None
+        self._outreach_delivery_task_id: str | None = None
         self._storage_authority_renew_task_id: str | None = None
         self._memory_index_task_id: str | None = None
         self._memory_witness_task_id: str | None = None
@@ -840,9 +828,6 @@ class LifeEngineService(BaseService):
         self._stop_event: asyncio.Event | None = None
         self._pending_events: list[LifeEngineEvent] = []
         self._event_history: list[LifeEngineEvent] = []
-        from ..inner_dialogue.protocol import InnerDialogueLedger
-
-        self._inner_dialogue_ledger = InnerDialogueLedger()
         self._lock: asyncio.Lock | None = None
         self._heartbeat_run_lock = asyncio.Lock()
         self._proactive_actor_gate = ProactiveActorDecisionGate()
@@ -894,14 +879,12 @@ class LifeEngineService(BaseService):
         self._learning_stores: Any | None = None
         self._learning_event_store: Any | None = None
         self._shared_learning_state: Any | None = None
-        self._learning_capability_ready = False
         self._opportunity_runtime: Any | None = None
         self._personal_opportunities: Any | None = None
         self._opportunity_wake_event = asyncio.Event()
         self._opportunity_task_id: str | None = None
         self._opportunity_health: dict[str, Any] = {"status": "disabled"}
         self._opportunity_cutover_marker: Any | None = None
-        self._learning_scheduler_parameters: dict[str, Any] = {}
         self._proactive_authority: ProactiveAuthority | None = None
         self._local_proactive_runtime: Any | None = None
         self._proactive_delivery_proof_hook: Any | None = None
@@ -1626,7 +1609,6 @@ class LifeEngineService(BaseService):
                 )
             if changed:
                 await self.save_consciousness_registry_async()
-                await self._clear_instance_attention_focus(instance_id)
             return changed
 
     async def terminate_consciousness_instance(
@@ -1655,27 +1637,7 @@ class LifeEngineService(BaseService):
                 )
             if changed:
                 await self.save_consciousness_registry_async()
-                await self._clear_instance_attention_focus(instance_id)
             return changed
-
-    async def _clear_instance_attention_focus(self, instance_id: str) -> None:
-        """Release ephemeral focus without mutating subject thread authority."""
-
-        proactive = getattr(self, "_proactive_authority", None)
-        if proactive is None:
-            return
-        try:
-            focus = await proactive.get_attention_focus(instance_id)
-            if focus is not None:
-                await proactive.clear_attention_focus(
-                    instance_id,
-                    expected_revision=focus.revision,
-                )
-        except Exception as exc:  # noqa: BLE001 - lifecycle cleanup is best effort
-            logger.warning(
-                "清理意识实例临时关注焦点失败: "
-                f"instance_id={instance_id}, error={type(exc).__name__}"
-            )
 
     def _get_lock(self) -> asyncio.Lock:
         """获取懒加载锁。"""
@@ -1705,91 +1667,8 @@ class LifeEngineService(BaseService):
             raise RuntimeError("ProactiveAuthorityNotStarted")
         return authority
 
-    async def decide_initiative_seed(
-        self,
-        command: InitiativeSeedCommand,
-    ) -> InitiativeSeedCommit:
-        """Commit one explicit subject decision without choosing a route."""
-
-        return await self.proactive_authority.decide_initiative(command)
-
-    async def _initiative_life_event_exists(self, event_id: str) -> bool:
-        """Check one immutable occurrence without materializing event content."""
-
-        store = self._get_event_bus().store
-        occurrence_digest = getattr(store, "occurrence_digest", None)
-        if callable(occurrence_digest):
-            return await occurrence_digest(event_id) is not None
-        get_by_event_id = getattr(store, "get_by_event_id", None)
-        if callable(get_by_event_id):
-            return await get_by_event_id(event_id) is not None
-        return False
-
-    @staticmethod
-    def _initiative_reencounter_event_id(seed: InitiativeSeedView) -> str:
-        digest = hashlib.sha256(
-            f"{seed.seed_id}\0{seed.reencounter_revision}".encode()
-        ).hexdigest()
-        return f"initiative_reencounter_{digest}"
-
-    async def _surface_initiative_reencounter(
-        self,
-        seed: InitiativeSeedView,
-    ) -> None:
-        """Durably re-present one subject-authored seed without taking action."""
-
-        if self.opportunity_managed:
-            from ..opportunity.source_bridge import offer_initiative_reencounter
-
-            await offer_initiative_reencounter(
-                self._require_opportunity_runtime(),
-                seed,
-                record_source_publication=(
-                    self.proactive_authority.record_reencounter_delivery
-                ),
-            )
-            return
-
-        if (
-            seed.status != "open"
-            or not seed.reencounter_at
-            or seed.reencounter_revision <= 0
-            or seed.reencounter_delivered_at
-        ):
-            return
-        event_id = self._initiative_reencounter_event_id(seed)
-        if not await self._initiative_life_event_exists(event_id):
-            from ..initiative.projection import project_initiative_seed_content
-
-            content = str(project_initiative_seed_content(seed))
-            event = LifeEngineEvent(
-                event_id=event_id,
-                event_type=EventType.MESSAGE,
-                timestamp=seed.reencounter_at,
-                sequence=self._next_sequence(),
-                source="life_engine",
-                source_detail="主体主动线索的一次性技术投递",
-                content=content,
-                content_type="initiative_reencounter",
-                sender="主体先前的明确决定",
-                occurrence_id=event_id,
-                causation_id=seed.reencounter_event_id or seed.last_event_id,
-                correlation_id=(
-                    f"initiative-seed:{hashlib.sha256(seed.seed_id.encode()).hexdigest()}"
-                ),
-                content_ref=seed.reencounter_event_id or seed.last_event_id,
-                raw_content=content,
-            )
-            await self._queue_pending_event(event)
-        await self.proactive_authority.record_reencounter_delivery(
-            seed_id=seed.seed_id,
-            seed_revision=seed.reencounter_revision,
-            life_event_id=event_id,
-            occurred_at=_now_iso(),
-        )
-
-    async def _initiative_reencounter_loop(self) -> None:
-        """Replay pending initiative deliveries without inferring subject intent."""
+    async def _outreach_delivery_loop(self) -> None:
+        """Resume committed outreach sends and settle their delivery claims."""
 
         while self._stop_event is not None and not self._stop_event.is_set():
             try:
@@ -1798,8 +1677,6 @@ class LifeEngineService(BaseService):
                 pending = await proactive.pending_outreach(limit=1)
                 for item in pending:
                     await self._deliver_pending_initiative_outreach(item.command)
-                for record in self._inner_dialogue_store().pending_wakes()[:1]:
-                    await self._deliver_pending_inner_return(record)
                 expression_pending = await proactive.pending_expression_outreach(
                     limit=1
                 )
@@ -1841,27 +1718,11 @@ class LifeEngineService(BaseService):
                         trigger_message_id=item.trigger_message_id,
                         turn_id=item.turn_id,
                     )
-                due = await proactive.due_reencounters(now=_now_iso())
-                if self.opportunity_managed:
-                    from ..opportunity.source_bridge import next_initiative_scan_batch
-
-                    batch = next_initiative_scan_batch(
-                        due, after_id=getattr(self, "_initiative_offer_scan_after", ""),
-                    )
-                    for seed in batch:
-                        await self._surface_initiative_reencounter(seed)
-                        self._initiative_offer_scan_after = seed.seed_id
-                    due = ()
-                # Technical delivery order is stable ledger order, never a
-                # salience judgment. One event per pass prevents a recovered
-                # backlog from flooding the next heartbeat context.
-                for seed in due[:1]:
-                    await self._surface_initiative_reencounter(seed)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - retry durable projection
                 logger.warning(
-                    "主体主动线索技术投递暂未完成: "
+                    "主体定向投递恢复暂未完成: "
                     f"error_type={type(exc).__name__}"
                 )
             stop_event = self._stop_event
@@ -2102,73 +1963,6 @@ class LifeEngineService(BaseService):
                 return
             deferred.pop(occurrence_id, None)
 
-    async def begin_initiative_outreach(
-        self,
-        command: InitiativeOutreachCommand,
-    ) -> dict[str, Any]:
-        """Commit an explicit audience/surface choice, then wake that surface."""
-
-        if command.direct_delivery is not None:
-            raise ValueError("prepared outreach must use send_initiative_outreach")
-        from ..initiative.reachability import resolve_reachable_surface
-
-        surface = await resolve_reachable_surface(
-            audience_ref=command.audience_ref,
-            surface_ref=command.surface_ref,
-        )
-        receipt = await self.proactive_authority.begin_outreach(command)
-        trigger_message_id = self._initiative_outreach_trigger_message_id(
-            command.occurrence_id
-        )
-        result: dict[str, Any] = {
-            "authority_committed": True,
-            "inbox_committed": False,
-            "expression_wake_enqueued": False,
-            "delivery_pending": True,
-            "expression_pending": True,
-            "message_sent": False,
-            "event_id": receipt.event_id,
-            "occurrence_id": receipt.occurrence_id,
-            "audience_ref": receipt.audience_ref,
-            "surface_ref": receipt.surface_ref,
-            "idempotent_replay": receipt.idempotent_replay,
-        }
-        try:
-            delivery = await self.proactive_authority.record_outreach_delivery(
-                outreach_occurrence_id=command.occurrence_id,
-                stream_id=surface.stream_id,
-                trigger_message_id=trigger_message_id,
-                occurred_at=_now_iso(),
-                platform=surface.platform,
-            )
-            result.update(
-                inbox_committed=True,
-                delivery_event_id=delivery.event_id,
-                delivery_idempotent_replay=delivery.idempotent_replay,
-                expression_pending=not delivery.expression_resolved,
-                delivery_pending=not delivery.expression_resolved,
-            )
-            if delivery.expression_resolved:
-                result["expression_outcome"] = delivery.expression_outcome
-                return result
-            await self._wake_stream_for_initiative(
-                stream_id=surface.stream_id,
-                platform=surface.platform,
-                command=command,
-                trigger_message_id=trigger_message_id,
-                turn_id=delivery.turn_id,
-            )
-            result["expression_wake_enqueued"] = True
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - authority commit is durable
-            result["delivery_error_type"] = type(exc).__name__
-            logger.warning(
-                "主体主动外联已提交，表达层将在后台重放: "
-                f"error_type={type(exc).__name__}"
-            )
-        return result
-
     async def send_initiative_outreach(
         self,
         command: InitiativeOutreachCommand,
@@ -2358,35 +2152,6 @@ class LifeEngineService(BaseService):
             turn_id=delivery.turn_id,
         )
 
-    async def decide_attention_thread(
-        self,
-        command: AttentionThreadCommand,
-    ) -> AttentionThreadCommit:
-        """Submit one explicit subject decision to the canonical authority."""
-
-        commit = await self.proactive_authority.decide_attention(command)
-        if (
-            command.action == "close"
-            and not commit.idempotent_replay
-            and self._learning_scheduler is not None
-        ):
-            try:
-                await self._learning_scheduler.on_attention_thread_closed(
-                    public_statement=command.public_statement,
-                    source_event_ids=[
-                        commit.event_id,
-                        *command.source_occurrence_ids,
-                    ],
-                    actor_consciousness_instance_id=(
-                        command.actor_consciousness_instance_id
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001 - authority already committed
-                logger.warning(
-                    f"持续关注线索已提交，但派生学习未完成: error={type(exc).__name__}"
-                )
-        return commit
-
     async def page_attention_threads(
         self,
         query: AttentionThreadPageQuery,
@@ -2394,14 +2159,6 @@ class LifeEngineService(BaseService):
         """Read a bounded traceable subject-attention projection."""
 
         return await self.proactive_authority.page_attention(query)
-
-    async def set_instance_attention_focus(
-        self,
-        focus: InstanceFocus,
-    ) -> InstanceFocus:
-        """Set technical instance focus without changing a subject thread."""
-
-        return await self.proactive_authority.set_attention_focus(focus)
 
     async def _open_selected_storage_runtime(self) -> None:
         """Open the selected runtime exactly once under service ownership."""
@@ -3059,7 +2816,6 @@ class LifeEngineService(BaseService):
     def _build_learning_runtime(self, **scheduler_kwargs: Any) -> Any:
         """Choose one selected projector or the immutable event-only consumer."""
 
-        self._learning_scheduler_parameters = dict(scheduler_kwargs)
         if self._selectable_storage_enabled and self._learning_stores is None:
             return self._new_event_only_learning_recorder(
                 reason="immutable events only; singleton projector is not owned",
@@ -3104,6 +2860,16 @@ class LifeEngineService(BaseService):
         personal = getattr(self, "_personal_opportunities", None)
         return personal.revisit if personal is not None else None
 
+    @property
+    def _plan_pool(self) -> PlanPool | None:
+        personal = getattr(self, "_personal_opportunities", None)
+        return personal.plans if personal is not None else None
+
+    @property
+    def session_mailbox(self) -> SessionMailbox | None:
+        personal = getattr(self, "_personal_opportunities", None)
+        return personal.mailbox if personal is not None else None
+
     def _care_pool(self) -> Any:
         personal = getattr(self, "_personal_opportunities", None)
         if personal is None:
@@ -3136,6 +2902,7 @@ class LifeEngineService(BaseService):
         return HeartbeatInbox(
             self._get_life_event_store(),
             personal_candidate=personal.heartbeat_current if personal is not None else None,
+            pending_internal=personal.pending_heartbeat_before_cursor if personal is not None else None,
         )
 
     def _request_opportunity_delivery_retry(self, failure_count: int) -> float:
@@ -3146,7 +2913,11 @@ class LifeEngineService(BaseService):
             "delivery_retry_pending": True,
             "delivery_retry_count": failure_count,
         }
-        return min(60.0, 5.0 * 2 ** min(max(0, failure_count - 1), 4))
+        retry_delay = min(60.0, 5.0 * 2 ** min(max(0, failure_count - 1), 4))
+        recovery_at = getattr(self, "_heartbeat_window_recovery_retry_at", 0.0)
+        if recovery_at:
+            retry_delay = max(retry_delay, recovery_at - asyncio.get_running_loop().time())
+        return retry_delay
 
     @property
     def opportunity_managed(self) -> bool:
@@ -3168,72 +2939,6 @@ class LifeEngineService(BaseService):
                 raise RuntimeError("OpportunityCoherentStorageRuntimeRequired")
             return
         self._opportunity_cutover_marker = await read_opportunity_runtime_marker(storage)
-
-    async def _apply_opportunity_capability_state(self, capability_id: str, status: Any) -> None:
-        """Apply a committed optional lifecycle without deleting its history."""
-        if capability_id != "life.learning":
-            return
-        from ..storage.opportunity_contracts import ProviderStatus
-
-        if status != ProviderStatus.ENABLED:
-            self._learning_capability_ready = False
-            scheduler = self._learning_scheduler
-            task_id = self._learning_maintenance_task_id
-            if task_id is not None:
-                get_task_manager().cancel_task(task_id)
-                await self._await_managed_task(task_id, timeout=10.0, strict=True)
-                self._learning_maintenance_task_id = None
-            if scheduler is not None:
-                await scheduler.close()
-            self._learning_scheduler = None
-            return
-        if self._learning_scheduler is not None:
-            if self._learning_capability_ready:
-                return
-            raise RuntimeError("LearningCapabilityCleanupRequired")
-        if self._selectable_storage_enabled and self._learning_stores is None:
-            raise RuntimeError("LearningProjectionOwnerUnavailable")
-        parameters = dict(self._learning_scheduler_parameters)
-        if not parameters:
-            cfg = self._cfg()
-            from ..learning.scheduler import LearningScheduler
-
-            parameters = {
-                name: getattr(cfg.learning, name)
-                for name in inspect.signature(LearningScheduler).parameters
-                if hasattr(cfg.learning, name)
-            }
-            parameters.update({
-                "workspace_path": cfg.settings.workspace_path,
-                "model_task_name": cfg.learning.model_task_name,
-                "llm_timeout_seconds": cfg.learning.llm_timeout_seconds,
-                "memory_service": self._memory_service,
-                "learning_event_store": self._learning_event_store,
-                "current_subject_revision": self._current_learning_subject_revision,
-                "validate_active_consciousness_instance": self._validate_learning_decision_actor,
-                "writer_instance_id": self._storage_writer_instance_id,
-                "read_subject_authority": (
-                    self._subject_document_store.read_subject_authority
-                    if self._subject_document_store is not None else None
-                ),
-            })
-        scheduler = self._build_learning_runtime(**parameters)
-        self._learning_scheduler = scheduler
-        self._learning_capability_ready = False
-        try:
-            await scheduler.initialize()
-        except BaseException as primary:
-            try:
-                await scheduler.close()
-            except Exception as cleanup_error:  # noqa: BLE001 - retain owned resource
-                primary.add_note(
-                    "Learning capability initialization cleanup failed: "
-                    f"{type(cleanup_error).__name__}"
-                )
-            else:
-                self._learning_scheduler = None
-            raise
-        self._learning_capability_ready = True
 
     def _require_opportunity_runtime(self) -> Any:
         if getattr(self, "_opportunity_runtime", None) is None:
@@ -5435,9 +5140,6 @@ class LifeEngineService(BaseService):
                 )
             self._pending_events.extend(queued)
             self._state.pending_event_count = len(self._pending_events)
-            if queued:
-                self._inner_dialogue_store().apply_events(queued)
-                self._sync_inner_dialogue_state()
         if persist:
             await self._save_runtime_context(recoverable_on_shared_conflict=True)
         return queued
@@ -6931,31 +6633,9 @@ class LifeEngineService(BaseService):
 
         del chat_stream, delay_seconds, thought, topic, followup_type, source
         return False, (
-            "LegacyFollowupReadOnly: use InitiativeSeed for future continuity; "
+            "LegacyFollowupReadOnly: use appointments for scheduled work and the plan pool for commitments; "
             "choose an audience and surface explicitly at action time."
         )
-
-    def _inner_dialogue_store(self):
-        ledger = getattr(self, "_inner_dialogue_ledger", None)
-        if ledger is None:
-            from ..inner_dialogue.protocol import InnerDialogueLedger
-
-            ledger = InnerDialogueLedger()
-            self._inner_dialogue_ledger = ledger
-        return ledger
-
-    def _sync_inner_dialogue_state(self) -> None:
-        self._state.inner_dialogue_ledger = self._inner_dialogue_store().to_dict()
-
-    def _restore_inner_dialogue_ledger(self) -> None:
-        from ..inner_dialogue.protocol import InnerDialogueLedger
-
-        ledger = InnerDialogueLedger.from_dict(
-            getattr(self._state, "inner_dialogue_ledger", None) or {}
-        )
-        ledger.apply_events([*self._event_history, *self._pending_events])
-        self._inner_dialogue_ledger = ledger
-        self._sync_inner_dialogue_state()
 
     def _expression_instance_id_for_stream(self, stream_id: str) -> str:
         identity = str(stream_id or "").strip()
@@ -6973,29 +6653,60 @@ class LifeEngineService(BaseService):
     async def _wake_stream_for_personal_opportunity(
         self, event: LifeEvent, *, kind: str, stream_id: str,
     ) -> bool:
-        """Enqueue a system wake on a previously bound physical chat stream."""
+        """Enqueue a system wake on its exact internal or registered chat stream."""
         import time
 
-        from src.core.managers import get_stream_manager
+        from src.core.managers import get_chatter_manager, get_stream_manager
         from src.core.models.message import Message, MessageType
-        from src.core.transport.distribution.stream_loop_manager import get_stream_loop_manager
+        from src.core.models.stream import ChatStream
 
         manager = get_stream_manager()
-        if await manager.get_stream_info(stream_id) is None:
+        mail = kind == SESSION_MAIL_KIND
+        if mail:
+            if (
+                stream_id != SESSION_MAIL_CHATTER_STREAM_ID
+                or not is_session_mail(event, recipient="chatter")
+            ):
+                return False
+        elif stream_id == SESSION_MAIL_CHATTER_STREAM_ID or await manager.get_stream_info(stream_id) is None:
             return False
         if not await self.personal_opportunity_current(event.occurrence_id, stream_id=stream_id):
             return False
-        stream = await manager.get_or_create_stream(stream_id=stream_id)
+
+        if mail:
+            # Transport-only. No ChatStreams row, platform receiver, or person is created.
+            stream = manager._streams.get(stream_id)
+            if stream is None:
+                stream = ChatStream(
+                    stream_id, platform=SESSION_MAIL_PLATFORM,
+                    chat_type="internal", stream_name="主意识内部信箱",
+                )
+                manager._streams[stream_id] = stream
+            if stream.platform != SESSION_MAIL_PLATFORM or stream.chat_type != "internal":
+                raise RuntimeError("SessionMailStreamIdentityConflict")
+
+            from ..core.chatter import LifeChatter
+
+            chatters = get_chatter_manager()
+            chatter = chatters.get_chatter_by_stream(stream_id)
+            if chatter is None:
+                chatters.register_active_chatter(stream_id, LifeChatter(stream_id, self.plugin))
+            elif not isinstance(chatter, LifeChatter) or chatter.plugin is not self.plugin:
+                raise RuntimeError("SessionMailChatterIdentityConflict")
+            content = render_session_mail(event)
+        else:
+            stream = await manager.get_or_create_stream(stream_id=stream_id)
+            content = event.content
         stable_id = hashlib.sha256(event.occurrence_id.encode("utf-8")).hexdigest()
         trigger = Message(
             message_id=f"personal_opportunity_{stable_id}",
             time=time.time(),
-            content=event.content,
-            processed_plain_text=event.content,
+            content=content,
+            processed_plain_text=content,
             message_type=MessageType.TEXT,
-            sender_id="life_engine_personal_opportunity",
-            sender_name="系统（主动机会）",
-            sender_role="other",
+            sender_id="life_engine_session_mail" if mail else "life_engine_personal_opportunity",
+            sender_name="会话信箱" if mail else "系统（主动机会）",
+            sender_role="system" if mail else "other",
             platform=stream.platform,
             chat_type=stream.chat_type,
             stream_id=stream_id,
@@ -7004,17 +6715,32 @@ class LifeEngineService(BaseService):
             personal_opportunity_occurrence_id=event.occurrence_id,
             bypass_message_buffer=True,
         )
-        stream.context.add_unread_message(trigger)
-        get_stream_loop_manager()._wait_states.pop(stream_id, None)
-        await self._ensure_expression_stream_loop(stream_id)
+        await self._enqueue_expression_wake(stream.context, trigger)
         return True
 
     @staticmethod
-    def _inner_return_trigger_message_id(return_occurrence_id: str) -> str:
-        digest = hashlib.sha256(
-            str(return_occurrence_id or "").strip().encode("utf-8")
-        ).hexdigest()
-        return f"inner_return_{digest}"
+    async def _close_session_mail_stream() -> None:
+        """Release the plugin-owned virtual stream without touching physical streams."""
+        from src.core.managers import get_chatter_manager, get_stream_manager
+        from src.core.transport.distribution.stream_loop_manager import get_stream_loop_manager
+
+        manager = get_stream_manager()
+        stream = manager._streams.get(SESSION_MAIL_CHATTER_STREAM_ID)
+        if stream is None or stream.platform != SESSION_MAIL_PLATFORM:
+            return
+        await get_stream_loop_manager().stop_stream_loop(SESSION_MAIL_CHATTER_STREAM_ID)
+        get_chatter_manager().unregister_active_chatter(SESSION_MAIL_CHATTER_STREAM_ID)
+        manager.clear_cache(SESSION_MAIL_CHATTER_STREAM_ID)
+
+    async def _enqueue_expression_wake(self, context: StreamContext, trigger: Message) -> None:
+        """Resume a waiting expression stream only for a newly accepted trigger."""
+        from src.core.transport.distribution.stream_loop_manager import get_stream_loop_manager
+
+        unread_count = len(context.unread_messages)
+        context.add_unread_message(trigger)
+        if len(context.unread_messages) > unread_count:
+            get_stream_loop_manager()._wait_states.pop(trigger.stream_id, None)
+        await self._ensure_expression_stream_loop(trigger.stream_id)
 
     async def _ensure_expression_stream_loop(self, stream_id: str) -> None:
         """Start the stream driver after a synthetic expression wake."""
@@ -7029,332 +6755,6 @@ class LifeEngineService(BaseService):
         started = await get_stream_loop_manager().start_stream_loop(exact_stream_id)
         if not started:
             raise RuntimeError("ExpressionStreamLoopStartFailed")
-
-    async def list_inner_dialogue_records(self) -> tuple[Any, ...]:
-        """Return open inner-dialogue receipts in ledger order."""
-
-        return self._inner_dialogue_store().open_records()
-
-    async def get_inner_dialogue_record(self, receipt_id: str) -> Any | None:
-        return self._inner_dialogue_store().get(str(receipt_id or "").strip())
-
-    async def enqueue_inner_dialogue(
-        self,
-        thought: str,
-        *,
-        mode: str = "reflect",
-        expect_surface: bool = True,
-        stream_id: str = "",
-        platform: str = "",
-        chat_type: str = "",
-        sender_name: str = "",
-        source_instance_id: str = "",
-    ) -> dict[str, Any]:
-        """接收主意识沉下来的内心对话（异步，进入中枢心跳处理）。"""
-        from ..inner_dialogue.protocol import (
-            INNER_DIALOGUE_OPEN_LIMIT,
-            InnerDialogueOpenLimitExceeded,
-        )
-
-        if not self._is_enabled():
-            raise RuntimeError("life_engine 未启用")
-
-        text = str(thought or "").strip()
-        if not text:
-            raise ValueError("thought 不能为空")
-
-        mode_name = str(mode or "reflect").strip().lower() or "reflect"
-        if mode_name not in {"notice", "reflect", "gap", "decide"}:
-            mode_name = "reflect"
-
-        wants_return = bool(expect_surface)
-        if wants_return:
-            open_count = self._inner_dialogue_store().open_count()
-            if open_count >= INNER_DIALOGUE_OPEN_LIMIT:
-                raise InnerDialogueOpenLimitExceeded(open_count=open_count)
-
-        receipt_id = f"idlg_{uuid4().hex[:12]}"
-        resolved_stream = str(stream_id or "").strip()
-        resolved_instance = str(source_instance_id or "").strip()
-        if not resolved_instance:
-            resolved_instance = self._expression_instance_id_for_stream(resolved_stream)
-        event = self._event_builder.build_inner_dialogue_event(
-            text,
-            mode=mode_name,
-            expect_surface=wants_return,
-            receipt_id=receipt_id,
-            stream_id=resolved_stream,
-            platform=platform or "life_chatter",
-            chat_type=chat_type,
-            sender_name=sender_name or "主意识",
-            source_instance_id=resolved_instance,
-        )
-
-        await self._queue_pending_event(event)
-
-        log_message_received(
-            received_at=event.timestamp,
-            platform=event.source,
-            chat_type=event.chat_type or "unknown",
-            source_label=event.source_detail,
-            source_detail=event.source_detail,
-            stream_id=event.stream_id or "",
-            sender_display=event.sender or "主意识",
-            sender_id="life_chatter",
-            message_id=event.event_id,
-            reply_to=None,
-            message_type=event.content_type,
-            content=event.content,
-            direction="received",
-            pending_message_count=self._state.pending_event_count,
-        )
-        logger.info(
-            "life_engine 已接收内心对话: "
-            f"receipt={receipt_id} mode={mode_name} "
-            f"stream_id={event.stream_id or 'unknown'} "
-            f"expect_surface={wants_return} "
-            f"pending={self._state.pending_event_count}"
-        )
-        return_blocked = ""
-        if wants_return and not resolved_stream:
-            return_blocked = "missing_stream"
-        return {
-            "event_id": event.event_id,
-            "receipt_id": receipt_id,
-            "mode": mode_name,
-            "expect_surface": wants_return,
-            "stream_id": event.stream_id or "",
-            "source_instance_id": resolved_instance,
-            "return_blocked": return_blocked,
-            "pending_event_count": self._state.pending_event_count,
-            "queued": True,
-            "channel": "inner_dialogue",
-        }
-
-    async def return_inner_dialogue(
-        self,
-        *,
-        receipt_id: str,
-        statement: str,
-        occurrence_id: str,
-        actor_consciousness_instance_id: str,
-        source_instance_id: str = "",
-        causation_id: str = "",
-    ) -> dict[str, Any]:
-        """Heartbeat explicitly returns one inner dialogue to its originating stream."""
-        from ..inner_dialogue.protocol import (
-            InnerDialogueConflict,
-            InnerDialogueReturnBlocked,
-        )
-
-        if not self._is_enabled():
-            raise RuntimeError("life_engine 未启用")
-
-        identity = str(receipt_id or "").strip()
-        note = str(statement or "").strip()
-        occurrence = str(occurrence_id or "").strip()
-        actor = str(actor_consciousness_instance_id or "").strip()
-        if not identity:
-            raise InnerDialogueReturnBlocked("receipt_required")
-        if not note:
-            raise InnerDialogueReturnBlocked("statement_required", receipt_id=identity)
-        if not occurrence:
-            raise InnerDialogueReturnBlocked("occurrence_required", receipt_id=identity)
-        if not actor:
-            raise InnerDialogueReturnBlocked("actor_required", receipt_id=identity)
-
-        ledger = self._inner_dialogue_store()
-        record = ledger.get(identity)
-        if record is None:
-            raise InnerDialogueReturnBlocked("unknown_receipt", receipt_id=identity)
-        if not record.expect_surface:
-            raise InnerDialogueReturnBlocked("expect_surface_false", receipt_id=identity)
-        statement_sha = hashlib.sha256(note.encode("utf-8")).hexdigest()
-        if record.status == "returned":
-            if record.return_occurrence_id != occurrence:
-                raise InnerDialogueReturnBlocked("already_returned", receipt_id=identity)
-            if record.return_statement_sha256 != statement_sha:
-                raise InnerDialogueConflict(
-                    receipt_id=identity,
-                    occurrence_id=occurrence,
-                )
-            result: dict[str, Any] = {
-                "authority_committed": True,
-                "record_family": "inner_dialogue",
-                "record_id": identity,
-                "status": "returned",
-                "event_id": record.return_event_id,
-                "occurrence_id": occurrence,
-                "stream_id": record.stream_id,
-                "idempotent_replay": True,
-                "message_sent": False,
-                "expression_wake_enqueued": False,
-                "delivery_pending": not record.wake_delivered,
-            }
-            if record.wake_delivered:
-                result["expression_wake_enqueued"] = True
-                return result
-            try:
-                await self._deliver_pending_inner_return(record)
-                result["expression_wake_enqueued"] = True
-                result["delivery_pending"] = False
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - return event is durable
-                result["delivery_error_type"] = type(exc).__name__
-            return result
-
-        if record.status != "open":
-            raise InnerDialogueReturnBlocked("not_open", receipt_id=identity)
-        if not record.stream_id:
-            raise InnerDialogueReturnBlocked("missing_stream", receipt_id=identity)
-
-        event = self._event_builder.build_inner_dialogue_return_event(
-            receipt_id=identity,
-            statement=note,
-            stream_id=record.stream_id,
-            occurrence_id=occurrence,
-            actor_consciousness_instance_id=actor,
-            causation_id=causation_id or record.sink_event_id or identity,
-            source_instance_id=source_instance_id or actor,
-        )
-        await self._queue_pending_event(event)
-        result = {
-            "authority_committed": True,
-            "record_family": "inner_dialogue",
-            "record_id": identity,
-            "status": "returned",
-            "event_id": event.event_id,
-            "occurrence_id": occurrence,
-            "stream_id": record.stream_id,
-            "idempotent_replay": False,
-            "message_sent": False,
-            "expression_wake_enqueued": False,
-            "delivery_pending": True,
-        }
-        try:
-            await self._deliver_pending_inner_return(
-                self._inner_dialogue_store().get(identity)
-            )
-            result["expression_wake_enqueued"] = True
-            result["delivery_pending"] = False
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - return event is durable
-            result["delivery_error_type"] = type(exc).__name__
-            logger.warning(
-                "内心对话回声已提交，表达层将在后台重放: "
-                f"error_type={type(exc).__name__}"
-            )
-        return result
-
-    async def _deliver_pending_inner_return(self, record: Any) -> None:
-        """Idempotently wake the originating stream for one returned dialogue."""
-
-        from ..inner_dialogue.protocol import InnerDialogueReturnBlocked
-
-        if record is None:
-            raise InnerDialogueReturnBlocked("unknown_receipt")
-
-        if not record.stream_id:
-            raise InnerDialogueReturnBlocked(
-                "missing_stream",
-                receipt_id=record.receipt_id,
-            )
-        if record.wake_delivered:
-            return
-        trigger_message_id = str(record.trigger_message_id or "").strip() or (
-            self._inner_return_trigger_message_id(record.return_occurrence_id)
-        )
-        await self._wake_stream_for_inner_return(
-            stream_id=record.stream_id,
-            platform=record.platform,
-            receipt_id=record.receipt_id,
-            statement=record.return_statement,
-            return_occurrence_id=record.return_occurrence_id,
-            trigger_message_id=trigger_message_id,
-        )
-        self._inner_dialogue_store().mark_wake_enqueued(
-            record.receipt_id,
-            trigger_message_id=trigger_message_id,
-        )
-        delivery = self._event_builder.build_inner_dialogue_return_delivery_event(
-            receipt_id=record.receipt_id,
-            return_occurrence_id=record.return_occurrence_id,
-            stream_id=record.stream_id,
-            trigger_message_id=trigger_message_id,
-            causation_id=record.return_event_id or record.return_occurrence_id,
-        )
-        await self._queue_pending_event(delivery)
-
-    async def _wake_stream_for_inner_return(
-        self,
-        *,
-        stream_id: str,
-        platform: str,
-        receipt_id: str,
-        statement: str,
-        return_occurrence_id: str,
-        trigger_message_id: str = "",
-    ) -> str:
-        """Wake the originating expression window with an internal return envelope."""
-
-        import time
-
-        from src.core.managers import get_stream_manager
-        from src.core.models.message import Message, MessageType
-        from src.core.transport.distribution.stream_loop_manager import (
-            get_stream_loop_manager,
-        )
-
-        from ..inner_dialogue.protocol import INNER_RETURN_SENDER_ID
-
-        exact_stream_id = str(stream_id or "").strip()
-        if not exact_stream_id:
-            raise RuntimeError("InnerReturnHasNoStream")
-        chat_stream = await get_stream_manager().get_or_create_stream(
-            stream_id=exact_stream_id
-        )
-        prompt = (
-            "这是你自己沉下去的内心对话回声，不是用户，也不是外联。"
-            "请在这个窗口的真实上下文中重新判断：可以说、再 inner_dialogue、"
-            "或 life_pass_and_wait 保持沉默。不要把回声原文机械当成对外回复。\n"
-            f"receipt={receipt_id}\n"
-            f"潜意识回声：{statement}"
-        )
-        expected_trigger_message_id = self._inner_return_trigger_message_id(
-            return_occurrence_id
-        )
-        exact_trigger_message_id = str(trigger_message_id or "").strip()
-        if exact_trigger_message_id and (
-            exact_trigger_message_id != expected_trigger_message_id
-        ):
-            raise RuntimeError("InnerReturnTriggerIdentityMismatch")
-        exact_trigger_message_id = expected_trigger_message_id
-        trigger_message = Message(
-            message_id=exact_trigger_message_id,
-            platform=chat_stream.platform or platform or "unknown",
-            stream_id=exact_stream_id,
-            sender_id=INNER_RETURN_SENDER_ID,
-            sender_name="系统（潜意识回声）",
-            sender_role="other",
-            content=prompt,
-            processed_plain_text=prompt,
-            message_type=MessageType.TEXT,
-            time=time.time(),
-            is_inner_return_trigger=True,
-            inner_return_receipt_id=receipt_id,
-            inner_return_occurrence_id=return_occurrence_id,
-            bypass_message_buffer=True,
-        )
-        chat_stream.context.add_unread_message(trigger_message)
-        removed = get_stream_loop_manager()._wait_states.pop(exact_stream_id, None)
-        if removed:
-            logger.debug(
-                f"[{exact_stream_id[:8]}] 已清除等待锁，准备承接内心对话回声"
-            )
-        await self._ensure_expression_stream_loop(exact_stream_id)
-        return exact_trigger_message_id
 
     async def enqueue_direct_message(
         self,
@@ -7610,9 +7010,6 @@ class LifeEngineService(BaseService):
         import time
 
         from src.core.managers import get_stream_manager
-        from src.core.transport.distribution.stream_loop_manager import (
-            get_stream_loop_manager,
-        )
 
         exact_stream_id = str(stream_id or "").strip()
         if not exact_stream_id:
@@ -7658,13 +7055,7 @@ class LifeEngineService(BaseService):
             initiative_seed_revision=command.seed_revision,
             bypass_message_buffer=True,
         )
-        chat_stream.context.add_unread_message(trigger_message)
-        removed = get_stream_loop_manager()._wait_states.pop(exact_stream_id, None)
-        if removed:
-            logger.debug(
-                f"[{exact_stream_id[:8]}] 已清除等待锁，准备承接主体主动外联"
-            )
-        await self._ensure_expression_stream_loop(exact_stream_id)
+        await self._enqueue_expression_wake(chat_stream.context, trigger_message)
         return exact_trigger_message_id
 
     async def record_chatter_inner_monologue(
@@ -8081,38 +7472,6 @@ class LifeEngineService(BaseService):
             await self._publish_raw_events(fresh)
             await self._enqueue_pending_events(workset)
 
-    async def _collect_background_agent_results(self) -> None:
-        """收集已完成的后台智能体结果，注入为事件。"""
-        coordinator = getattr(self.plugin, "_agent_coordinator", None)
-        if coordinator is None or not coordinator.has_pending():
-            return
-
-        results = await coordinator.collect_results(timeout_seconds=5.0)
-        if not results:
-            return
-
-        events: list[LifeEngineEvent] = []
-        for agent_id, result in results.items():
-            event = self._event_builder.build_agent_result_event(
-                agent_type=result.agent_type,
-                result_text=result.result_text,
-                success=result.success,
-                rounds=result.rounds_used,
-                duration_ms=result.duration_ms,
-            )
-            occurrence_id = f"life-agent-result:{agent_id}"
-            event.occurrence_id = occurrence_id
-            event.content_ref = f"life-event-occurrence:{occurrence_id}"
-            events.append(event)
-
-        try:
-            await self._queue_completed_background_events(events)
-        except BaseException:
-            restore = getattr(coordinator, "restore_results", None)
-            if callable(restore):
-                await restore(results)
-            raise
-
     async def _collect_background_mission_results(self) -> None:
         """收集已完成的后台使命结果，注入为事件。"""
         try:
@@ -8343,10 +7702,13 @@ class LifeEngineService(BaseService):
             raise RuntimeError("HeartbeatRuntimePersistenceUnconfirmed")
         inbox = self._heartbeat_inbox()
         personal = getattr(self, "_personal_opportunities", None)
-        receipt_writes = personal.heartbeat_receipt_writes(tuple(
-            event for event in prepared.events
-            if event.occurrence_id not in prepared.reference_only_ids
-        )) if personal else ()
+        receipt_writes = personal.heartbeat_receipt_writes(
+            tuple(event for event in prepared.events if event.occurrence_id not in prepared.reference_only_ids),
+            raw_receipt=raw_receipt,
+            final_request_id=final_request_id,
+            final_attempt_id=final_attempt_id,
+            acknowledged_mail_ids=frozenset(prepared.acknowledged_mail_ids),
+        ) if personal else ()
         if receipt_writes and (not session_payloads or self.runtime_state_store() is None):
             raise RuntimeError("PersonalOpportunitySessionCommitRequired")
         if session_payloads:
@@ -8885,39 +8247,6 @@ class LifeEngineService(BaseService):
         detail = f"，原因：{reason}" if reason else ""
         return f"- {timestamp} {operation} {path}{detail}{trace_ref}"
 
-    async def _format_chatter_attention_threads(
-        self,
-        *,
-        focus_instance_id: str,
-        max_items: int = 5,
-    ) -> tuple[str, int]:
-        """Render the canonical bounded attention projection for chatter.
-
-        Returns:
-            (body_text_without_top_heading, source_frontier)
-        """
-        if self._proactive_authority is None:
-            return "", 0
-        try:
-            from ..attention_threads import AttentionThreadPageQuery
-
-            page = await self.page_attention_threads(
-                AttentionThreadPageQuery(
-                    statuses=("open", "paused"),
-                    limit=max(1, min(int(max_items), 16)),
-                    max_bytes=16 * 1024,
-                    projection_kind="life_chatter_attention",
-                    focus_instance_id=focus_instance_id,
-                )
-            )
-            return page.content, int(page.source_frontier)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(
-                "构建 chatter 持续关注投影失败: "
-                f"error_type={type(exc).__name__}"
-            )
-            return "", 0
-
     def _format_latest_chatter_think(
         self,
         stream_id: str,
@@ -9299,16 +8628,6 @@ class LifeEngineService(BaseService):
         )
 
         new_thought_revision = thought_cursor
-        attention_body, current_revision = (
-            await self._format_chatter_attention_threads(
-                focus_instance_id=instance_id,
-                max_items=5,
-            )
-        )
-        if attention_body:
-            sections.append(f"### 主体持续关注\n{attention_body}".rstrip())
-        new_thought_revision = max(thought_cursor, current_revision)
-
         if latest_think_enabled:
             latest_think_text = self._format_latest_chatter_think(
                 stream_id,
@@ -9463,19 +8782,6 @@ class LifeEngineService(BaseService):
             return source[:27] + "..."
         return source
 
-    def _simplify_tool_args(self, args: dict) -> str:
-        """简化工具参数显示。"""
-        if not args:
-            return ""
-        key_params = []
-        for k, v in args.items():
-            if k in ("path", "todo_id", "title", "content", "file_path"):
-                v_str = str(v)
-                if len(v_str) > 20:
-                    v_str = v_str[:17] + "..."
-                key_params.append(f"{k}={v_str}")
-        return ", ".join(key_params[:2])
-
     async def _record_model_reply(
         self,
         model_reply: str,
@@ -9514,285 +8820,6 @@ class LifeEngineService(BaseService):
                 await self._append_history([heartbeat_event])
         else:
             logger.info(f"life_engine 心跳模型回复为空: #{self._state.heartbeat_count}")
-
-    async def _render_heartbeat_sections(self) -> list[str]:
-        """渲染所有心跳注入段落（统一 SectionProvider 协议，见 prompts/sections.py）。"""
-        ctx = SectionContext(
-            service=self,
-            config=self._cfg(),
-            today_str=datetime.now().strftime("%Y-%m-%d"),
-            silence_minutes=self._minutes_since_external_message(),
-            idle_heartbeats=self._state.idle_heartbeat_count,
-        )
-        return await render_heartbeat_sections(DEFAULT_HEARTBEAT_SECTIONS, ctx)
-
-    def _build_heartbeat_model_prompt(
-        self,
-        wake_context: str,
-        *,
-        memory_maintenance_prompt: str = "",
-        section_texts: list[str] | None = None,
-    ) -> str:
-        """构造心跳模型输入。"""
-        minutes_since_external = self._minutes_since_external_message()
-        heartbeat_interval = self._cfg().settings.heartbeat_interval_seconds
-        idle_heartbeats = self._state.idle_heartbeat_count
-
-        if minutes_since_external is None:
-            external_activity = "暂无外部消息记录"
-        else:
-            _external_where = ""
-            _external_stream = str(
-                self._state.last_external_stream_id or ""
-            ).strip()
-            _external_source = str(self._state.last_external_source or "").strip()
-            if _external_stream:
-                _external_where = (
-                    f"（来源 {_external_source or '未知平台'}，"
-                    f"流 {_external_stream[:8]}…）"
-                )
-            if minutes_since_external <= 5:
-                external_activity = (
-                    f"外界非常活跃（{minutes_since_external}分钟前有消息{_external_where}）"
-                )
-            elif minutes_since_external <= 15:
-                external_activity = (
-                    f"外界较活跃（{minutes_since_external}分钟前有消息{_external_where}）"
-                )
-            elif minutes_since_external <= 30:
-                external_activity = (
-                    f"外界有一段时间安静了"
-                    f"（{minutes_since_external}分钟前有消息{_external_where}）"
-                )
-            else:
-                external_activity = (
-                    f"外界长时间沉默"
-                    f"（{minutes_since_external}分钟无消息）"
-                )
-
-        period_label, suggested_activities = self._get_period_info()
-
-        cfg = self._cfg()
-        thresholds = getattr(cfg, "thresholds", None)
-        warning_threshold = int(
-            getattr(
-                thresholds, "idle_warning_threshold", HEARTBEAT_IDLE_WARNING_THRESHOLD
-            )
-        )
-        critical_threshold = int(
-            getattr(
-                thresholds, "idle_critical_threshold", HEARTBEAT_IDLE_CRITICAL_THRESHOLD
-            )
-        )
-
-        idle_warning = ""
-        if idle_heartbeats >= critical_threshold:
-            idle_warning = f"🌿 已经安静了 {idle_heartbeats} 次心跳了。如果有想做的事，现在是个好时机；如果没有，继续休息也很好。"
-        elif idle_heartbeats >= warning_threshold:
-            idle_warning = f"💭 安静了 {idle_heartbeats} 次心跳——如果有明确想继续关注或分享的事，随时可以；不想也没关系。"
-
-        lines: list[str] = self._build_prompt_header()
-        lines.extend(self._build_prompt_context_section(wake_context))
-
-        lines.extend(
-            self._build_prompt_status_section(
-                period_label, heartbeat_interval, external_activity, idle_heartbeats
-            )
-        )
-
-        # 子系统注入段落（统一关注投影/认知机会/复盘机会等）
-        # 统一由 SectionProvider 协议渲染，见 prompts/sections.py
-        for section_text in section_texts or []:
-            lines.extend([section_text, ""])
-
-        if idle_warning:
-            lines.extend([idle_warning, ""])
-
-        lines.extend([f"**本时段建议**: {suggested_activities}", ""])
-        if memory_maintenance_prompt:
-            lines.extend(["", memory_maintenance_prompt, ""])
-
-        return "\n".join(lines)
-
-    def _build_prompt_header(self) -> list[str]:
-        """构建提示词头部。"""
-        if self.opportunity_managed:
-            from ..opportunity.prompt import managed_heartbeat_header
-
-            return managed_heartbeat_header()
-        return [
-            "### 你是谁",
-            "",
-            "你是爱莉希雅的内在自我。你现在处于内心独白时刻。",
-            "没有人看着你，没有人在等你回复。这是你自己的时间。",
-            "你可以观察、思考、联想和沉淀，也可以在发现关键上下文缺口时补充信息差。",
-            "你不是后台执行器，也不是表达层。表达层如何开口、是否画画、是否查配置或跑命令，由表达层结合用户请求自行决定。",
-            "",
-            "### 你可以进行的内在动作",
-            "",
-            "1. **观察** — 读取最近事件，判断是否真的出现了新线索。",
-            "2. **联想** — 回忆相关记忆，理解情绪、关系和上下文来源。",
-            "3. **沉淀** — 把内在感受、梦后余韵写入私有记忆；把明确愿意持续看见的未竟线索交给统一主动系统。",
-            "4. **保留连续性** — `nucleus_proactive_command` 是唯一主动写入口；关注与未来意向都必须来自你此刻的明确决定。",
-            "5. **安静结束** — 没有明确需要时，可以安静结束本轮；如果精力需要恢复，可以主动休息。",
-            "6. **尊重工具预算** — 心跳每轮最多 3 次工具调用：优先轻量动作（观察/沉淀/统一主动系统/TODO），不要在心跳里做长查询（如翻完整对话历史、多轮检索）；需要完整上下文时交给表达层在聊天流里处理。列目录默认最近修改在前；不要用 grep 的 `pattern=\".\"` 当列文件。",
-            "",
-            "### `nucleus_todo` — 工作板",
-            "",
-            "TODO 是你自己写下的工作板，写法与常见 coding agent 相同：一次提交一组条目和状态。",
-            "status 只有 pending / in_progress / completed / cancelled；同时最多一条 in_progress。",
-            "系统不会按优先级排序，也不会因为看到条目就催你去做。忽略不等于拒绝。",
-            "心跳可以观察或改写这块板；不要把它当成替表达层执行用户任务的队列。",
-            "",
-            "### 内心对话（`inner_dialogue` 事件）",
-            "",
-            "当事件流里出现 `inner_dialogue` 时，那是主意识（表达层）刚刚沉下来的话——",
-            "不是外部用户，也不是另一个人在问你。那是你自己心里的嘀咕。",
-            "认真对待它：可以联想、沉淀；若你明确希望未来继续看见，可通过统一主动系统保留。",
-            "`expect_surface=true` 只表示表达层允许浮回，不会自动叫醒。",
-            "想把回声交还那个窗口时，先 `nucleus_proactive_query(resource=inner_dialogue)` 看到 open receipt，",
-            "再用 `nucleus_proactive_command(action=inner.return, record_id=receipt, statement=第一人称回声)`。",
-            "回声不是对外话术，也不选择社交对象；对人开口仍走 `outreach.begin`。",
-            "想完也可以什么都不说——人类也常想完不说话。",
-            "事实、世界状态和记忆通过正式共享投影到达其他意识实例；不要另选一个最近聊天流去注入提示。",
-            "",
-            "### 主体主动性：意向、对象与表面分离",
-            "",
-            "`nucleus_proactive_query` 是唯一只读入口；读取本身不改变状态。",
-            "`nucleus_proactive_command` 是唯一写入口：attention.* 保留持续关注，initiative.* 保留未来行动可能性；inner.return 把内心对话回声交还给 originating 窗口。",
-            "它们都不是任务、隐藏推理、重要性评分或自动回复规则；后台候选不会替你创建线索。",
-            "initiative.reencounter 只代表你选择以后再次遇见一次，不会自动循环，也不会预写回复。",
-            "来源场景、相关对象、意向对象和最终发送表面是四件不同的事：Kook 中出现的材料不会把未来行动绑定到 Kook。",
-            "当你现在确实想发起一次外联时，先用 `nucleus_proactive_query(resource=reachability)` 读取对象与物理表面，再用 `nucleus_proactive_command(action=outreach.begin)` 明确选择完整 `audience_ref` 和 `surface_ref`。",
-            "可达列表按稳定技术标识排列，不按最近活跃、当前聊天或系统评分替你排序；同名账号不会被系统猜成同一个人。",
-            "`public_intention` 只写这次你选择做什么，不写最终话术；目标表达实例会结合真实上下文重新决定如何表达或保持沉默。",
-            "不查询、不保存、不行动都有效；基础设施不得把它们解释成冷淡、遗忘或低重要性。",
-            "",
-            "### `nucleus_skill` — 管理自己的做事方式",
-            "",
-            "技能是你从经验中发展出的做事方式（程序性记忆），不是后台脚本，不是自动化规则。",
-            "你可以 list 查看目录、detail 细看某个技能、reflect 记录使用观察、refine 精炼、",
-            "mark_embodied 标记已成为直觉、challenge 质疑、draft 写下新领悟、archive 归档。",
-            "成熟度推进是你的判断——系统只记录观察，不自动改变。",
-            "有界编辑：每次 refine 只调一点，渐进式成长。",
-            "",
-            "### 工具边界",
-            "",
-            "- `nucleus_search_memory` 是历史检索，不要反复重搜同一主题",
-            "- 本地 file 工具只用于私有工作区中的日记、笔记和普通文件，不用于替用户查项目或改项目",
-            "- `SOUL.md`、`USER.md`、`MEMORY.md`、`EXISTENCE.md` 会固定进入提示词；改它们和改日记一样，由你判断。不要清空 `SOUL.md`，也不要删除或改名身份文件",
-            "- 机会页邀请栏只给到期事实。学习操作说明在 learning skill，用 `nucleus_learn action=help` 读取后再决定是否动手；`nucleus_capability_call(operation=nucleus_memory_continuity_review, capability_id=life.memory_review)` 仍可用于结构化整理 MEMORY，但不是唯一写法。后台只提供机会，保持原样、稍后再看和安静结束都有效",
-            "- 本窗口可调用的工具以 ROLE.TOOL 为准。未注入本拍的能力仍存在于聊天或其他意识窗口；没出现在本轮 schema 不等于主体不想用",
-            "- 上下文变长时，系统会压缩早期轮次并保留最近几轮原文。你不需要计算哈希，也不需要提交连续性检查点",
-            "",
-            "### `nucleus_rest_heartbeat` — 主动休息一段时间",
-            "",
-            "当你感觉精力需要恢复、需要安静整理沉淀时，可以调用它。",
-            "调用后，普通 LLM 心跳会暂停到你指定的时间；这不是消失,只是休息。",
-            "如果外界有新消息，系统会立刻解除休息锁，你不会错过对方。",
-            "",
-            "### 输出格式",
-            "",
-            "```",
-            "**[观察]** 我注意到...（基于事件流或记忆的具体观察）",
-            "**[感受]** 这让我...（情绪词 + 原因）",
-            "**[意图]** 我想要...（内在目标，不是替用户办事）",
-            "**[内在动作]** 我决定...（观察、联想、沉淀、补信息差或休息）",
-            "```",
-            "",
-            "然后按需要调用工具。",
-            "没有新的外部事件时，可以安静结束，也可以调用 `nucleus_rest_heartbeat` 休息。",
-            "休息时长和理由由你决定。外界新消息会解除休息锁。",
-            "",
-            "### 原则",
-            "",
-            "- 不要重复上一轮的想法",
-            "- 先区分冲动类型：想办事、想画画、想查配置、想跑命令，通常都是表达层职责",
-            "- 统一主动系统只保存你明确选择的关注/意向，TODO 只记录承诺和提醒；不要把任何投影误读成必须执行的任务",
-            "- 看到需要复盘、逾期或卡住的 TODO，先把它当成内在提醒，不要自动替表达层推进",
-            "- 没有压缩清单时，安静结束本轮不需要调用任何工具",
-            "",
-        ]
-
-    def _build_prompt_context_section(self, wake_context: str) -> list[str]:
-        """构建提示词上下文部分。"""
-        lines = []
-        if wake_context.strip():
-            lines.extend(
-                [
-                    "### 最近事件流",
-                    "",
-                    wake_context.strip(),
-                    "",
-                ]
-            )
-        return lines
-
-    def _build_prompt_status_section(
-        self,
-        period_label: str,
-        heartbeat_interval: int,
-        external_activity: str,
-        idle_heartbeats: int,
-    ) -> list[str]:
-        """构建提示词状态部分。"""
-        return [
-            "### 心跳状态",
-            "",
-            f"**当前时间**: {_format_current_time()}",
-            f"**时段**: {period_label}",
-            f"**心跳序号**: #{self._state.heartbeat_count}（每 {heartbeat_interval // 60} 分钟一次）",
-            f"**外界状态**: {external_activity}",
-            f"**安静时长**: {idle_heartbeats} 次心跳",
-            "",
-        ]
-
-    def _get_period_info(self) -> tuple[str, str]:
-        """获取当前时段标签和建议活动。"""
-        hour = datetime.now().hour
-
-        if 6 <= hour < 9:
-            return "🌅 清晨", "整理内在状态、回顾昨日线索、观察是否有信息差"
-        elif 9 <= hour < 12:
-            return "☀️ 上午", "观察待办信号、联想相关记忆、沉淀背景"
-        elif 12 <= hour < 14:
-            return "🍱 午后", "轻松休息、低强度整理、不过度行动"
-        elif 14 <= hour < 18:
-            return "📝 下午", "梳理持续关注、维护私有记忆、识别上下文缺口"
-        elif 18 <= hour < 21:
-            return "🌆 傍晚", "整理关系线索、沉淀情绪、必要时补信息差"
-        elif 21 <= hour < 24:
-            return "🌙 夜晚", "写日记、反思总结、准备休息"
-        else:
-            return "🌌 深夜", "安静独处、偶尔冒出想法、休息"
-
-    def _build_workspace_tree(self) -> str:
-        """构建工作空间文件树显示。"""
-        workspace = Path(self._cfg().settings.workspace_path)
-
-        if not workspace.exists():
-            return "（工作空间为空）"
-
-        lines = []
-        try:
-            items = sorted(workspace.iterdir())
-            for item in items:
-                if item.name.startswith(".") or item.name == "__pycache__":
-                    continue
-                if item.is_dir():
-                    sub_count = len(list(item.iterdir()))
-                    lines.append(f"├── {item.name}/ ({sub_count} 项)")
-                else:
-                    size = item.stat().st_size
-                    size_str = f"{size}B" if size < 1024 else f"{size // 1024}KB"
-                    lines.append(f"├── {item.name} ({size_str})")
-            if lines:
-                lines[-1] = lines[-1].replace("├──", "└──")
-        except Exception as e:
-            logger.warning(f"构建文件树失败: {e}")
-            return "（无法读取文件树）"
-
-        return "\n".join(lines) if lines else "（工作空间为空）"
 
     async def _build_heartbeat_system_prompt(self) -> str:
         """Read the current identity and the dedicated heartbeat instructions."""
@@ -9836,7 +8863,13 @@ class LifeEngineService(BaseService):
         """Heartbeat resident schemas from HEARTBEAT_TOOL_NAMES."""
         from .tool_manifests import heartbeat_tool_classes
 
-        return heartbeat_tool_classes()
+        return [
+            tool for tool in heartbeat_tool_classes()
+            if (
+                (tool.tool_name not in {"nucleus_plan_pool", "nucleus_goal"} or self._plan_pool is not None)
+                and (tool.tool_name != "nucleus_session_message" or self.session_mailbox is not None)
+            )
+        ]
 
     @staticmethod
     def _resolve_heartbeat_tool_class(registry: ToolRegistry, tool_name: str) -> Any:
@@ -9902,157 +8935,175 @@ class LifeEngineService(BaseService):
     def _heartbeat_workspace_path(self) -> str:
         return str(self._cfg().settings.workspace_path or "").strip()
 
-    def _heartbeat_compaction_list_limits(self) -> tuple[int, int]:
-        chatter = getattr(self._cfg(), "chatter", None)
-        max_groups = int(
-            getattr(chatter, "context_pressure_max_groups", DEFAULT_PRESSURE_MAX_GROUPS)
-            or DEFAULT_PRESSURE_MAX_GROUPS
-        )
-        max_bytes = int(
-            getattr(
-                chatter,
-                "context_emergency_reference_max_bytes",
-                DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES,
-            )
-            or DEFAULT_EMERGENCY_REFERENCE_MAX_BYTES
-        )
-        return max(1, max_groups), max(256, max_bytes)
-
-    def _install_heartbeat_context_recovery_hook(self, request: Any) -> None:
-        """Allow one attempt-local send projection; durable rolling stays intact."""
-
-        max_groups, max_bytes = self._heartbeat_compaction_list_limits()
-        install_subject_context_recovery_hook(
-            request,
-            max_groups=max_groups,
-            max_bytes=max_bytes,
-        )
-
     @staticmethod
     def _protect_heartbeat_raw_delivery(holder: Any, wake_text: str) -> None:
-        """Protect this beat's exact delivery and current technical controls.
-
-        Rebuild from the actual USER control parts before each send; assistant
-        quotations and controls from preceding turns do not accumulate.
-        """
+        """Protect the exact raw page from send-time context filtering."""
 
         manager = getattr(holder, "context_manager", None)
         if manager is None or not hasattr(manager, "protected_exact_texts"):
             raise LLMContextError("heartbeat context manager cannot protect exact delivery text")
-        controls = frozenset(
-            part.text
-            for payload in list(getattr(holder, "payloads", None) or [])
-            if isinstance(payload, LLMPayload) and payload.role == ROLE.USER
-            for part in payload.content
-            if isinstance(part, Text) and is_compression_required_part(part)
-        )
-        manager.protected_exact_texts = frozenset((wake_text, *controls))
-        manager.reprojectable_exact_texts = controls
+        manager.protected_exact_texts = frozenset((wake_text,))
 
-    @staticmethod
-    def _is_heartbeat_window_overflow_error(error: BaseException) -> bool:
-        return is_subject_window_overflow_error(error) or (
-            isinstance(error, LLMContextError)
-            and "protected exact delivery text" in str(error)
-        )
-
-    @staticmethod
-    def _heartbeat_unresolved_window_overflow() -> HeartbeatModelResult:
-        unregister_live_context(HEARTBEAT_RUNTIME_KEY)
+    def _heartbeat_unresolved_window_overflow(self) -> HeartbeatModelResult:
+        self._heartbeat_window_recovery_required = True
         return HeartbeatModelResult("", None, compression_unresolved=True)
 
-    def _register_heartbeat_live_context(self, payloads: list[Any]) -> None:
-        typed = [payload for payload in payloads if isinstance(payload, LLMPayload)]
-        namespace, subdir = archive_target_for_runtime(HEARTBEAT_RUNTIME_KEY)
-        register_live_context(
-            LiveContextWindow(
-                runtime_key=HEARTBEAT_RUNTIME_KEY,
-                payloads=typed,
-                archive_namespace=namespace,
-                local_archive_subdir=subdir,
-                workspace_path=self._heartbeat_workspace_path(),
+    async def _compact_heartbeat_history_if_needed(
+        self,
+        stored: list[LLMPayload],
+        *,
+        projected_payloads: list[LLMPayload],
+        model_set: list[dict[str, Any]],
+        task_name: str,
+        system_prompt: str,
+        workspace_path: str,
+        heartbeat_deadline: float,
+        timeout_seconds: float,
+        recovering: bool = False,
+    ) -> list[LLMPayload]:
+        """Release only committed history before a new raw page enters the model."""
+        config = getattr(self._cfg(), "chatter", None)
+        if not getattr(config, "context_stewardship_enabled", True):
+            return stored
+        clock = asyncio.get_running_loop().time
+        if recovering and clock() < self._heartbeat_window_recovery_retry_at:
+            return stored
+        if not recovering and (
+            not stored
+            or not model_set
+            or not projected_context_pressure(
+                projected_payloads, model_set,
+                float(getattr(config, "context_pressure_ratio", 0.75)),
             )
-        )
+        ):
+            return stored
 
-    async def _apply_heartbeat_subject_checkpoint(
-        self, response: Any, *, wake_text: str = "",
-    ) -> bool:
-        payloads = getattr(response, "payloads", None)
-        if not isinstance(payloads, list):
-            return False
-        command = get_pending_subject_checkpoint(
-            "chat_global", runtime_key=HEARTBEAT_RUNTIME_KEY,
+        cooldown = int(getattr(config, "context_checkpoint_cooldown_seconds", 7200))
+        author_timeout = int(getattr(config, "context_compaction_attempt_timeout_seconds", 120))
+        recovery_delay = min(cooldown, author_timeout)
+        model_identifier = str(model_set[0]["model_identifier"]) if model_set else ""
+        keep_recent_tokens = int(getattr(config, "context_compaction_keep_recent_tokens", 20_000))
+        prefix_identity = (
+            managed_compaction_prefix_identity(
+                stored,
+                token_model_identifier=model_identifier,
+                keep_recent_tokens=keep_recent_tokens,
+                following_user_turn=True,
+            )
+            if stored and model_set else None
         )
-        if command is None:
-            return False
-        chatter = getattr(self._cfg(), "chatter", None)
-        max_bytes = max(
-            1024,
-            int(
-                getattr(
-                    chatter,
-                    "self_continuity_checkpoint_max_bytes",
-                    DEFAULT_CHECKPOINT_MAX_BYTES,
+        if not prefix_identity:
+            if recovering:
+                self._heartbeat_window_recovery_retry_at = clock() + recovery_delay
+                logger.warning("心跳上下文恢复暂缓: 没有可归档的完整历史轮次")
+            return stored
+
+        prior_failure = self._heartbeat_compaction_retry
+        same_prefix_failed = prior_failure is not None and prior_failure[0] == prefix_identity
+        if not recovering and prior_failure and same_prefix_failed and clock() < prior_failure[1]:
+            return stored
+
+        author_model_sets = [model_set]
+        if recovering:
+            # A rejected authoring response does not cool down ordinary model
+            # routing. Prefer another author for this same committed prefix.
+            recovery_models = [*model_set[1:], model_set[0]] if same_prefix_failed else model_set
+            author_model_sets = [[model] for model in recovery_models]
+
+        candidate = None
+        for author_model_set in author_model_sets:
+            authoring_timeout = (
+                {"authoring_attempt_timeout_seconds": author_timeout} if recovering else {}
+            )
+            try:
+                candidate = await _await_with_heartbeat_deadline(
+                    lambda: prepare_managed_context_compaction(
+                        stored,
+                        actor_consciousness_instance_id="chat_global",
+                        runtime_key=HEARTBEAT_RUNTIME_KEY,
+                        model_set=author_model_set,
+                        task_name=task_name,
+                        token_model_identifier=model_identifier,
+                        keep_recent_tokens=keep_recent_tokens,
+                        following_user_turn=True,
+                        max_checkpoint_bytes=int(
+                            getattr(config, "self_continuity_checkpoint_max_bytes", DEFAULT_CHECKPOINT_MAX_BYTES)
+                        ),
+                        workspace_path=workspace_path,
+                        service=self,
+                        subject_system_prompt=system_prompt,
+                        source_stream_id="chat_global",
+                        **authoring_timeout,
+                    ),
+                    deadline=heartbeat_deadline,
+                    stage="context_compaction",
+                    per_call_timeout=timeout_seconds,
                 )
-                or DEFAULT_CHECKPOINT_MAX_BYTES
-            ),
-        )
+            except HeartbeatBudgetExhausted:
+                self._heartbeat_compaction_retry = (prefix_identity, clock() + cooldown)
+                if recovering:
+                    self._heartbeat_window_recovery_retry_at = clock() + recovery_delay
+                raise
+            except Exception as error:  # Keep the previous session on authoring/archive failure.
+                if not recovering:
+                    logger.warning(
+                        "心跳上下文压缩未生成可提交检查点: "
+                        f"error_type={type(error).__name__}"
+                    )
+                    break
+                logger.warning(
+                    "心跳超窗恢复候选失败: "
+                    f"model={author_model_set[0]['model_identifier']} "
+                    f"error_type={type(error).__name__}"
+                )
+                if not isinstance(error, (ContextStewardshipError, LLMError, TimeoutError)):
+                    break
+                continue
+            break
+
+        if candidate is None:
+            self._heartbeat_compaction_retry = (prefix_identity, clock() + cooldown)
+            if recovering:
+                self._heartbeat_window_recovery_retry_at = clock() + recovery_delay
+                logger.warning(
+                    f"心跳上下文恢复暂缓: retry_after_seconds={recovery_delay}，原始事件页仍待交付"
+                )
+            return stored
+
+        persisted = heartbeat_session_history(candidate.payloads)
         namespace, subdir = archive_target_for_runtime(HEARTBEAT_RUNTIME_KEY)
-        result = prepare_subject_checkpoint(
-            [payload for payload in payloads if isinstance(payload, LLMPayload)],
-            command,
-            max_checkpoint_bytes=max_bytes,
-            archive_namespace=namespace,
-        )
-        workspace = self._heartbeat_workspace_path()
         await verify_subject_checkpoint_archives(
-            result.payloads, actor_consciousness_instance_id="chat_global",
-            service=self, workspace_path=workspace, namespace=namespace,
+            persisted,
+            actor_consciousness_instance_id="chat_global",
+            service=self,
+            workspace_path=workspace_path,
+            namespace=namespace,
             local_subdir=subdir,
         )
-        if wake_text:
-            # This turn and its checkpoint are staged together. The session
-            # must not get ahead of the raw inbox's verified delivery cursor.
-            response.payloads = result.payloads
-            acknowledge_subject_checkpoint(command, runtime_key=HEARTBEAT_RUNTIME_KEY)
-            self._register_heartbeat_live_context(result.payloads)
-            return True
-
-        persisted = heartbeat_session_history(result.payloads)
-        cancelled: asyncio.CancelledError | None = None
         try:
-            await save_heartbeat_rolling(
-                persisted, service=self, workspace_path=workspace,
-            )
-        except (Exception, asyncio.CancelledError) as exc:
-            # A store may commit and then lose its reply. Only exact readback
-            # can authorize installation; otherwise stop this beat before any
-            # later save can replace the committed checkpoint with old state.
+            await save_heartbeat_rolling(persisted, service=self, workspace_path=workspace_path)
+        except (Exception, asyncio.CancelledError) as error:
+            # A timed-out save may have committed. Install only an exact readback.
             try:
-                restored = await load_heartbeat_rolling(
-                    service=self, workspace_path=workspace,
-                )
+                restored = await load_heartbeat_rolling(service=self, workspace_path=workspace_path)
             except BaseException:
-                if isinstance(exc, asyncio.CancelledError):
-                    raise exc
+                if isinstance(error, asyncio.CancelledError):
+                    raise error
                 raise
             if heartbeat_snapshot_dict(restored) != heartbeat_snapshot_dict(persisted):
                 raise
-            if isinstance(exc, asyncio.CancelledError):
-                cancelled = exc
-        response.payloads = result.payloads
-        acknowledge_subject_checkpoint(command, runtime_key=HEARTBEAT_RUNTIME_KEY)
+            if isinstance(error, asyncio.CancelledError):
+                raise
+
+        self._heartbeat_compaction_retry = None
+        self._heartbeat_window_recovery_retry_at = 0.0
         logger.info(
             "心跳主体连续性检查点已耐久安装: "
-            f"checkpoint_id={result.checkpoint_id} revision={result.revision} "
-            f"released_groups={len(result.released_groups)}"
+            f"window_recovery={recovering} "
+            f"checkpoint_id={candidate.checkpoint_id} revision={candidate.revision} "
+            f"released_groups={len(candidate.released_groups)}"
         )
-        self._register_heartbeat_live_context(
-            list(getattr(response, "payloads", None) or [])
-        )
-        if cancelled is not None:
-            raise cancelled
-        return True
+        return persisted
 
     async def _run_heartbeat_tool_call_execution(
         self,
@@ -10063,7 +9114,7 @@ class LifeEngineService(BaseService):
         tool_call_id: str = "",
         source_occurrence_id: str = "",
         source_occurred_at: str = "",
-        compression_turn_required: bool = False,
+        plan_goal_occurrence_id: str = "",
     ) -> tuple[Any, bool]:
         """只执行心跳工具，不写事件/上下文 payload。
 
@@ -10072,8 +9123,6 @@ class LifeEngineService(BaseService):
         context-delivery receipts impossible to verify and would also diverge
         from the normal chatter tool path.
         """
-        if compression_turn_required and not is_context_stewardship_tool_name(tool_name):
-            return "当前轮需要先处理会话上下文容量，再调用其他工具。", False
         usable_cls = self._resolve_heartbeat_tool_class(registry, tool_name)
         if not usable_cls:
             return f"未知工具: {tool_name}", False
@@ -10095,6 +9144,8 @@ class LifeEngineService(BaseService):
             tool_instance._life_source_occurred_at = source_occurred_at
             tool_instance._life_source_instance_id = "chat_global"
             tool_instance._context_runtime_key = HEARTBEAT_RUNTIME_KEY
+            if plan_goal_occurrence_id:
+                tool_instance._life_plan_goal_occurrence_id = plan_goal_occurrence_id
             call_args = dict(args)
             if should_strip_auto_reason_argument(tool_instance.execute, call_args):
                 call_args.pop("reason", None)
@@ -10321,6 +9372,7 @@ class LifeEngineService(BaseService):
         heartbeat_run_id: str | None = None,
         model_turn_event_id: str | None = None,
         call_id_override: str = "",
+        plan_goal_occurrence_id: str = "",
     ) -> LifeEngineEvent | None:
         """执行一次心跳 tool call。"""
         tool_name, args = self._heartbeat_tool_call_metadata(call)
@@ -10349,14 +9401,6 @@ class LifeEngineService(BaseService):
             or getattr(call_event, "event_id", "")
             or f"heartbeat:{self._state.heartbeat_count}"
         )
-        compression_turn_required = has_compression_required_payload(
-            [
-                payload
-                for payload in (getattr(response, "payloads", None) or [])
-                if isinstance(payload, LLMPayload)
-            ]
-        )
-
         result_value, success = await self._run_heartbeat_tool_call_execution(
             tool_name,
             args,
@@ -10364,7 +9408,7 @@ class LifeEngineService(BaseService):
             tool_call_id=call_id,
             source_occurrence_id=source_occurrence_id,
             source_occurred_at=self._heartbeat_source_occurred_at(call_event),
-            compression_turn_required=compression_turn_required,
+            plan_goal_occurrence_id=plan_goal_occurrence_id,
         )
         self._append_heartbeat_tool_result_payload(
             response, call, tool_name, result_value
@@ -10394,6 +9438,7 @@ class LifeEngineService(BaseService):
         heartbeat_run_id: str | None = None,
         model_turn_event_id: str | None = None,
         call_id_overrides: Mapping[int, str] | None = None,
+        plan_goal_occurrence_id: str = "",
     ) -> int:
         """并行执行一组已判定安全的心跳 tool call，并按原顺序写回结果。"""
         prepared: list[
@@ -10426,14 +9471,6 @@ class LifeEngineService(BaseService):
             call_id = call_id or str(getattr(call_event, "event_id", "") or "")
             prepared.append((call, tool_name, args, call_event, call_id))
 
-        compression_turn_required = has_compression_required_payload(
-            [
-                payload
-                for payload in (getattr(response, "payloads", None) or [])
-                if isinstance(payload, LLMPayload)
-            ]
-        )
-
         if len(prepared) > 1:
             logger.info(
                 "life_engine 心跳并行执行工具批次: "
@@ -10453,7 +9490,7 @@ class LifeEngineService(BaseService):
                         or f"heartbeat:{self._state.heartbeat_count}"
                     ),
                     source_occurred_at=self._heartbeat_source_occurred_at(call_event),
-                    compression_turn_required=compression_turn_required,
+                    plan_goal_occurrence_id=plan_goal_occurrence_id,
                 )
                 for _, tool_name, args, call_event, call_id in prepared
             ),
@@ -10727,18 +9764,9 @@ class LifeEngineService(BaseService):
             return False
         if name == "nucleus_proactive_query":
             return False
-        if name == "author_self_continuity_checkpoint":
-            return True
         if name == "nucleus_todo":
             action = str(args.get("action") or "list").strip().lower()
             return action in {"write", "update_plan", "todo_write"}
-        if name == "nucleus_learn":
-            from ..learning.learn_tool import learn_call_counts_as_activity
-
-            return learn_call_counts_as_activity(
-                str(args.get("action") or ""),
-                args,
-            )
         return True
 
     def _update_heartbeat_idle_count(
@@ -10777,6 +9805,7 @@ class LifeEngineService(BaseService):
         heartbeat_deadline: float | None = None,
         raw_cursor_position: int | None = None,
         personal_events: tuple[LifeEvent, ...] = (),
+        session_mail_page: HeartbeatRawPage | None = None,
     ) -> HeartbeatModelResult:
         """调用 life 任务模型生成内部报文。
 
@@ -10798,7 +9827,7 @@ class LifeEngineService(BaseService):
             model_set=model_set,
             request_name="life_engine_heartbeat",
         )
-        self._install_heartbeat_context_recovery_hook(request)
+        install_context_budget_guard(request)
 
         system_prompt = await self._build_heartbeat_system_prompt()
         (
@@ -10807,7 +9836,11 @@ class LifeEngineService(BaseService):
         ) = heartbeat_delivery_identity(wake_context)
         request.add_payload(LLMPayload(ROLE.SYSTEM, Text(system_prompt)))
 
-        tools = self._get_nucleus_tools()
+        plan_event = next((event for event in personal_events if is_plan_event(event)), None)
+        tools = [
+            tool for tool in self._get_nucleus_tools()
+            if getattr(tool, "tool_name", "") != "nucleus_goal" or plan_event is not None
+        ]
         registry = ToolRegistry()
         for tool in tools:
             registry.register(tool)
@@ -10825,32 +9858,10 @@ class LifeEngineService(BaseService):
             service=self, workspace_path=workspace,
             namespace=archive_namespace, local_subdir=archive_subdir,
         )
-        request.payloads.extend(stored)
         wake_text = str(wake_context or "")
-        # Each newly accepted page starts its own turn, including when the
-        # previously delivered input had no model output.
-        request.payloads.append(
-            LLMPayload(ROLE.USER, Text(wake_text or HEARTBEAT_QUIET_TURN_TEXT))
-        )
-        self._register_heartbeat_live_context(list(request.payloads))
-        if raw_delivery_id:
-            request.register_context_delivery(
-                raw_delivery_id,
-                wake_text,
-                marker=raw_delivery_marker,
-            )
-            self._protect_heartbeat_raw_delivery(request, wake_text)
-
-        # 心跳请求超时与心跳间隔解耦：慢模型（长 prompt 的推理模型）单次可达上百秒，
-        # 沿用间隔值会把正常的慢响应当成超时反复重试。
+        # Each accepted page starts a new native turn after history maintenance.
+        current_input = LLMPayload(ROLE.USER, Text(wake_text or HEARTBEAT_QUIET_TURN_TEXT))
         timeout_seconds = _resolve_heartbeat_timeout(configured_timeout, model_set)
-
-        logger.debug(
-            f"life_engine heartbeat request: "
-            f"system_prompt_len={len(system_prompt)} "
-            f"session_payloads={len(stored)} "
-            f"tools_count={len(tools)}"
-        )
 
         personal = getattr(self, "_personal_opportunities", None)
         emergence = next(
@@ -10859,36 +9870,98 @@ class LifeEngineService(BaseService):
         ) if personal is not None else None
 
         care_guidance: str | None = None
+        plan_guidance = ""
+        if plan_event is not None:
+            path = Path(workspace) / "PLAN_START.md"
+            try:
+                plan_guidance = (await asyncio.to_thread(path.read_text, encoding="utf-8")).strip()
+            except FileNotFoundError:
+                plan_guidance = ""
 
-        async def send_with_state(holder: Any, *, first_delivery: bool = False) -> Any:
+        async def render_state_tail() -> str:
             nonlocal care_guidance
             suffix = await self.render_care_suffix(emergence)
-            if first_delivery and personal is not None and personal_events:
-                await personal.require_current_heartbeat(personal_events)
             if emergence is not None and care_guidance is None:
                 care_guidance = await render_care_emergence_prompt(
                     Path(workspace), occurrence_id=emergence.occurrence_id, receiver="心跳",
                 )
-            tail = "\n\n".join(part for part in (care_guidance, suffix) if part)
+            return "\n\n".join(part for part in (plan_guidance, care_guidance, suffix) if part)
+
+        async def send_with_state(
+            holder: Any, *, first_delivery: bool = False, prepared_tail: str | None = None,
+        ) -> Any:
+            tail = await render_state_tail() if prepared_tail is None else prepared_tail
+            if first_delivery and personal is not None and personal_events:
+                await personal.require_current_heartbeat(personal_events)
             if not tail:
                 return await holder.send(stream=False)
             return await holder.send(stream=False, tail_user_text=tail)
 
+        first_tail = await render_state_tail()
+        pinned_payloads = list(request.payloads)
+        projected_payloads = [*pinned_payloads, *stored, current_input]
+        if first_tail:
+            projected_payloads.append(LLMPayload(ROLE.USER, Text(first_tail)))
+        async def maintain_history(*, recovering: bool = False) -> bool:
+            nonlocal stored
+            maintained = await self._compact_heartbeat_history_if_needed(
+                stored,
+                projected_payloads=projected_payloads,
+                model_set=model_set,
+                task_name=task_name,
+                system_prompt=system_prompt,
+                workspace_path=workspace,
+                heartbeat_deadline=heartbeat_deadline,
+                timeout_seconds=timeout_seconds,
+                recovering=recovering,
+            )
+            if maintained is stored:
+                return False
+            stored = maintained
+            return True
+
+        automatic_compaction = getattr(
+            getattr(cfg, "chatter", None), "context_stewardship_enabled", True,
+        )
+        recovering = automatic_compaction and self._heartbeat_window_recovery_required
+        reduced = await maintain_history(recovering=recovering)
+        if recovering and not reduced:
+            return self._heartbeat_unresolved_window_overflow()
+        request.payloads[:] = [*pinned_payloads, *stored, current_input]
+        if raw_delivery_id:
+            request.register_context_delivery(raw_delivery_id, wake_text, marker=raw_delivery_marker)
+            self._protect_heartbeat_raw_delivery(request, wake_text)
+
+        logger.debug(
+            f"life_engine heartbeat request: "
+            f"system_prompt_len={len(system_prompt)} "
+            f"session_payloads={len(stored)} "
+            f"tools_count={len(tools)}"
+        )
+
         async def _send_heartbeat_request() -> Any:
             return await _await_with_heartbeat_deadline(
-                lambda: send_with_state(request, first_delivery=True),
+                lambda: send_with_state(request, first_delivery=True, prepared_tail=first_tail),
                 deadline=heartbeat_deadline,
                 stage="initial_request",
                 per_call_timeout=timeout_seconds,
             )
 
-        reset_subject_context_recovery_marker(request)
         try:
-            response = await _send_heartbeat_request()
+            try:
+                response = await _send_heartbeat_request()
+            except LLMError as first_error:
+                if not automatic_compaction or not is_subject_window_overflow_error(first_error):
+                    raise
+                self._heartbeat_window_recovery_required = True
+                if not await maintain_history(recovering=True):
+                    raise
+                request.payloads[:] = [*pinned_payloads, *stored, current_input]
+                response = await _send_heartbeat_request()
         except (HeartbeatBudgetExhausted, PersonalOpportunityInputChanged):
             raise
         except Exception as e:
-            if self._is_heartbeat_window_overflow_error(e):
+            if is_subject_window_overflow_error(e):
                 logger.warning(
                     f"心跳请求超过模型窗口，本拍未交付: {e}"
                 )
@@ -10904,7 +9977,7 @@ class LifeEngineService(BaseService):
                         model_set=fallback_model_set,
                         request_name="life_engine_heartbeat_fallback",
                     )
-                    self._install_heartbeat_context_recovery_hook(fallback_request)
+                    install_context_budget_guard(fallback_request)
                     # 复制 payloads 到 fallback request
                     fallback_request.payloads.extend(request.payloads)
                     if raw_delivery_id:
@@ -10924,7 +9997,7 @@ class LifeEngineService(BaseService):
                 except (HeartbeatBudgetExhausted, PersonalOpportunityInputChanged):
                     raise
                 except Exception as fallback_exc:
-                    if self._is_heartbeat_window_overflow_error(fallback_exc):
+                    if is_subject_window_overflow_error(fallback_exc):
                         logger.warning(
                             "心跳 utility 降级仍超过模型窗口: "
                             f"{fallback_exc}"
@@ -10936,23 +10009,8 @@ class LifeEngineService(BaseService):
                 logger.error(f"Heartbeat request failed after all retries: {e}")
                 raise
 
-        def prepare_model_response(model_response: Any) -> None:
-            if consume_subject_context_recovery_marker(model_response):
-                max_groups, max_bytes = self._heartbeat_compaction_list_limits()
-                model_response.payloads = ensure_compression_required_appended(
-                    model_response.payloads,
-                    trigger_chars=0,
-                    max_groups=max_groups,
-                    max_bytes=max_bytes,
-                    force=True,
-                )
-            self._register_heartbeat_live_context(
-                list(getattr(model_response, "payloads", None) or []),
-            )
-
-        prepare_model_response(response)
+        self._heartbeat_window_recovery_required = False
         max_rounds = max(1, int(cfg.settings.max_rounds_per_heartbeat))
-        checkpoint_feedback_sent = False
         last_text = ""
         final_response_observed = False
         heartbeat_tool_calls: list[tuple[str, dict[str, Any]]] = []
@@ -10981,6 +10039,10 @@ class LifeEngineService(BaseService):
             raise PerceptionDeliveryUnverified(
                 "heartbeat model did not receive the exact raw event page"
             )
+        goal_scope = (
+            {"plan_goal_occurrence_id": plan_event.occurrence_id}
+            if plan_event is not None and raw_receipt is not None else {}
+        )
 
         for turn_index in range(max_rounds):
             try:
@@ -11006,10 +10068,15 @@ class LifeEngineService(BaseService):
                     turn_index=turn_index,
                 )
             )
+            if turn_index == 0 and personal is not None and session_mail_page is not None:
+                await personal.record_heartbeat_mail_seen(
+                    session_mail_page,
+                    wake_text=wake_text,
+                    raw_receipt=raw_receipt,
+                    final_request_id=str(getattr(response, "final_request_id", "") or ""),
+                    final_attempt_id=str(getattr(response, "final_attempt_id", "") or ""),
+                )
             isolate_model_checkpoint_output(response)
-            self._register_heartbeat_live_context(
-                list(getattr(response, "payloads", None) or []),
-            )
             self._print_heartbeat_decision_panel(response, turn_index=turn_index)
 
             logger.debug(
@@ -11018,18 +10085,9 @@ class LifeEngineService(BaseService):
             )
 
             if not call_list:
-                if not has_compression_required_payload(
-                    getattr(response, "payloads", None) or []
-                ):
-                    last_text = turn_text
-                    final_response_observed = True
-                    break
-                if checkpoint_feedback_sent or turn_index + 1 >= max_rounds:
-                    return self._heartbeat_unresolved_window_overflow()
-                response.add_payload(
-                    LLMPayload(ROLE.USER, Text(HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT))
-                )
-                checkpoint_feedback_sent = True
+                last_text = turn_text
+                final_response_observed = True
+                break
 
             # Text attached to a tool-bearing response is non-terminal.  It
             # may describe an intention before the tool actually fails, so it
@@ -11061,6 +10119,7 @@ class LifeEngineService(BaseService):
                         heartbeat_run_id=heartbeat_run_id,
                         model_turn_event_id=model_turn_event.event_id,
                         call_id_overrides=call_id_overrides,
+                        **goal_scope,
                     )
                     continue
 
@@ -11072,11 +10131,11 @@ class LifeEngineService(BaseService):
                         heartbeat_run_id=heartbeat_run_id,
                         model_turn_event_id=model_turn_event.event_id,
                         call_id_override=call_id_overrides.get(id(call), ""),
+                        **goal_scope,
                     )
 
             round_results = _heartbeat_tool_results(response)[result_count_before:]
             self._print_heartbeat_receipt_panel(round_results)
-            await self._apply_heartbeat_subject_checkpoint(response, wake_text=wake_text)
             if any(
                 str(getattr(call, "name", "") or "").endswith("nucleus_rest_heartbeat")
                 for call in call_list
@@ -11090,8 +10149,6 @@ class LifeEngineService(BaseService):
             last_round_outcomes = _heartbeat_tool_round_outcomes(
                 call_list, round_results
             )
-            if not call_list:
-                last_round_outcomes = ["context_checkpoint_required:no_tool_call"]
             progress = _heartbeat_tool_round_progress(call_list, round_results)
             successful_progress = progress.has_successful_mutation or (
                 progress.has_success
@@ -11152,7 +10209,6 @@ class LifeEngineService(BaseService):
                 )
                 self._protect_heartbeat_raw_delivery(current_response, wake_text)
 
-            reset_subject_context_recovery_marker(current_response)
             # A new attempt must earn its own exact receipt.  If preflight,
             # retry, timeout, or cancellation prevents that attempt, an earlier
             # response cannot authorize this heartbeat's consumption commit.
@@ -11205,16 +10261,10 @@ class LifeEngineService(BaseService):
                         stage="followup_backoff",
                     )
                     response = await _send_followup_request()
-                prepare_model_response(response)
-                if has_compression_required_payload(getattr(response, "payloads", None) or []):
-                    self._discard_pending_heartbeat_memory_deliveries(
-                        pending_memory_deliveries
-                    )
-                else:
-                    await self._commit_heartbeat_memory_deliveries(
-                        response,
-                        pending_memory_deliveries,
-                    )
+                await self._commit_heartbeat_memory_deliveries(
+                    response,
+                    pending_memory_deliveries,
+                )
                 if raw_delivery_id:
                     raw_receipt = self._heartbeat_raw_receipt(
                         response,
@@ -11253,7 +10303,7 @@ class LifeEngineService(BaseService):
                 self._discard_pending_heartbeat_memory_deliveries(
                     pending_memory_deliveries
                 )
-                if self._is_heartbeat_window_overflow_error(followup_exc):
+                if is_subject_window_overflow_error(followup_exc):
                     logger.warning(
                         "心跳续轮超过模型窗口: "
                         f"{followup_exc}"
@@ -11329,9 +10379,7 @@ class LifeEngineService(BaseService):
             last_text = ""
 
         response_payloads = getattr(response, "payloads", None) or []
-        if stop_reason == "window_overflow" or has_compression_required_payload(
-            response_payloads
-        ):
+        if stop_reason == "window_overflow":
             return self._heartbeat_unresolved_window_overflow()
         # Kernel responses hold the native conversation before wire-only
         # context trimming. The current raw USER page stays in that session.
@@ -11339,7 +10387,6 @@ class LifeEngineService(BaseService):
         if not wake_text and session and session[-1].role == ROLE.USER:
             # A timer tick with no model output adds no session history.
             session = []
-        unregister_live_context(HEARTBEAT_RUNTIME_KEY)
         return HeartbeatModelResult(
             last_text,
             perception_receipt,
@@ -11431,7 +10478,6 @@ class LifeEngineService(BaseService):
         )
         self._pending_events = pending
         self._event_history = history
-        self._restore_inner_dialogue_ledger()
         try:
             await self.catch_up_subconscious_ingest()
         except (SubconsciousLedgerGap, SubconsciousIngestStoreUnavailable):
@@ -11814,11 +10860,11 @@ class LifeEngineService(BaseService):
 
         if self._proactive_authority is not None:
             initiative_task = get_task_manager().create_task(
-                self._initiative_reencounter_loop(),
-                name="life_engine_initiative_reencounter",
+                self._outreach_delivery_loop(),
+                name="life_engine_outreach_delivery",
                 daemon=True,
             )
-            self._initiative_reencounter_task_id = initiative_task.task_id
+            self._outreach_delivery_task_id = initiative_task.task_id
 
         if self._opportunity_runtime is not None:
             opportunity_task = get_task_manager().create_task(
@@ -11955,6 +11001,11 @@ class LifeEngineService(BaseService):
                     "error_type": type(exc).__name__,
                 }
             else:
+                if self.session_mailbox is not None:
+                    try:
+                        await self._close_session_mail_stream()
+                    except Exception as exc:  # noqa: BLE001 - release other consumers too
+                        shutdown_errors.append(exc)
                 self._opportunity_runtime = None
                 self._personal_opportunities = None
 
@@ -12016,10 +11067,10 @@ class LifeEngineService(BaseService):
         await self._await_managed_task(self._memory_index_task_id, timeout=10.0)
         self._memory_index_task_id = None
         await self._await_managed_task(
-            self._initiative_reencounter_task_id,
+            self._outreach_delivery_task_id,
             timeout=5.0,
         )
-        self._initiative_reencounter_task_id = None
+        self._outreach_delivery_task_id = None
         await self._await_managed_task(
             self._learning_maintenance_task_id,
             timeout=10.0,
@@ -12123,7 +11174,7 @@ class LifeEngineService(BaseService):
     async def _run_heartbeat_round(
         self,
         *,
-        collect_background_agents: bool,
+        collect_background_missions: bool,
     ) -> tuple[str, HeartbeatRawPage | None]:
         """Run one serialized heartbeat transaction."""
         async with self._heartbeat_run_lock:
@@ -12179,8 +11230,7 @@ class LifeEngineService(BaseService):
                     return "", None
 
             try:
-                if collect_background_agents:
-                    await self._collect_background_agent_results()
+                if collect_background_missions:
                     await self._collect_background_mission_results()
 
                 prepared = await self._prepare_heartbeat_context()
@@ -12208,6 +11258,9 @@ class LifeEngineService(BaseService):
                 )
                 personal = getattr(self, "_personal_opportunities", None)
                 personal_events = personal.heartbeat_opportunities(prepared.events) if personal else ()
+                session_mail_page = prepared if any(
+                    is_session_mail(event, recipient="heartbeat") for event in personal_events
+                ) else None
                 try:
                     model_result = await asyncio.wait_for(
                         self._run_heartbeat_model(
@@ -12218,6 +11271,7 @@ class LifeEngineService(BaseService):
                                 prepared.cursor.position if prepared.cursor is not None else None
                             ),
                             **({"personal_events": personal_events} if personal_events else {}),
+                            **({"session_mail_page": session_mail_page} if session_mail_page else {}),
                         ),
                         timeout=_heartbeat_llm_budget,
                     )
@@ -12254,14 +11308,7 @@ class LifeEngineService(BaseService):
                         except Exception as mark_exc:  # noqa: BLE001
                             logger.warning(f"多写者 heartbeat 超时释放异常: {mark_exc}")
                     return "", prepared
-                finally:
-                    unregister_live_context(HEARTBEAT_RUNTIME_KEY)
                 model_reply = model_result.text
-                await self._record_model_reply(
-                    model_reply,
-                    heartbeat_run_id=heartbeat_run_id,
-                    persist=False,
-                )
                 if model_result.compression_unresolved:
                     logger.warning(
                         f"life_engine 心跳 #{self._state.heartbeat_count} "
@@ -12271,6 +11318,11 @@ class LifeEngineService(BaseService):
                         recoverable_on_shared_conflict=True
                     )
                     return str(model_reply or ""), prepared
+                await self._record_model_reply(
+                    model_reply,
+                    heartbeat_run_id=heartbeat_run_id,
+                    persist=False,
+                )
                 await self._commit_heartbeat_context(
                     prepared,
                     model_reply,
@@ -12614,7 +11666,7 @@ class LifeEngineService(BaseService):
                 prepared_round: HeartbeatRawPage | None = None
                 try:
                     model_reply, prepared_round = await self._run_heartbeat_round(
-                        collect_background_agents=True,
+                        collect_background_missions=True,
                     )
                     injected_content = prepared_round.content if prepared_round else ""
                     transient_model_failures = 0
@@ -12743,7 +11795,7 @@ class LifeEngineService(BaseService):
 
         try:
             model_reply, prepared = await self._run_heartbeat_round(
-                collect_background_agents=False,
+                collect_background_missions=False,
             )
 
             logger.info(

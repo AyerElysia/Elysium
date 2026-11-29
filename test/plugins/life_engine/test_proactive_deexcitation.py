@@ -10,12 +10,6 @@ import pytest
 
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.curiosity import CuriositySignal
-from plugins.life_engine.prompts.sections import (
-    DEFAULT_HEARTBEAT_SECTIONS,
-    CuriositySection,
-    OpportunitySection,
-    SectionContext,
-)
 from plugins.life_engine.service import LifeEngineService
 from plugins.life_engine.service.event_builder import EventType, LifeEngineEvent
 
@@ -54,7 +48,7 @@ def test_subject_chosen_proactive_command_resets_idle(tmp_path: Path) -> None:
     service._state.idle_heartbeat_count = 7
 
     service._update_heartbeat_idle_count(
-        [("nucleus_proactive_command", {"action": "attention.note"})]
+        [("nucleus_care_pool", {"action": "update"})]
     )
 
     assert service._state.idle_heartbeat_count == 0
@@ -67,21 +61,7 @@ def test_legacy_impulse_engine_has_no_runtime_surface(tmp_path: Path) -> None:
     assert not hasattr(service, "_impulse_engine")
 
 
-def test_default_heartbeat_has_one_opportunity_page() -> None:
-    section_ids = [section.section_id for section in DEFAULT_HEARTBEAT_SECTIONS]
-
-    assert section_ids.count("opportunity_page") == 1
-    assert "recent_handwritten_diaries" in section_ids
-    assert "todo_board" in section_ids
-    assert "capability_catalog" in section_ids
-    assert "attention_opportunity" not in section_ids
-    assert "file_care_opportunity" not in section_ids
-    assert "thought_streams" not in section_ids
-    assert "curiosity" not in section_ids
-    assert "leisure_opportunities" not in section_ids
-
-
-def test_attention_opportunity_merges_clues_without_action_choice(
+def test_opportunity_page_omits_retired_attention_clues(
     tmp_path: Path,
 ) -> None:
     service = _service(tmp_path)
@@ -117,54 +97,20 @@ def test_attention_opportunity_merges_clues_without_action_choice(
             )
         )
     )
-    ctx = SectionContext(
-        service=service,
-        config=service.plugin.config,
-        today_str="2026-08-06",
+    page = asyncio.run(
+        service._opportunity_bus.collect_and_render(config=service.plugin.config)
     )
-
-    text = asyncio.run(OpportunitySection().render(ctx))
-
-    assert text is not None
+    assert page is not None
+    text = page.text
     assert "### 机会页" in text
-    assert "#### 你留下的线索" in text
+    assert "#### 你留下的线索" not in text
     assert "#### 可见机会" in text
-    assert text.count("那段旋律") == 1
+    assert "那段旋律" not in text
     assert "雨声里的停顿" in text or "那一刻为什么沉默" in text
     assert "好奇牵引" not in text
     assert "nucleus_manage_thought_stream" not in text
     assert "action=create" not in text
     assert "get_skill" not in text
-    assert "不是系统新建议" in text
-
-
-def test_legacy_curiosity_section_has_no_subject_attribution_or_adoption_guide(
-    tmp_path: Path,
-) -> None:
-    service = _service(tmp_path)
-    asyncio.run(
-        service._get_curiosity_engine().save_signal(
-            CuriositySignal(
-                active=True,
-                anchor="仍有一个可检查的停顿",
-                unknown="停顿前后发生了什么？",
-            )
-        )
-    )
-    ctx = SectionContext(
-        service=service,
-        config=service.plugin.config,
-        today_str="2026-08-06",
-    )
-
-    text = asyncio.run(CuriositySection().render(ctx))
-
-    assert text is not None
-    assert "认知机会候选" in text
-    assert "不是你的好奇" in text
-    assert "同一主体" not in text
-    assert "absorb_curiosity" not in text
-    assert "nucleus_manage_thought_stream" not in text
 
 
 @pytest.mark.parametrize(

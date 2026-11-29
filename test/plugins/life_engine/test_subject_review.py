@@ -38,7 +38,6 @@ from plugins.life_engine.storage.subject_contracts import (
     SubjectDocumentHead,
     SubjectDocumentVersion,
 )
-from src.kernel.llm.context_delivery import EffectiveContextReceipt
 
 
 def _workspace(tmp_path: Path) -> None:
@@ -370,8 +369,6 @@ async def test_review_opportunity_is_bounded_and_offer_has_cooldown(
     assert first["due_count"] == 3
     assert all(len(item["content_sha256"]) == 64 for item in first["documents"])
     assert second["due_count"] == 0
-    prompt = await scheduler.get_subject_review_prompt()
-    assert prompt == ""
     assert scheduler.get_state()["subject_review"]["authority_status"] == (
         "migration_required"
     )
@@ -401,10 +398,6 @@ async def test_memory_engineering_pressure_invites_review_without_auto_deletion(
     assert item["review_pressure_bytes"] == (CONTINUITY_MEMORY_REVIEW_PRESSURE_BYTES)
     assert item["review_pressure_reached"] is True
     assert item["pressure_semantics"] == "engineering_review_only"
-    prompt = await scheduler.get_subject_review_prompt()
-    assert "不授权自动删除" in prompt
-    assert "nucleus_memory_continuity_review" in prompt
-    assert "nucleus_create_memory_boundary" not in prompt
     assert memory.exists()
 
 
@@ -443,11 +436,6 @@ async def test_memory_above_soft_target_without_index_invites_structural_review(
     )
     assert health_item["due"] is True
     assert health_item["continuity_index_state"] == "absent"
-    prompt = await scheduler.get_subject_review_prompt()
-    assert "不判断任何记忆是否重要" in prompt
-    assert "nucleus_memory_continuity_review" in prompt
-    assert "text_edits" in prompt
-    assert "nucleus_create_memory_boundary_from_subject_range" not in prompt
 
     await scheduler.record_subject_review_outcome(
         target_path="MEMORY.md",
@@ -497,7 +485,7 @@ async def test_explicit_boundary_index_suppresses_absence_review_signal(
     assert item["due"] is False
 
 
-async def test_historical_memory_candidate_is_reoffered_as_audit_only(
+async def test_review_snapshot_preserves_historical_memory_candidate(
     tmp_path: Path,
 ) -> None:
     for path in ("SOUL.md", "USER.md", "MEMORY.md"):
@@ -525,77 +513,8 @@ async def test_historical_memory_candidate_is_reoffered_as_audit_only(
     )
     assert memory["due"] is True
     assert memory["due_reasons"] == ["candidate_decision_pending"]
-    prompt = await scheduler.get_subject_review_prompt()
-    pending = scheduler.get_pending_subject_review_offer()
-    assert "只保留为迁移审计证据" in prompt
-    assert "不能再被决定、接受或自动转换" in prompt
-    assert "nucleus_memory_continuity_review" in prompt
-    assert "nucleus_learn" in prompt
-    assert "nucleus_read_subject_candidate" not in prompt
-    assert "旧候选读/决定入口完成兼容处理" not in prompt
-    assert "主体候选决定工具接受" not in prompt
-    assert pending is not None
-
-    identity = str(pending["delivery_id"])
-    receipt = EffectiveContextReceipt(
-        delivery_id=identity,
-        exact_present=True,
-        expected_utf8_bytes=100,
-        expected_sha256="d" * 64,
-        effective_utf8_bytes=100,
-        effective_sha256="d" * 64,
-        part_kind="text",
-    )
-    assert await scheduler.commit_subject_review_offer_delivery(identity, receipt)
-    assert (await scheduler.get_subject_review_snapshot())["due_count"] == 0
-
-
-async def test_review_invitation_cooldown_starts_only_after_exact_delivery(
-    tmp_path: Path,
-) -> None:
-    _workspace(tmp_path)
-    scheduler = _scheduler(tmp_path)
-
-    prompt = await scheduler.get_subject_review_prompt()
-    pending = scheduler.get_pending_subject_review_offer()
-    assert prompt
-    assert pending is not None
-    assert pending["delivery_marker"] in prompt
-    assert (await scheduler.get_subject_review_snapshot())["due_count"] == 3
-
-    identity = str(pending["delivery_id"])
-    missing = EffectiveContextReceipt(
-        delivery_id=identity,
-        exact_present=False,
-        expected_utf8_bytes=100,
-        expected_sha256="a" * 64,
-        effective_utf8_bytes=None,
-        effective_sha256=None,
-        part_kind="text",
-    )
-    assert (
-        await scheduler.commit_subject_review_offer_delivery(identity, missing) is False
-    )
-    assert (await scheduler.get_subject_review_snapshot())["due_count"] == 3
-
-    prompt = await scheduler.get_subject_review_prompt()
-    pending = scheduler.get_pending_subject_review_offer()
-    assert pending is not None and pending["delivery_marker"] in prompt
-    identity = str(pending["delivery_id"])
-    delivered = EffectiveContextReceipt(
-        delivery_id=identity,
-        exact_present=True,
-        expected_utf8_bytes=100,
-        expected_sha256="b" * 64,
-        effective_utf8_bytes=100,
-        effective_sha256="b" * 64,
-        part_kind="text",
-    )
-    assert (
-        await scheduler.commit_subject_review_offer_delivery(identity, delivered)
-        is True
-    )
-    assert (await scheduler.get_subject_review_snapshot())["due_count"] == 0
+    assert memory["last_candidate_id"] == "subject-candidate-memory-1"
+    assert memory["last_candidate_sha256"] == "c" * 64
 
 
 async def test_memory_pressure_acknowledgement_waits_for_bounded_growth(
