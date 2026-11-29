@@ -204,9 +204,9 @@ Life Event（追加式发生历史）
 ## 7. 认知机会、主体主动性与叙事
 
 - `CuriosityEngine` 只生成有来源的 `epistemic_opportunity` 外部候选，不宣称主体已经好奇；
-- `initiative/` 保存活跃意识明确写下的 `InitiativeSeed`，并支持一次性重新相遇；它没有分数、周期任务、目标 stream 或预写回复；
+- 旧 `InitiativeSeed` 可按原记号查询。当前由回望、在意点、预约、计划和 Session 邮件分别承接唤醒和后续活动。
 - 真正行动时，当前意识分别选择对象 `audience_ref` 与物理表面 `surface_ref`；来源实例不会锁定未来平台，跨平台身份只接受显式 `canonical_person_key`；
-- 目标表达实例在该表面的真实上下文中重新决定表达或沉默，`life_send_text` 只作用于当前表面；
+- 主意识用 `action-life_send_to` 向明确选定的会话发文本，用 `action-life_send_text` 回复当前会话。
 - 旧 `AutonomyIntent`、延迟续话以及 `nucleus_tell_dfc` 最近流唤醒的实现类已删除，且不为该名字保留退役/拒绝占位；旧快照只读，不再注册、恢复调度或产生新主体决定；
 - Narrative Store 追加记录叙事事件，自传投影由主体通过工具主动沉淀；
 - 系统只提供机会、连续性、可达事实与安全回执，不替爱莉决定什么时候行动、面向谁或什么对她有意义。

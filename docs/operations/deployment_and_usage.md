@@ -105,6 +105,14 @@ main.py
 
 `config/` 下的实际配置文件默认被 Git 忽略，仓库只跟踪少量 `.example`。因此新机器不能假设能从 Git 直接取得现有运行配置，也不要把 API Key、App Secret 等密钥提交到仓库。
 
+Life Engine 的 `[chatter]` 中，`context_stewardship_enabled` 开关两个 Session 的轮次间自动压缩，`context_pressure_ratio` 设置触发比例，`context_compaction_keep_recent_tokens` 设置保留近期完整轮次的参考预算，`context_checkpoint_cooldown_seconds` 控制压缩失败后的冷却时间。 `context_compaction_attempt_timeout_seconds` 规定主意识专用压缩和心跳超窗恢复的单次作者调用时限。心跳恢复暂缓的间隔取它与 `context_checkpoint_cooldown_seconds` 的较短值。主意识与心跳使用各自的任务预算、快照和归档。原有快照可直接读回。见[主体上下文连续性与自述检查点](../architecture/主体上下文连续性与自述检查点.md)。
+
+需要启用计划池与内部通信时，在已使用统一机会运行时的部署设置 `[opportunity].session_mail_enabled = true` 和 `plans_enabled = true`。容量通过 `plan_pool_capacity` 调整，续跑秒数通过 `plan_resume_seconds` 调整。计划的每日暂停时段使用 `plan_blocked_windows`。将需要编辑的模板复制到主体工作区同名文件，并在上线后核对两个工具清单、成功和失败报告的接收回执。功能可按相反顺序关闭，已保存事件、计划和报告继续保留。上线时核对启动日志里的 `主动机会扩展已接入`，其中同时显示计划池和信箱的实际状态。使用 TOML 自动更新的部署，核对文件里两个启用值仍为 true。见[计划池与 Session 通信](../architecture/计划池与Session通信.md)。
+
+主动发送上线核对时，检查 `CARE_EMERGENCE.md` 和 `REVISIT.md` 的工作区覆盖版与默认模板，主意识工具应包含 `action-life_send_to`。在隔离适配器中验证唤醒来源与发送目标各自归因。用已授权目标核对定向投递回执，并检查 QQ 送达未知时同对象的替代渠道是否清楚可查。历史关注、意向与外联回执仍按原账本定位。见[主体主动性与外联](../architecture/主体主动性与外联.md)。
+
+
+
 ---
 
 ## 3. 环境要求
@@ -337,7 +345,7 @@ MySQL 模式并不意味着把 Chroma 或媒体字节强行塞入关系表：Lif
 
 对于已接入统一聊天事件协议的 Core 消息，应按该协议的 `metadata.chat.message_id`、`metadata.provider_identity.message_id` 及明确登记的等价映射核对来源。未命中 ID 时先标记“尚未建立该映射”，不能仅凭字符串扫描就断言所有历史归因不存在；旧协议、嵌入式序列化、其它表/归档与不同通道仍须按实际合同检查。不得把看似相近的正文、时间或本地编号自动合并成同一经历。保全两端原记录和映射证据后，由明确的迁移步骤处理重复、冲突和回放顺序。
 
-`action-report_state` 的提交目标是不可变 Life Event 与 World assertion，用于记录有来源的场景、关系或状态观察；它不是 `MEMORY.md` 主体文档写入。要修改 MySQL 中的 `MEMORY.md` current head，聊天意识必须走下述主体候选复盘与明确接受流程，不能把 World assertion 回执表述为主体文档已更新。
+语音、直播和 Minecraft 的 `action-report_state` 提交不可变 Life Event 与 World assertion，用于记录有来源的场景、关系或状态观察。要修改 MySQL 中的 `MEMORY.md` current head，聊天意识必须走下述主体候选复盘与明确接受流程，并以主体文档提交回执确认。
 
 用户昵称、平台账号归属和跨平台人物键也属于运行数据，不应硬编码为 `config.toml` 中的个人记录。适配器配置只保留通用解析能力、权限策略和空的兼容 alias 列表；入站平台 ID、昵称、群名片及已确认的人物归属由 Core 的 `PersonInfo` 数据库记录承载。MySQL 模式下不得把插件配置 alias 当成用户数据权威；若旧部署曾填写具体 alias，应在确认相应数据库记录已存在后清空，并保留迁移/审计证据。
 
@@ -540,6 +548,12 @@ temp = 0.7
 - `embedding`：向量模型；当前生产注册表要求任务非空，暂不启用时应配置一个经过验证的模型或显式关闭其消费子系统，不能留下空路由。
 
 切换文本 Provider 时应按任务逐项变更，不能全局替换现有模型别名。尤其要保留 `expression`、`vision`、`voice`、`tts` 和 `embedding` 的能力边界，除非新 Provider 已分别完成图片、ASR、TTS 与 Embeddings 契约验收。直播场景复用 `expression`（导演配置默认 `actor`），不再使用独立的 `tasks.live`。Provider 套餐若限制调用场景（例如仅授权 AI 编程工具），部署者还必须先核对服务条款；配置可解析不代表业务用途已获授权。
+
+2026-11-26 Spark 主意识试运行将 `glm-5.3-flash` 放在 `tasks.expression.models` 首位，并在该模型的任务参数里启用低档思考（`thinking.type = "enabled"`、`reasoning_effort = "low"`）。切换前已验证图片、原生工具调用及工具结果回传。重启后通过 Ayla 内部试聊，确认实际请求使用该模型并成功发送消息。以模型请求轨迹核对实际命中的型号、工具调用和思考字段，以发送日志核对送达及端到端耗时。
+
+同日 13:17 起，Spark 表达链调整为 `gemini-3.8-flash` → `minimax-m3.1-flash` → `gemini-4-hydrogen`，均配置 `reasoning_effort = "low"`。含图片的请求按注册表能力在两条 Gemini 路线间回退。重启后飞书群已收到 Gemini 3.8 Flash 通过发送工具发出的消息。另有一轮前两条路线超时，同一请求回退到 Gemini 4 Hydrogen 后飞书确认送达。
+
+同日 14:14 起，Spark 表达链恢复 `gemini-4-hydrogen` 优先，随后按 `gemini-3.8-flash`、`minimax-m3.1-flash` 回退，三个表达候选均保留低档思考。重启后请求轨迹与飞书发送日志证实 Gemini 4 Hydrogen 已实际命中并送达。
 
 示例：
 
