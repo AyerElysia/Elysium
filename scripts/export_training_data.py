@@ -54,6 +54,8 @@ AGENT_REQUEST_NAMES = {
 VERBOSE_TOOL_NAMES = {
     "nucleus_read_file",
     "tool-nucleus_read_file",
+    "bash",
+    "tool-bash",
     "nucleus_bash",
     "tool-nucleus_bash",
 }

@@ -17,7 +17,7 @@ from plugins.life_engine.tools import ALL_TOOLS
 
 # 与 chatter.py `_build_primary_tool_guide` 核心工具文案对齐（注册名 = schema 名）
 _CHAT_GUIDE_TOOLS = {
-    "tool-nucleus_bash",  # 查看或操作电脑终端
+    "bash",
     "tool-nucleus_read_file",
     "tool-nucleus_grep_file",
     "tool-nucleus_edit_file",
@@ -73,7 +73,7 @@ def test_manifest_kind_declared(kind: str) -> None:
     """已声明的意识类型必须能取到清单（未声明的 kind 抛 KeyError 是设计）。"""
     manifest = get_tool_manifest(kind)
     assert isinstance(manifest, list)
-    assert all(name.startswith(("tool-", "action-")) for name in manifest)
+    assert all(name == "bash" or name.startswith(("tool-", "action-")) for name in manifest)
 
 
 @pytest.mark.parametrize("kind", ["chat", "livestream", "voice_live"])
@@ -81,6 +81,7 @@ def test_consciousness_manifests_restrict_direct_delivery_to_main_chat(kind: str
     manifest = set(get_tool_manifest(kind))
     assert "tool-nucleus_proactive_query" in manifest
     assert ("action-life_send_to" in manifest) == (kind == "chat")
+    assert ("bash" in manifest) == (kind == "chat")
     assert {
         "tool-nucleus_manage_thought_stream",
         "tool-nucleus_manage_attention_thread",
@@ -102,16 +103,19 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
         "nucleus_download", "life_run_agent", "nucleus_schedule",
         "nucleus_learn", "nucleus_write_narrative",
         "nucleus_mkdir", "nucleus_run_agent", "inspect_media", "nucleus_view_screen",
-        "nucleus_proactive_command", "inner_dialogue",
+        "nucleus_proactive_command", "inner_dialogue", "nucleus_bash",
     }
     assert {f"tool-{name}" for name in retired}.isdisjoint(get_tool_manifest("chat"))
     heartbeat = {tool.tool_name for tool in heartbeat_tool_classes()}
     assert retired.isdisjoint(heartbeat)
+    assert "bash" not in heartbeat
     assert "nucleus_glob_file" in heartbeat
     assert "life_send_to" not in heartbeat
 
     manifest = json.loads(Path("plugins/life_engine/manifest.json").read_text(encoding="utf-8"))
-    assert retired.isdisjoint(item["component_name"] for item in manifest["include"])
+    components = {item["component_name"] for item in manifest["include"]}
+    assert retired.isdisjoint(components)
+    assert "bash" in components
 
     plugin = LifeEnginePlugin.__new__(LifeEnginePlugin)
     plugin.config = LifeEngineConfig()
@@ -122,7 +126,7 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
     }
     assert "life_send_to" in names
     assert retired.isdisjoint(names)
-    assert {"nucleus_appointment", "nucleus_glob_file", "nucleus_save_media", "recognize_voice"} <= names
+    assert {"bash", "nucleus_appointment", "nucleus_glob_file", "nucleus_save_media", "recognize_voice"} <= names
 
 
 def test_stream_bound_wake_and_followup_are_not_registered() -> None:
@@ -138,6 +142,23 @@ def test_stream_bound_wake_and_followup_are_not_registered() -> None:
     assert "nucleus_browser_fetch" in component_names
     assert "nucleus_web_search" in component_names
     assert "nucleus_web" not in component_names
+
+
+@pytest.mark.parametrize(
+    ("kind", "exposed"),
+    [("code", True), ("custom", True), ("research", False),
+     ("verify", False), ("synthesize", False)],
+)
+def test_worker_bash_respects_read_only_task_kind(kind: str, exposed: bool) -> None:
+    from types import SimpleNamespace
+
+    from plugins.life_engine.agents.contracts import TaskKind
+    from plugins.life_engine.agents.worker import Worker
+    from plugins.life_engine.tools.exec_tools import LifeEngineBashTool
+
+    worker = Worker.__new__(Worker)
+    worker.task = SimpleNamespace(kind=TaskKind(kind))
+    assert bool(worker._filter_tools([LifeEngineBashTool])) is exposed
 
 
 def test_grep_sort_enum_has_no_empty_value() -> None:

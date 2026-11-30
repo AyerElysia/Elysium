@@ -1097,6 +1097,20 @@ class LifeEngineConfig(BaseConfig):
         )
 
 
+    @config_section("bash")
+    class BashSection(SectionBase):
+        """Local, confined foreground shell settings."""
+
+        image: str = Field(
+            default="python:3.11-slim",
+            pattern=r"^[A-Za-z0-9][A-Za-z0-9_./:@-]*$",
+            max_length=255,
+            description="已在本机安装的 Bash 执行镜像，支持固定到镜像摘要。",
+        )
+        timeout_ms: int = Field(default=30_000, ge=1, le=600_000, description="前台 Bash 默认毫秒数。")
+        max_timeout_ms: int = Field(default=600_000, ge=1, le=600_000, description="前台 Bash 毫秒上限。")
+        max_output_bytes: int = Field(default=16_384, ge=1, le=65_536, description="每个输出流的字节上限。")
+
     @config_section("web")
     class WebSection(SectionBase):
         """DeepSeek 官方搜索与网页提取配置。"""
@@ -1774,6 +1788,7 @@ class LifeEngineConfig(BaseConfig):
     history_retrieval: HistoryRetrievalSection = Field(
         default_factory=HistoryRetrievalSection
     )
+    bash: BashSection = Field(default_factory=BashSection)
     web: WebSection = Field(default_factory=WebSection)
     thresholds: ThresholdsSection = Field(default_factory=ThresholdsSection)
     memory_algorithm: MemoryAlgorithmSection = Field(

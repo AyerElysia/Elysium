@@ -3669,7 +3669,7 @@ class LifeChatter(BaseChatter):
             "- `nucleus_proactive_query`：查询可达会话，或读取既有持续关注与未来意向记录。\n"
             "- `life_send_file`：发送本地文件给用户。\n"
             "- `action-life_pass_and_wait`：结束本轮，等待用户新消息。\n"
-            "- `nucleus_bash`：查看或操作电脑终端。\n"
+            "- `bash`：在隔离的临时工作目录运行前台 Bash 命令。持久文件请用专用文件工具。\n"
             "- `nucleus_read_file`：读取 workspace 文件；结果带行号，编辑时不要把行号拷进文本。\n"
             "- `nucleus_grep_file`：在 workspace 里搜文件内容或文件名。\n"
             "- `nucleus_edit_file`：精确替换一段唯一原文。\n"

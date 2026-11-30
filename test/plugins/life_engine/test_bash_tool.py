@@ -1,123 +1,84 @@
-"""life_engine nucleus_bash audit tests."""
+"""Model schema, argument bounds and isolation contract for Bash."""
 
 from __future__ import annotations
 
 import asyncio
-import os
-import shlex
-import shutil
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.tools import exec_tools
-from plugins.life_engine.tools.exec_tools import LifeEngineBashTool, _audit_command
+from plugins.life_engine.tools.exec_tools import LifeEngineBashTool, _Output, _docker_command
 
 
-def _make_tool(tmp_path: Path) -> LifeEngineBashTool:
-    config = LifeEngineConfig()
-    config.settings.workspace_path = str(tmp_path)
-    return LifeEngineBashTool(plugin=SimpleNamespace(config=config))
+def _tool() -> LifeEngineBashTool:
+    return LifeEngineBashTool(plugin=SimpleNamespace(config=LifeEngineConfig()))
 
 
-def test_bash_audit_allows_discard_and_fd_redirects() -> None:
-    assert _audit_command("curl -s https://example.com 2>/dev/null | head -10") is None
-    assert _audit_command("grep -R needle . >/dev/null 2>&1 || true") is None
-    assert _audit_command("printf hi 1>&2 2>&1") is None
+def test_bash_model_schema_uses_dsh_fields() -> None:
+    tool = LifeEngineBashTool.to_schema()["function"]
+    assert tool["name"] == "bash"
+    parameters = tool["parameters"]
+    assert parameters["required"] == ["description", "command"]
+    assert set(parameters["properties"]) == {"description", "command", "workdir", "timeoutMs"}
+    assert parameters["properties"]["timeoutMs"]["type"] == "number"
+    assert parameters["additionalProperties"] is False
 
 
-def test_bash_audit_blocks_file_writing_redirects() -> None:
-    error = _audit_command("echo hi > out.txt")
+@pytest.mark.parametrize("path", ["/home/private", "../escape", "/workspace/../escape"])
+async def test_bash_workdir_cannot_escape_scratch(path, monkeypatch) -> None:
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid workdir reached the sandbox runner")
 
-    assert error is not None
-    assert "禁止输出重定向" in error
+    monkeypatch.setattr(exec_tools.shutil, "which", unexpected)
+    ok, result = await _tool().execute("检查路径", "printf hi", workdir=path)
+    assert not ok
+    assert "workdir" in result["error"]
 
 
-def _require_bubblewrap() -> None:
-    if os.name == "nt" or shutil.which("bwrap") is None:
-        pytest.skip("Bubblewrap read-only sandbox is Linux-only")
+async def test_bash_fails_closed_without_docker(monkeypatch) -> None:
+    monkeypatch.setattr(exec_tools.shutil, "which", lambda *args, **kwargs: None)
+    ok, result = await _tool().execute("打印测试内容", "printf harmless")
+    assert not ok
+    assert "BashSandboxUnavailable" in result["error"]
 
 
-def test_bash_tool_allows_stderr_discard_redirect(tmp_path: Path) -> None:
-    _require_bubblewrap()
-    tool = _make_tool(tmp_path)
-
-    ok, payload = asyncio.run(
-        tool.execute("ls definitely_missing 2>/dev/null || true")
+def test_sandbox_mounts_only_disposable_writable_directories() -> None:
+    command = "printf hello > temporary.txt"
+    argv = _docker_command(
+        "/usr/bin/docker", "elysium-bash-test", "python:3.11-slim",
+        "/workspace/example", 30, command,
     )
-
-    assert ok is True
-    assert isinstance(payload, dict)
-    assert payload["exit_code"] == 0
-    assert payload["stderr"] == ""
-
-
-def test_bash_tool_blocks_file_writing_redirect(tmp_path: Path) -> None:
-    tool = _make_tool(tmp_path)
-
-    ok, payload = asyncio.run(tool.execute("echo hi > out.txt"))
-
-    assert ok is False
-    assert isinstance(payload, dict)
-    assert "禁止输出重定向" in payload["error"]
-    assert not (tmp_path / "out.txt").exists()
+    assert "--pull=never" in argv
+    assert "--network=none" in argv
+    assert "--read-only" in argv
+    assert "--cap-drop=ALL" in argv
+    assert "--log-driver=none" in argv
+    assert "--user=65534:65534" in argv
+    assert not any(flag in argv for flag in ("--volume", "--mount", "--privileged"))
+    assert argv[-3:] == ["/workspace/example", "35.000s", command]
 
 
-def test_bash_tool_mounts_workspace_read_only_even_for_python(tmp_path: Path) -> None:
-    _require_bubblewrap()
-    target = tmp_path / "MEMORY.md"
-    target.write_text("original\n", encoding="utf-8")
-    tool = _make_tool(tmp_path)
-    # Bubblewrap overlays /tmp with an isolated tmpfs.  Resolve the test
-    # interpreter so a venv symlink under /tmp remains executable inside the
-    # sandbox while the write still targets the read-only workspace mount.
-    python3 = Path(sys.executable).resolve()
-    assert python3.is_file()
+async def test_output_capture_drains_past_limit() -> None:
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"123456789")
+    stream.feed_eof()
+    out = _Output(3)
+    await out.drain(stream)
+    assert stream.at_eof()
+    assert out.text() == "123"
+    assert out.truncated
 
-    ok, payload = asyncio.run(
-        tool.execute(
-            f"{shlex.quote(str(python3))} -c \"from pathlib import Path; "
-            "Path('MEMORY.md').write_text('bypass')\""
-        )
+
+def test_bash_config_renders_as_independent_section(tmp_path) -> None:
+    config_file = tmp_path / "life-engine.toml"
+    config_file.write_text(
+        '[bash]\nimage = "custom-bash:local"\n[web]\nsearch_timeout_seconds = 22\n',
+        encoding="utf-8",
     )
-
-    assert ok is False
-    assert isinstance(payload, dict)
-    assert payload["exit_code"] != 0
-    assert "Read-only file system" in payload["stderr"]
-    assert target.read_text(encoding="utf-8") == "original\n"
-
-
-def test_bash_tool_fails_closed_without_bubblewrap(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    tool = _make_tool(tmp_path)
-    monkeypatch.setattr(exec_tools.shutil, "which", lambda _name: None)
-
-    ok, payload = asyncio.run(tool.execute("printf harmless"))
-
-    assert ok is False
-    assert isinstance(payload, dict)
-    assert "ReadOnlyShellSandboxUnavailable" in payload["error"]
-
-
-def test_bash_tool_fails_closed_for_selected_subject_storage(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    tool = _make_tool(tmp_path)
-    monkeypatch.setattr(
-        exec_tools,
-        "_selected_subject_storage_enabled",
-        lambda: True,
-    )
-
-    ok, payload = asyncio.run(tool.execute("printf harmless"))
-
-    assert ok is False
-    assert isinstance(payload, dict)
-    assert "SelectedSubjectStorageShellDisabled" in payload["error"]
+    config = LifeEngineConfig.load(config_file, auto_update=True)
+    assert config.bash.image == "custom-bash:local"
+    assert config.web.search_timeout_seconds == 22
+    rendered = config_file.read_text(encoding="utf-8")
+    assert rendered.count("[bash]") == rendered.count("[web]") == 1

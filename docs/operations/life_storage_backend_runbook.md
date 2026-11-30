@@ -338,8 +338,7 @@ observer 追加为新观察。禁止为了“让数据库和文件一致”而�
 
 selected storage 启用后，`nucleus_write_file`、`nucleus_edit_file` 与 Memory
 Witness 的声明路径必须先调用 service 的 Subject 写入口，再执行工作区投影。
-通用 `nucleus_bash` 无法证明任意 shell 命令的写前入账，因此在该模式下 fail
-closed；读取或修改应使用专用 file/领域工具。disabled/local 模式保持原行为。
+`bash` 通过本机 Docker 执行，读取 `[bash].image` 指定的本机镜像。每次执行只使用容器临时工作区，容器没有外网和宿主挂载。镜像或执行器不可用时直接返回错误。持久文件沿文件和领域工具访问。
 
 ### 6.9 Life Memory 无损候选复制
 

@@ -175,6 +175,8 @@ async def test_life_chatter_system_prompt_includes_memory_and_chatter_tools_not_
     assert "nucleus_browser_fetch" in LifeChatter._build_primary_tool_guide()
     assert "nucleus_web_search" in LifeChatter._build_primary_tool_guide()
     assert "nucleus_apply_patch" in LifeChatter._build_primary_tool_guide()
+    assert "`bash`" in LifeChatter._build_primary_tool_guide()
+    assert "nucleus_bash" not in LifeChatter._build_primary_tool_guide()
     assert "nucleus_glob_file" in LifeChatter._build_primary_tool_guide()
     assert "需要的轻量思考应在当前模型决策内完成" in prompt
     assert "普通回复直接调用 `action-life_send_text`" in prompt
@@ -1166,8 +1168,10 @@ def test_chat_manifest_filters_real_tool_registry() -> None:
     registry.register(SendTextTool, name="action-life_send_text")
     registry.register(LifeReportStateAction)
     registry.register(LifeInnerQueryTool)
+    registry.register(LifeEngineBashTool)
     tool_payload = LLMPayload(
-        ROLE.TOOL, [ThinkTool, SendTextTool, LifeReportStateAction, LifeInnerQueryTool]
+        ROLE.TOOL,
+        [ThinkTool, SendTextTool, LifeReportStateAction, LifeInnerQueryTool, LifeEngineBashTool],
     )
     request = SimpleNamespace(payloads=[tool_payload])
     chatter = LifeChatter.__new__(LifeChatter)
@@ -1176,8 +1180,8 @@ def test_chat_manifest_filters_real_tool_registry() -> None:
     filtered = chatter._filter_usables_by_manifest(registry, request)
 
     assert isinstance(filtered, ToolRegistry)
-    assert filtered.get_all_names() == ["action-life_send_text"]
-    assert tool_payload.content == [SendTextTool]
+    assert filtered.get_all_names() == ["action-life_send_text", "bash"]
+    assert tool_payload.content == [SendTextTool, LifeEngineBashTool]
 
 
 def test_rolling_context_projection_drops_retired_think_pair() -> None:
@@ -4247,14 +4251,18 @@ def test_life_chatter_history_excludes_internal_prompt_messages() -> None:
     assert "内心独白" not in history
 
 
-def test_execution_tool_descriptions_respect_heartbeat_boundary() -> None:
-    """执行类工具 schema 自身也要约束心跳态，不只依赖系统 prompt。"""
-    bash_description = LifeEngineBashTool.tool_description
+def test_bash_exposes_dsh_foreground_parameters_in_provider_requests() -> None:
+    from src.kernel.llm.model_client.anthropic_client import _to_anthropic_tool
+    from src.kernel.llm.model_client.openai_client import _to_openai_tool
 
-    assert "潜意识 / 内在状态层" in bash_description
-    assert "只在诊断 life_engine 自己的 workspace、日志、工具链异常时使用" in bash_description
-    assert "不要用它查用户项目配置、跑用户任务、生成图片、改代码或处理外部系统" in bash_description
-    assert "交给 life_chatter / 表达层" in bash_description
+    openai_tool = _to_openai_tool(LifeEngineBashTool)["function"]
+    anthropic_tool = _to_anthropic_tool(LifeEngineBashTool)
+    assert openai_tool["name"] == anthropic_tool["name"] == "bash"
+    assert openai_tool["parameters"] == anthropic_tool["input_schema"]
+    parameters = openai_tool["parameters"]
+    assert set(parameters["properties"]) == {"description", "command", "workdir", "timeoutMs"}
+    assert set(parameters["required"]) == {"description", "command"}
+    assert parameters["properties"]["timeoutMs"]["type"] == "number"
 
 
 def test_legacy_impulse_engine_is_not_constructed(tmp_path) -> None:

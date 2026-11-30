@@ -1783,7 +1783,7 @@ class LifeEngineApplyPatchTool(BaseTool):
 
 
 # 独立的 move/delete 工具不再提供。删除和重命名只走 nucleus_apply_patch。
-# 只读 sandbox 中的 nucleus_bash 也不能移动或删除 workspace 文件。
+# bash 的隔离执行不提供移动或删除 workspace 文件的入口。
 
 
 class LifeEngineListFilesTool(BaseTool):

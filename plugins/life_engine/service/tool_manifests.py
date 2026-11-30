@@ -17,8 +17,7 @@ from __future__ import annotations
 
 from typing import Any
 
-# Tool name format: "action-{name}" for actions, "tool-{name}" for tools.
-# These match the names as they appear in the LLM tool list.
+# Use the advertised model names. Bash uses a bare name.
 
 CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
     # 记忆见证意识只读取经历账本，不注入聊天或行动工具。
@@ -53,8 +52,7 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         # 基础文件、终端、待办和联网工具：
         # 与 chatter._build_primary_tool_guide 静态文案对齐——文案列出的工具必须
         # 在 chat manifest 里，否则模型照文案调用会被过滤成"未知的工具"
-        # （真实日志：tool-nucleus_grep_file / tool-nucleus_bash，2026-08-12）。
-        "tool-nucleus_bash",
+        "bash",
         "tool-nucleus_browser_fetch",
         "tool-nucleus_web_search",
         "tool-nucleus_edit_file",
@@ -114,7 +112,7 @@ def get_tool_manifest(kind: str) -> list[str]:
 def is_tool_in_manifest(tool_name: str, kind: str) -> bool:
     """Check if a tool (by its LLM-visible name) is in the manifest for a kind.
 
-    tool_name should be in the format "action-xxx" or "tool-xxx".
+    Use the advertised function name, including a component prefix when present.
     """
     manifest = get_tool_manifest(kind)
     return tool_name in manifest
