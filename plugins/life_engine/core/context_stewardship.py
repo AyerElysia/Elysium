@@ -12,9 +12,8 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import Annotated, Any, ClassVar
+from typing import Any
 
-from src.app.plugin_system.base import BaseTool
 from src.kernel.llm import (
     ROLE,
     Audio,
@@ -55,6 +54,7 @@ ARCHIVE_NAMESPACE = "life_chatter.context_archive"
 HEARTBEAT_ARCHIVE_NAMESPACE = "life_heartbeat.context_archive"
 CHATTER_RUNTIME_KEY = "life_chatter"
 HEARTBEAT_RUNTIME_KEY = "life_heartbeat"
+# Exact legacy marker used to recognize feedback in saved snapshots.
 HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT = (
     '<context_checkpoint_feedback technical_only="true">\n'
     "本轮没有工具调用，当前压缩维护尚未完成。"
@@ -71,8 +71,6 @@ HEARTBEAT_ARCHIVE_SUBDIR = "heartbeat_context_archive"
 ARCHIVE_MAX_BYTES = 12 * 1024 * 1024
 DEFAULT_PRESSURE_RATIO = 0.75
 DEFAULT_CHECKPOINT_MAX_BYTES = 32 * 1024
-DEFAULT_ARCHIVE_READ_BYTES = 8 * 1024
-MAX_ARCHIVE_READ_BYTES = 16 * 1024
 
 
 class ContextStewardshipError(ValueError):
@@ -1503,120 +1501,3 @@ async def verify_subject_checkpoint_archives(
                 local_subdir=local_subdir,
             )
             checked.add(ref)
-
-
-def _utf8_page(
-    text: str, *, offset_bytes: int, max_bytes: int
-) -> tuple[str, int, bool]:
-    encoded = text.encode("utf-8")
-    offset = int(offset_bytes)
-    if offset < 0 or offset > len(encoded):
-        raise ContextStewardshipError("offset_bytes is outside the archived group")
-    try:
-        encoded[:offset].decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ContextStewardshipError(
-            "offset_bytes is not on a UTF-8 boundary"
-        ) from exc
-    if offset == len(encoded):
-        return "", offset, True
-    end = min(len(encoded), offset + max(1, int(max_bytes)))
-    while end > offset:
-        try:
-            chunk = encoded[offset:end].decode("utf-8")
-            return chunk, end, end == len(encoded)
-        except UnicodeDecodeError:
-            end -= 1
-    raise ContextStewardshipError("max_bytes cannot contain one UTF-8 code point")
-
-
-def _plugin_service(plugin: Any) -> Any | None:
-    return getattr(plugin, "service", None)
-
-
-def _plugin_workspace(plugin: Any) -> str:
-    config = getattr(plugin, "config", None)
-    configured = str(
-        getattr(getattr(config, "settings", None), "workspace_path", "") or ""
-    ).strip()
-    if configured:
-        return configured
-    service = _plugin_service(plugin)
-    return str(getattr(service, "_workspace_path", "") or "").strip()
-
-
-def _runtime_key_of(component: Any) -> str:
-    explicit = str(getattr(component, "_context_runtime_key", "") or "").strip()
-    if explicit:
-        return explicit
-    return CHATTER_RUNTIME_KEY
-
-
-class LifeReadContextGroupTool(BaseTool):
-    """Read an exact archived prompt group by immutable content reference."""
-
-    tool_name = "read_context_group"
-    tool_description = (
-        "按当前 Session 的检查点中列出的 ctxg_ 引用分页读取归档原文。"
-        "每页有 UTF-8 字节硬上限。"
-    )
-    chatter_allow: ClassVar[list[str]] = ["life_chatter", "life_engine_internal"]
-
-    async def execute(
-        self,
-        group_ref: Annotated[str, "当前 Session 检查点中列出的 ctxg_ 归档引用。"],
-        offset_bytes: Annotated[
-            int,
-            "从哪个 UTF-8 字节位置继续读取；首次为 0，后续使用 next_offset_bytes。",
-        ] = 0,
-        max_bytes: Annotated[
-            int,
-            "本页最大 UTF-8 字节数；0 使用默认值，任何值都不会突破工具硬上限。",
-        ] = 0,
-    ) -> tuple[bool, dict[str, Any]]:
-        try:
-            requested = int(max_bytes or DEFAULT_ARCHIVE_READ_BYTES)
-            offset = int(offset_bytes)
-            if requested < 0:
-                raise ContextStewardshipError("max_bytes must not be negative")
-            budget = max(256, min(requested, MAX_ARCHIVE_READ_BYTES))
-            service = _plugin_service(self.plugin)
-            workspace = _plugin_workspace(self.plugin)
-            runtime_key = _runtime_key_of(self)
-            archive_namespace, archive_subdir = archive_target_for_runtime(runtime_key)
-            archive = await read_context_group_archive(
-                group_ref,
-                service=service,
-                workspace_path=workspace,
-                namespace=archive_namespace,
-                local_subdir=archive_subdir,
-            )
-            exact_text = canonical_json(archive["record"])
-            chunk, next_offset, complete = _utf8_page(
-                exact_text,
-                offset_bytes=offset,
-                max_bytes=budget,
-            )
-        except ContextStewardshipError as exc:
-            return False, {
-                "schema": "elysium.context_group_read_error.v1",
-                "error": str(exc),
-            }
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - content-neutral tool boundary
-            return False, {
-                "schema": "elysium.context_group_read_error.v1",
-                "error": f"archive read failed: error_type={type(exc).__name__}",
-            }
-        return True, {
-            "schema": "elysium.context_group_read_page.v1",
-            "group_ref": str(group_ref),
-            "group_sha256": archive["group_sha256"],
-            "original_bytes": len(exact_text.encode("utf-8")),
-            "offset_bytes": offset,
-            "delivered_bytes": len(chunk.encode("utf-8")),
-            "next_offset_bytes": next_offset,
-            "complete": complete,
-            "content": chunk,
-        }

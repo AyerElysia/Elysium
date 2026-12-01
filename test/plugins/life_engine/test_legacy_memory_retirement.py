@@ -9,8 +9,7 @@ import pytest
 
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.core.plugin import LifeEnginePlugin
-from plugins.life_engine.memory.boundary_tools import MEMORY_BOUNDARY_TOOLS
-from plugins.life_engine.memory.continuity_tools import CONTINUITY_REVIEW_TOOLS
+from plugins.life_engine.memory import boundary_tools
 from plugins.life_engine.memory.edges import EdgeType
 from plugins.life_engine.memory.service import LifeMemoryService
 from plugins.life_engine.memory.tools import MEMORY_TOOLS
@@ -110,12 +109,7 @@ async def test_second_retrieval_trace_writers_fail_closed(method_name: str) -> N
 
 
 def test_model_visible_memory_tools_have_one_authoring_and_relation_path() -> None:
-    assert [tool.tool_name for tool in MEMORY_BOUNDARY_TOOLS] == [
-        "nucleus_read_memory_boundary"
-    ]
-    assert [tool.tool_name for tool in CONTINUITY_REVIEW_TOOLS] == [
-        "nucleus_memory_continuity_review"
-    ]
+    assert boundary_tools.__all__ == []
     assert [tool.tool_name for tool in MEMORY_TOOLS] == [
         "nucleus_search_memory",
         "nucleus_relations",
@@ -129,18 +123,18 @@ def test_formal_components_and_manifests_expose_only_canonical_memory_surfaces()
     resident_tools = {
         "nucleus_search_memory",
         "nucleus_relations",
-        "nucleus_read_memory_boundary",
     }
-    continuity_review = "nucleus_memory_continuity_review"
     retired_tools = {
+        "nucleus_memory_continuity_review",
         "nucleus_memory_stats",
+        "nucleus_read_memory_boundary",
         "nucleus_relate_file",
         "nucleus_view_relations",
         "nucleus_forget_relation",
     }
 
     assert "MemoryRouter" not in component_classes
-    assert resident_tools | {continuity_review} <= component_tools
+    assert resident_tools <= component_tools
     assert retired_tools.isdisjoint(component_tools)
 
     repository_root = Path(__file__).resolve().parents[3]
@@ -155,13 +149,10 @@ def test_formal_components_and_manifests_expose_only_canonical_memory_surfaces()
         if item.get("component_type") == "tool" and item.get("enabled") is True
     }
     assert resident_tools <= declared_tools
-    assert continuity_review not in declared_tools
     assert retired_tools.isdisjoint(declared_tools)
 
     chat_manifest = set(get_tool_manifest("chat"))
     assert {f"tool-{name}" for name in resident_tools} <= chat_manifest
-    assert f"tool-{continuity_review}" not in chat_manifest
-    assert "tool-nucleus_capability_call" in chat_manifest
     assert {f"tool-{name}" for name in retired_tools}.isdisjoint(chat_manifest)
 
     capability_manifest = json.loads(
@@ -169,7 +160,7 @@ def test_formal_components_and_manifests_expose_only_canonical_memory_surfaces()
         .read_text(encoding="utf-8")
     )
     assert capability_manifest["capability_id"] == "life.memory_review"
-    assert capability_manifest["operations"] == [continuity_review]
+    assert capability_manifest["operations"] == ["nucleus_memory_continuity_review"]
 
 
 def test_legacy_memory_dashboard_asset_is_absent() -> None:

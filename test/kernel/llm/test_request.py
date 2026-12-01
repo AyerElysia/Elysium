@@ -872,9 +872,9 @@ class TestLLMRequestSend:
     ) -> None:
         delivery_id = "memory-recall-delivery-1"
         result = ToolResult(
-            value={"memory_recall_delivery_id": delivery_id, "content": "完整正文"},
+            value={"delivery_id": delivery_id, "content": "完整正文"},
             call_id="call-memory-1",
-            name="tool-nucleus_read_memory_boundary",
+            name="tool-read_memory_fixture",
         )
         expected = result.to_text()
         request = LLMRequest(mock_model_set, "test")
@@ -884,7 +884,7 @@ class TestLLMRequestSend:
                 ROLE.ASSISTANT,
                 ToolCall(
                     id="call-memory-1",
-                    name="tool-nucleus_read_memory_boundary",
+                    name="tool-read_memory_fixture",
                     args={},
                 ),
             )

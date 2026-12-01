@@ -17,7 +17,7 @@ The format matches Codex CLI / OpenClaw:
 ```
 
 Matching is exact and unique. The only non-exact step is stripping the
-``N<TAB>`` prefixes that ``nucleus_read_file`` injects, and only when every
+``N<TAB>`` prefixes that ``read`` injects, and only when every
 line of a search block has that shape.
 """
 

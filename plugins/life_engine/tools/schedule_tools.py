@@ -174,14 +174,6 @@ class ScheduleStore:
             records.append(record)
         self.save(records)
 
-    def remove(self, record_id: str) -> bool:
-        records = self.load()
-        next_records = [item for item in records if item.record_id != record_id]
-        if len(next_records) == len(records):
-            return False
-        self.save(next_records)
-        return True
-
     def find_matches(self, task_ref: str) -> list[ScheduleRecord]:
         ref = _normalize_text(task_ref)
         if not ref:
@@ -245,7 +237,7 @@ def _build_callback(plugin: Any, record: ScheduleRecord):
     async def _callback() -> None:
         service = _get_service(plugin)
         if _opportunity_managed(plugin):
-            raise RuntimeError("LegacyLifeScheduleRetired:use_nucleus_opportunity_command")
+            raise RuntimeError("LegacyLifeScheduleRetired:use_nucleus_appointment")
         kind = record.kind
         logger.info(
             f"执行定时任务: title={record.title} kind={kind} task_name={record.task_name}"
@@ -425,44 +417,6 @@ async def cleanup_life_schedules(plugin: Any) -> int:
                 f"清理生命定时任务失败: title={record.title} task_name={record.task_name} error={exc}"
             )
     return removed
-
-
-async def remove_legacy_todo_schedule(
-    plugin: Any,
-    task_ref: str,
-) -> tuple[bool, str | dict[str, Any]]:
-    """Remove one retired TODO reminder from the legacy scheduler and registry."""
-    if _opportunity_managed(plugin):
-        return False, {
-            "error": "LegacyLifeScheduleRetired",
-            "replacement": "nucleus_opportunity_command",
-            "history_preserved": True,
-        }
-
-    ref = _normalize_text(task_ref)
-    if not ref:
-        return False, "task_ref 不能为空"
-
-    store = _get_store(plugin)
-    async with _get_registry_lock():
-        matches = store.find_matches(ref)
-        if not matches:
-            return False, "没有找到对应的定时任务"
-        if len(matches) > 1:
-            return False, "task_ref 对应多个任务，请改用更精确的 record_id 或 schedule_id"
-        record = matches[0]
-        await _remove_scheduler_task_by_record(plugin, record)
-        if not store.remove(record.record_id):
-            return False, "任务已从登记册中不存在"
-
-    return True, {
-        "deleted": True,
-        "record_id": record.record_id,
-        "schedule_id": record.schedule_id,
-        "task_name": record.task_name,
-        "title": record.title,
-        "kind": record.kind,
-    }
 
 
 __all__ = [

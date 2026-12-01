@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,7 +12,6 @@ import pytest
 from plugins.life_engine.core.chatter import (
     LifeChatter,
     LifeRecognizeVoiceTool,
-    LifeSaveMediaTool,
     LifeSendFileAction,
     LifeSendImageAction,
     LifeSendTextAction,
@@ -440,101 +438,6 @@ async def test_life_send_voice_action_sends_existing_local_audio(
     assert sent["voice_data"] == "ZmFrZS13YXY="
 
 
-async def test_life_save_media_tool_writes_image_inside_workspace(
-    tmp_path: Path,
-) -> None:
-    image_message = Message(
-        message_id="image-1",
-        content="ZmFrZS1pbWFnZQ==",
-        processed_plain_text="[图片]",
-        message_type=MessageType.IMAGE,
-        sender_id="user-1",
-        sender_name="Ayer",
-        platform="feishu",
-        chat_type="private",
-        stream_id="stream-1",
-    )
-    config = LifeEngineConfig()
-    config.settings.workspace_path = str(tmp_path)
-    tool = LifeSaveMediaTool.__new__(LifeSaveMediaTool)
-    tool.plugin = SimpleNamespace(config=config)
-    tool.chat_stream = SimpleNamespace(
-        context=SimpleNamespace(
-            unread_messages=[image_message],
-            current_message=image_message,
-            history_messages=[],
-        )
-    )
-
-    ok, result = await tool.execute("latest", "image", "received/sample.png")
-
-    assert ok is True
-    assert isinstance(result, dict)
-    saved_path = Path(result["saved_to"])
-    assert saved_path == tmp_path / "received" / "sample.png"
-    assert saved_path.read_bytes() == b"fake-image"
-
-
-async def test_life_save_media_tool_copies_received_file_without_body_in_result(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    received_root = tmp_path / "data" / "received_files" / "qq"
-    received_root.mkdir(parents=True)
-    source = received_root / "story.md"
-    body = "故事的真实进度".encode()
-    source.write_bytes(body)
-    workspace = tmp_path / "workspace"
-    file_message = Message(
-        message_id="file-1",
-        content={
-            "media": [
-                {
-                    "type": "file",
-                    "data": {
-                        "name": "story.md",
-                        "storage_key": "qq/story.md",
-                        "size": len(body),
-                        "materialized": True,
-                    },
-                }
-            ]
-        },
-        processed_plain_text="[文件:story.md]",
-        message_type=MessageType.FILE,
-        sender_id="user-1",
-        sender_name="Ayer",
-        platform="qq",
-        chat_type="private",
-        stream_id="stream-1",
-    )
-    config = LifeEngineConfig()
-    config.settings.workspace_path = str(workspace)
-    tool = LifeSaveMediaTool.__new__(LifeSaveMediaTool)
-    tool.plugin = SimpleNamespace(config=config)
-    tool.chat_stream = SimpleNamespace(
-        context=SimpleNamespace(
-            unread_messages=[file_message],
-            current_message=file_message,
-            history_messages=[],
-        )
-    )
-    monkeypatch.chdir(tmp_path)
-
-    ok, result = await tool.execute("latest", "file", "received/story.md")
-
-    assert ok is True
-    assert isinstance(result, dict)
-    saved_path = Path(result["saved_to"])
-    assert saved_path == workspace / "received" / "story.md"
-    assert saved_path.read_bytes() == body
-    assert source.read_bytes() == body
-    assert result["kind"] == "file"
-    assert result["size_bytes"] == len(body)
-    assert result["sha256"] == hashlib.sha256(body).hexdigest()
-    assert body.decode() not in str(result)
-
-
 async def test_life_recognize_voice_tool_uses_current_audio(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -714,7 +617,6 @@ def test_life_media_capabilities_are_registered_for_enabled_chatter() -> None:
         LifeSendImageAction,
         LifeSendVoiceAction,
         LifeRecognizeVoiceTool,
-        LifeSaveMediaTool,
     }
     assert media_components <= set(enabled_components)
     assert media_components.isdisjoint(disabled_components)
@@ -834,7 +736,7 @@ def test_should_force_reply_for_decision_when_response_is_accepted() -> None:
 
 def test_life_tool_parallel_policy_only_allows_safe_reads() -> None:
     assert is_life_tool_call_parallel_safe(
-        SimpleNamespace(name="nucleus_read_file", args={})
+        SimpleNamespace(name="read", args={})
     )
     assert not is_life_tool_call_parallel_safe(
         SimpleNamespace(name="nucleus_manage_thought_stream", args={"action": "list"})
@@ -855,7 +757,7 @@ def test_life_tool_parallel_policy_only_allows_safe_reads() -> None:
         SimpleNamespace(name="nucleus_search_memory", args={"query": "x"})
     )
     assert not is_life_tool_call_parallel_safe(
-        SimpleNamespace(name="nucleus_write_file", args={})
+        SimpleNamespace(name="write", args={})
     )
     assert not is_life_tool_call_parallel_safe(
         SimpleNamespace(name="action-life_send_text", args={})
@@ -864,9 +766,9 @@ def test_life_tool_parallel_policy_only_allows_safe_reads() -> None:
 
 def test_life_tool_parallel_batches_only_consecutive_safe_calls() -> None:
     calls = [
-        SimpleNamespace(name="nucleus_read_file", args={}),
+        SimpleNamespace(name="read", args={}),
         SimpleNamespace(name="nucleus_web_search", args={}),
-        SimpleNamespace(name="nucleus_write_file", args={}),
+        SimpleNamespace(name="write", args={}),
         SimpleNamespace(name="nucleus_list_files", args={}),
         SimpleNamespace(name="action-life_send_text", args={}),
     ]
@@ -877,8 +779,8 @@ def test_life_tool_parallel_batches_only_consecutive_safe_calls() -> None:
     ]
 
     assert batches == [
-        (["nucleus_read_file", "nucleus_web_search"], True),
-        (["nucleus_write_file"], False),
+        (["read", "nucleus_web_search"], True),
+        (["write"], False),
         (["nucleus_list_files"], True),
         (["action-life_send_text"], False),
     ]

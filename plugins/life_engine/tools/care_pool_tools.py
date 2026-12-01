@@ -6,7 +6,7 @@ from typing import Annotated, ClassVar, Literal
 
 from src.app.plugin_system.base import BaseTool
 
-from ..opportunity.tools import (
+from ..opportunity.tool_context import (
     _decision_occurrence,
     _service_actor,
     _source_instance,

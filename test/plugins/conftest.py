@@ -32,15 +32,19 @@ def synthetic_chatter_authority(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
-def registered_minecraft_extension(monkeypatch: pytest.MonkeyPatch):
-    """Load only the real plugin declaration; never start a game or service."""
+def registered_test_scene_extension(monkeypatch: pytest.MonkeyPatch):
+    """Provide an independent scene without loading any production scene plugin."""
     from plugins.life_engine.service import scene_extensions
-    from plugins.minecraft.service import MINECRAFT_EXTENSION
 
+    extension = scene_extensions.SceneExtension(
+        kind="independent_test_scene",
+        tools=("action-life_send_text", "action-report_state"),
+        chat_tools=("tool-test_scene_entry",),
+    )
     monkeypatch.setattr(scene_extensions, "_extensions", {})
     owner = object()
-    scene_extensions.register_scene_extension(owner, MINECRAFT_EXTENSION)
+    scene_extensions.register_scene_extension(owner, extension)
     try:
-        yield
+        yield extension
     finally:
         scene_extensions.unregister_scene_extension(owner)

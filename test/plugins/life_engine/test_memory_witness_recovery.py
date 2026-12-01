@@ -546,12 +546,6 @@ async def test_decision_and_cursor_survive_projection_failure(
     assert health["outbox"]["counts"]["projection"]["failed"] == 1
     assert health["projection"]["actionable"] == 1
     assert health["runtime"]["last_error_type"] == "OSError"
-    continuity = health["continuity_delivery_verifier"]
-    assert continuity["status"] == "healthy"
-    assert continuity["pending_pages"] >= 0
-    assert continuity["committed_pages"] >= 0
-    assert continuity["candidate_coverages"] >= 0
-    assert set(continuity["limits"]) == {"max_pending", "max_committed_pages"}
     assert health["legacy_writer"] == {
         "retired": True,
         "writes_enabled": False,

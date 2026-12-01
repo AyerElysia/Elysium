@@ -66,9 +66,8 @@ plugins/life_engine/
 ├── agents/           Mission 编排、规划、DAG 调度、worker 与 trace
 ├── tools/            文件、平台、网络、记忆等主体可用工具
 ├── narrative/        追加式叙事记录与自传投影
-├── minecraft/        视觉—键鼠具身闭环
 ├── initiative/       主体线索、对象/表面解析与显式外联权威
-├── proactive/        唯一主动权威、统一 query/command 与 local fenced runtime
+├── proactive/        历史关注和意向读取、会话目标查询与主动状态权威
 ├── streams/          旧 ThoughtStream 严格只读快照/迁移审计（无可写 manager）
 ├── autonomy.py       已退役 AutonomyIntent 的只读证据兼容
 ├── curiosity/        有来源认知机会候选、不可变账本与旧接口适配
@@ -85,7 +84,6 @@ Life Engine 维护一个主体下的多个场景意识：
 |---|---|---|
 | `chat_global` | 私聊、群聊与日常表达 | Presence、heartbeat/chatter 感知闭环 |
 | `memory_witness` | 第一人称见证和经历编码 | 独立消费与请求级世界感知 |
-| `minecraft` | 视觉输入、Windows 桥接与键鼠具身 | session/lease、trace observation、意图级感知 |
 | `voice_live` | 独立意识、可打断、可恢复的全双工实时语音 | session/lease、listening frontier 动态感知 |
 | `livestream` | 弹幕、TTS、Live2D/OBS 直播场景 | room Presence、请求级感知、状态 observation |
 
@@ -125,13 +123,13 @@ Life Event
 - `memory_edges`、daily decay、Dream relation learning 与第二套 retrieval-plasticity 只读兼容，不再产生新权威写入；
 - 时间、分数、容量、检索频率和共同出现都不能自动判断重要性、真值或删除。
 
-主意识可以使用有界语义检索、显式关系历史、Memory Boundary 和记忆健康；所有工具结果保留来源、hash 与 continuation，只有最终成功 attempt 的 exact delivery 才留下 Recall/co-recall。
+主意识可以使用有界语义检索和显式关系历史。记忆检索返回来源和有界预览，内核证明准确交付后才留下 Recall/co-recall。
 
-`MEMORY.md` 只承载当前连续性文字与显式长记忆索引。唯一 authoring 入口是 `nucleus_capability_call(capability_id=life.memory_review, operation=nucleus_memory_continuity_review)` 加 selected Subject Authority：会话固定 active actor、统一 revision 和 MEMORY version/hash；可精确读取当前 MEMORY，也可只读固定 `diaries/...` / `life_engine_workspace/diaries/...` Subject 版本（优先 Witness）。模型只选择 logical path、version/hash、UTF-8 ranges、Boundary 语义与 `SubjectTextEdit`；正文、source refs、occurrence 和完整 candidate 均由服务端构造。辅助长记忆可用 zero-length MEMORY anchor 插入 URI。
+`MEMORY.md` 承载当前连续性文字。主体使用受管文件工具 `read`、`edit`、`write` 经 selected Subject Authority 读取并按精确版本提交。
 
-`prepare_candidate` 只机械生成 open candidate，不修改主体文件；全部 candidate 页经内核证明 exact delivery 后，活动意识才另行接受、拒绝或保持开放。commit 通过 Subject Authority 原子 CAS；索引移除不删除正文和历史，commit 后 projection 可从不可变事件恢复。selected authority 不可用时，Boundary、candidate、`unchanged`、`snooze` 全部 fail closed，不先存一半。完整长记忆通过 `nucleus_read_memory_boundary` 的 overview/context/provenance/segment/history 有界读取。
+历史 Memory Boundary 与候选决定保留原有存储和精确验证。
 
-统一 health 只返回 content-free 事实：raw/Experience/Witness 复合游标与 backlog、window/decision/outbox/projection、耐久 reconcile cursor/checksum、最近成功、MEMORY revision/hash、Boundary exact refs，以及 Boundary/search 两条进程内 delivery proof。local Witness author 只具备进程内锁；任何 frontier、hash 或 authority 无法精确证明时都会 fail closed，不夸大为健康。
+统一 health 只返回进度与版本事实，包括 raw/Experience/Witness 游标与积压、MEMORY revision/hash、Boundary 引用核对和记忆检索交付。local Witness author 只具备进程内锁。
 
 旧 Memory Router、SSE 广播和三个 graph/dream/SNN dashboard 已完全退役；旧 `memory_nodes/memory_edges` 仅可由无网络依赖的只读迁移投影检查，不再形成第二套运行时表面。
 
@@ -221,12 +219,11 @@ Life Engine 不把所有能力一次塞进每个意识上下文。能力通过�
 - 对话与表达；
 - 有界对话证据：`conversation_evidence` 按意识实例与任务字节预算分页、检索和分块读取；平台历史同步与读取分离；
 - 记忆检索与关系观察；
-- 统一主动查询/决定与内在对话；
+- 回望、预约、在意点、计划与跨 Session 通信；
 - 文件与私人工作空间；
 - 网络搜索与正文获取；
 - Mission 编排；
 - QQ/飞书统一平台操作；
-- Minecraft 具身；
 - TTS、表情、多模态表达。
 
 工具数量会随实现变化，因此本文不维护固定总数；以 `service/tool_manifests.py`、插件注册表和对应 skill 文档为准。
@@ -275,11 +272,7 @@ client/    API 调用与响应关联
 
 ---
 
-## 11. 具身、语音与直播
-
-### Minecraft
-
-`minecraft/` 建立从视觉输入到键鼠输出的闭环，依赖 Windows 桥接、窗口环境、视觉模型与本地控制组件。
+## 11. 语音与直播
 
 ### Voice Live
 
@@ -334,7 +327,7 @@ uv run python -m compileall -q plugins/life_engine
 - 新 DI/Registry 与旧 Manager 的统一；
 - legacy 配置、索引与工具兼容层的退出条件；
 - 经历显著性编码从固定技术筛选走向可追溯、可重新解释的主体性机制；
-- Mission、Livestream、Minecraft 的契约和端到端验收，以及 Voice Live 的 WebRTC 与长期并发压测；
+- Mission、Livestream 的契约和端到端验收，以及 Voice Live 的 WebRTC 与长期并发压测；
 - 自动 CI 与本地/GPU/平台测试分层。
 
 判断新改动是否属于 Life Engine 时，优先问：

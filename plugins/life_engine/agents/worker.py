@@ -37,10 +37,10 @@ logger = get_logger("life_engine.orchestration.worker")
 
 # 只读工具——research / verify 只能用这些
 _READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset({
-    "nucleus_read_file",
+    "read",
     "nucleus_list_files",
-    "nucleus_glob_file",
-    "nucleus_grep_file",
+    "glob",
+    "grep",
     "recall_context",
     "nucleus_search_memory",
     "nucleus_relations",
@@ -191,7 +191,6 @@ class Worker:
         from ..memory.tools import MEMORY_TOOLS
         from ..tools import ALL_TOOLS
         from ..tools.grep_tools import GREP_TOOLS
-        from ..tools.todo_tools import TODO_TOOLS
         from ..tools.web_tools import WEB_TOOLS
 
         config = getattr(self.plugin, "config", None)
@@ -204,7 +203,7 @@ class Worker:
             raise RuntimeError(f"找不到模型配置: {self.model_task_name}")
 
         # 工具过滤
-        all_tool_classes = list(ALL_TOOLS + TODO_TOOLS + MEMORY_TOOLS + GREP_TOOLS + WEB_TOOLS)
+        all_tool_classes = ALL_TOOLS + MEMORY_TOOLS + GREP_TOOLS + WEB_TOOLS
         filtered = self._filter_tools(all_tool_classes)
 
         tool_registry = ToolRegistry()

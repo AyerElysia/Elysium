@@ -15,7 +15,6 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from plugins.life_engine.opportunity.catalog import CapabilityCatalog
-from plugins.life_engine.opportunity.native_dispatch import NativeCapabilityExecutor
 from plugins.life_engine.opportunity.registry import CapabilityRuntimeRegistry
 from plugins.life_engine.opportunity.runtime import OpportunityCaller, OpportunityRuntime
 from plugins.life_engine.service.event_bus import LifeEvent
@@ -665,7 +664,7 @@ async def test_explicit_uninstall_can_retire_a_superseded_package(
         await _register_actor(storage)
         stores = await open_opportunity_stores(storage, initialize_schema=True)
         authority = stores.authority
-        provider_id = "life.file_care"
+        provider_id = "life.memory_review"
         workflow = await _install_provider(authority, provider_id)
         installed = await authority.get_provider(provider_id)
         assert installed is not None
@@ -673,7 +672,7 @@ async def test_explicit_uninstall_can_retire_a_superseded_package(
         catalog = CapabilityCatalog()
         descriptor = catalog.discover_package(
             Path(__file__).resolve().parents[3]
-            / "plugins/life_engine/opportunity/capabilities/file_care"
+            / "plugins/life_engine/opportunity/capabilities/memory_review"
         )
         assert descriptor.package_sha256 != installed.descriptor_sha256
 
@@ -683,11 +682,7 @@ async def test_explicit_uninstall_can_retire_a_superseded_package(
         async def reject_unexpected_effect(*_args):
             pytest.fail("provider management must not execute or publish")
 
-        registry = CapabilityRuntimeRegistry(
-            catalog,
-            dispatch=reject_unexpected_effect,
-            factories={provider_id: NativeCapabilityExecutor},
-        )
+        registry = CapabilityRuntimeRegistry(catalog)
         runtime = OpportunityRuntime(
             stores,
             catalog,
@@ -706,8 +701,6 @@ async def test_explicit_uninstall_can_retire_a_superseded_package(
         await runtime.restore()
         assert await authority.get_provider(provider_id) == installed
         assert not (await registry.state(provider_id)).enabled
-        with pytest.raises(RuntimeError, match="OpportunityCapabilityPackageChanged"):
-            await runtime.call(provider_id, "nucleus_list_files", {}, caller)
 
         removal = await runtime.manage(
             "capability.uninstall", provider_id, installed.revision, {}, "", caller,
@@ -741,6 +734,7 @@ async def test_explicit_uninstall_can_retire_a_superseded_package(
         assert current.descriptor_sha256 == descriptor.package_sha256
         assert current.revision == installed.revision + 2
         assert (await registry.state(provider_id)).enabled
+        assert (await registry.state(provider_id)).in_flight == 0
 
 
 async def test_runtime_ignores_retired_provider_before_scheduler_limits(

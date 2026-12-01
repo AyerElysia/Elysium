@@ -1,10 +1,8 @@
-"""Trusted lifecycle and attribution gate for optional Learning operations.
+"""Actor and write-ownership checks for unmanaged Learning tools.
 
-The opportunity package is an execution permission boundary, not merely a
-prompt hint.  Legacy Learning tools therefore resolve through this adapter on
-every call.  A paused or uninstalled capability cannot keep using a stale
-``LearningScheduler`` reference, and a read-only selected projector never
-falls back to workspace JSON state.
+The managed runtime retired these generic operations. Unmanaged callers still
+use the service-owned scheduler, with selected projections enforcing the
+current writer claim before mutation.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ from typing import Any, AsyncIterator
 
 from src.app.plugin_system.base import BaseTool
 
-from ..storage.opportunity_contracts import ProviderStatus
 from .selectable import LearningMutationContext
 
 LEARNING_CAPABILITY_ID = "life.learning"
@@ -47,13 +44,7 @@ class LearningOpportunityCapability:
         *,
         require_writable: bool = False,
     ) -> LearningOpportunityCapability:
-        """Revalidate actor, durable lifecycle and local executor state.
-
-        When the opportunity runtime is disabled by configuration, the legacy
-        service-owned scheduler remains usable for compatibility.  Once the
-        opportunity runtime is configured, every call requires the durable
-        provider binding *and* its local registry executor to be enabled.
-        """
+        """Require an active actor and the unmanaged service's current scheduler."""
 
         from ..service.registry import get_life_engine_service
 
@@ -72,41 +63,12 @@ class LearningOpportunityCapability:
         if instance is None or not instance.is_active:
             raise PermissionError("LearningCapabilityActiveActorRequired")
 
-        runtime = getattr(service, "_opportunity_runtime", None)
-        managed = bool(getattr(service, "opportunity_managed", False))
-        if runtime is None:
-            if managed:
-                raise LearningCapabilityUnavailable("OpportunityRuntimeNotReady")
-        else:
-            from ..opportunity.execution_context import (
-                current_capability_execution,
-            )
-
-            if current_capability_execution() != LEARNING_CAPABILITY_ID:
-                raise LearningCapabilityUnavailable(
-                    "ManagedLearningOperationsRetired"
-                )
-            binding = await runtime.stores.authority.get_provider(
-                LEARNING_CAPABILITY_ID
-            )
-            state = await runtime.registry.state(LEARNING_CAPABILITY_ID)
-            if (
-                binding is None
-                or binding.status is not ProviderStatus.ENABLED
-                or not state.installed
-                or not state.enabled
-            ):
-                raise LearningCapabilityUnavailable(
-                    "LearningCapabilityNotInstalledOrEnabled"
-                )
+        if getattr(service, "_opportunity_runtime", None) is not None:
+            raise LearningCapabilityUnavailable("ManagedLearningOperationsRetired")
+        if bool(getattr(service, "opportunity_managed", False)):
+            raise LearningCapabilityUnavailable("OpportunityRuntimeNotReady")
 
         shared_state = getattr(service, "_shared_learning_state", None)
-        if runtime is not None and (
-            shared_state is None
-            or not bool(getattr(shared_state, "initialized", False))
-            or bool(getattr(shared_state, "closed", False))
-        ):
-            raise LearningCapabilityUnavailable("SharedLearningStateUnavailable")
         scheduler = getattr(service, "_learning_scheduler", None)
         if scheduler is None:
             raise LearningCapabilityUnavailable("LearningSchedulerUnavailable")
@@ -169,7 +131,7 @@ class LearningOpportunityCapability:
             yield
             return
         shared.require_writable()
-        from ..opportunity.tools import _source_instance, _source_occurrence
+        from ..opportunity.tool_context import _source_instance, _source_occurrence
 
         source_occurrence_id = _source_occurrence(self.tool)
         source_instance_id = _source_instance(

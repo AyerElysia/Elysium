@@ -45,16 +45,16 @@ def test_split_think_tags_and_leave_plain_text() -> None:
 
 def test_json_inside_tool_call_block() -> None:
     message, calls = parse_qwen_xml_tool_calls(
-        '<tool_call>{"name": "nucleus_todo", "arguments": {"action": "list"}}</tool_call>'
+        '<tool_call>{"name": "nucleus_plan_pool", "arguments": {"action": "list"}}</tool_call>'
     )
     assert message == ""
-    assert calls[0]["name"] == "nucleus_todo"
+    assert calls[0]["name"] == "nucleus_plan_pool"
     assert calls[0]["args"] == {"action": "list"}
 
 
 def test_native_calls_skip_xml_recovery() -> None:
     message, reasoning, calls = recover_qwen_xml_tool_markup(
-        "<tool_call><function=tool-nucleus_todo></function></tool_call>",
+        "<tool_call><function=tool-nucleus_plan_pool></function></tool_call>",
         existing_calls=[{"name": "already"}],
     )
     assert calls == []

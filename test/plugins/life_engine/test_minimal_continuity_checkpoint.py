@@ -17,10 +17,10 @@ import plugins.life_engine.core.chatter as chatter_module
 from plugins.life_engine.core.chatter import LifeChatter
 from plugins.life_engine.core.context_stewardship import (
     ARCHIVE_NAMESPACE,
-    LifeReadContextGroupTool,
     archive_context_groups,
     build_group_manifest,
     current_checkpoint_data,
+    read_context_group_archive,
 )
 from src.kernel.llm import ROLE, LLMPayload, Text
 from src.kernel.storage import canonical_json_sha256
@@ -91,7 +91,7 @@ async def _save_candidate(chatter, response, prepared):
     response.payloads = prepared.payloads
 
 
-async def test_subject_checkpoint_survives_restart_and_exact_paginated_recall(tmp_path):
+async def test_subject_checkpoint_survives_restart_and_exact_archive_read(tmp_path):
     chatter = _chatter(tmp_path)
     response = _response()
     await chatter._save_rolling_context_snapshot(response)
@@ -109,25 +109,12 @@ async def test_subject_checkpoint_survives_restart_and_exact_paginated_recall(tm
     assert checkpoint["revision"] == command.expected_revision + 1
     assert checkpoint["released_group_refs"] == [command.release_through_group_ref]
     assert "synthetic current input remains unread" in str(restored)
-    tool = LifeReadContextGroupTool.__new__(LifeReadContextGroupTool)
-    tool.plugin = chatter.plugin
-    offset = 0
-    pages: list[str] = []
-    for _ in range(20):
-        ok, page = await tool.execute(
-            command.release_through_group_ref, offset_bytes=offset, max_bytes=257
-        )
-        assert ok, page
-        assert page["offset_bytes"] == offset
-        assert page["delivered_bytes"] <= 257
-        pages.append(page["content"])
-        if page["complete"]:
-            break
-        assert page["next_offset_bytes"] > offset
-        offset = page["next_offset_bytes"]
-    else:
-        pytest.fail("exact archive pagination did not finish")
-    exact_record = json.loads("".join(pages))
+    archive = await read_context_group_archive(
+        command.release_through_group_ref,
+        service=None,
+        workspace_path=str(tmp_path),
+    )
+    exact_record = archive["record"]
     assert "青色纸鹤" in str(exact_record)
     assert "忆" * 300 in str(exact_record)
     assert "synthetic earlier response" in str(exact_record)

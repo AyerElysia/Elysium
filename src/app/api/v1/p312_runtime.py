@@ -13,7 +13,6 @@ from uuid import uuid4
 
 from plugins.life_engine.service.registry import get_life_engine_service
 from plugins.life_engine.tools.schedule_tools import ScheduleStore
-from plugins.life_engine.tools.todo_tools import TodoStorage
 from src.core.managers import get_plugin_manager
 from src.kernel.scheduler import get_unified_scheduler
 
@@ -404,29 +403,116 @@ class RuntimeMemoryProvider:
         return {"projection": projection, "rebuilt_count": count}
 
 
-class RuntimeCommitmentsProvider:
-    @staticmethod
-    def _workspace() -> Path:
-        return _life_service()._workspace_dir()
+_ARCHIVED_TODO_STATUSES = frozenset({"pending", "in_progress", "completed", "cancelled"})
+_ARCHIVED_TODO_STATUS_ALIASES = {
+    "enjoying": "in_progress",
+    "archived": "cancelled",
+    "released": "cancelled",
+    "cherished": "completed",
+    "done": "completed",
+}
 
-    def _todo_store(self) -> TodoStorage:
-        return TodoStorage(self._workspace())
+
+def _archived_todo_record(item: dict[str, Any], todo_id: str) -> dict[str, Any]:
+    """Keep the old public shape while projecting older stored fields."""
+    content = str(item.get("content") or "").strip()
+    if not content:
+        title = str(item.get("title") or "").strip()
+        next_action = str(item.get("next_action") or "").strip()
+        if title and next_action and next_action not in title:
+            content = f"{title} — {next_action}"
+        else:
+            content = title or next_action or str(item.get("description") or "").strip()
+
+    status = str(item.get("status") or "").strip().lower()
+    status = _ARCHIVED_TODO_STATUS_ALIASES.get(status, status)
+    visibility = str(item.get("visibility") or "").strip().lower()
+    created_at = str(item.get("created_at") or "")
+    deadline = str(item.get("due_at") or item.get("deadline") or "").strip()
+    try:
+        due_at = datetime.fromisoformat(deadline).astimezone().isoformat()
+    except (ValueError, OverflowError):
+        due_at = None
+
+    history = []
+    stored_history = item.get("history")
+    if isinstance(stored_history, list):
+        history.extend(entry for entry in stored_history if isinstance(entry, dict))
+    for field, kind in (("progress_log", "progress"), ("completion_log", "complete")):
+        entries = item.get(field)
+        if not isinstance(entries, list):
+            continue
+        history.extend(
+            {
+                "at": str(entry.get("at") or ""),
+                "kind": str(entry.get("kind") or kind) if kind == "progress" else kind,
+                "note": str(entry.get("note") or "").strip(),
+            }
+            for entry in entries
+            if isinstance(entry, dict)
+        )
+
+    return {
+        "id": todo_id,
+        "content": content.encode("utf-8")[:400].decode("utf-8", errors="ignore"),
+        "status": status if status in _ARCHIVED_TODO_STATUSES else "pending",
+        "due_at": due_at,
+        "source": str(item.get("source") or "").strip() or "life_engine",
+        "visibility": visibility if visibility in {"private", "shared"} else "private",
+        "created_at": created_at,
+        "updated_at": str(item.get("updated_at") or created_at),
+        "history": history,
+    }
+
+
+def _read_todo_archive(path: Path) -> list[dict[str, Any]]:
+    """Read the former board without creating, migrating or scheduling anything."""
+    try:
+        board = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError, ValueError) as error:
+        raise APIError(
+            "component_unavailable", "历史待办文件无法读取。", status_code=503
+        ) from error
+
+    tasks = board.get("tasks") if isinstance(board, dict) else board
+    if not isinstance(tasks, list):
+        raise APIError("component_unavailable", "历史待办文件格式无效。", status_code=503)
+
+    records = []
+    for item in tasks:
+        if isinstance(item, dict):
+            todo_id = str(item.get("id") or "").strip()
+            if todo_id:
+                records.append(_archived_todo_record(item, todo_id))
+    return records
+
+
+class RuntimeCommitmentsProvider:
 
     def _schedule_store(self) -> ScheduleStore:
         return ScheduleStore(_life_plugin())
 
     async def list_todos(self, *, session: SessionRecord) -> list[dict[str, Any]]:
         del session
-        return [
-            item.to_dict() for item in await asyncio.to_thread(self._todo_store().load)
-        ]
+        path = _life_service()._workspace_dir() / "todos.json"
+        return await asyncio.to_thread(_read_todo_archive, path)
 
     async def get_todo(self, todo_id: str, *, session: SessionRecord) -> dict[str, Any]:
-        del session
-        item = await asyncio.to_thread(self._todo_store().get, todo_id)
-        if item is None:
+        reference = todo_id.strip()
+        if not reference:
             raise KeyError(todo_id)
-        return item.to_dict()
+
+        prefix_matches = []
+        for item in await self.list_todos(session=session):
+            if item["id"] == reference:
+                return item
+            if item["id"].startswith(reference):
+                prefix_matches.append(item)
+        if len(prefix_matches) == 1:
+            return prefix_matches[0]
+        raise KeyError(todo_id)
 
     async def todo_events(
         self, todo_id: str, *, session: SessionRecord

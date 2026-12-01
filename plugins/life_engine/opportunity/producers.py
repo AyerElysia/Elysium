@@ -41,49 +41,6 @@ def _config(service: Any, override: Any | None = None) -> Any | None:
     return getattr(plugin, "config", None)
 
 
-async def collect_memory_invitation(service: Any) -> CollectedOffer | None:
-    from ..memory.prompting import (
-        analyze_memory_text,
-        should_emit_memory_maintenance_prompt,
-    )
-
-    read = getattr(service, "read_subject_authority_texts", None)
-    if not callable(read):
-        return None
-    texts = await read()
-    memory_raw = ""
-    if isinstance(texts, dict):
-        memory_raw = str(texts.get("MEMORY.md") or "")
-    memory_data = analyze_memory_text(memory_raw)
-    last_at = getattr(service, "_last_memory_maintenance_prompt_at", None)
-    if not should_emit_memory_maintenance_prompt(memory_data, last_at):
-        return None
-    observed_at = _now_iso()
-
-    async def commit(_receipt: Any) -> bool:
-        service._last_memory_maintenance_prompt_at = _now_iso()
-        return True
-
-    return CollectedOffer(
-        OpportunityOffer(
-            offer_id="memory:maintenance",
-            kind="invitation",
-            domain="memory",
-            producer="memory_prompting",
-            observed_at=observed_at,
-            facts={
-                "size_bytes": int(memory_data.size_bytes),
-                "durable_count": len(memory_data.durable_items),
-                "active_count": len(memory_data.active_items),
-                "fading_count": len(memory_data.fading_items),
-                "reasons": list(memory_data.maintenance_reasons[:3]),
-            },
-            disclosure_ref=("nucleus_memory_continuity_review",),
-        ),
-        commit=commit,
-    )
-
-
 async def collect_file_care_invitation(
     service: Any,
     *,
@@ -130,7 +87,7 @@ async def collect_file_care_invitation(
             producer="file_care_census",
             observed_at=observed_at,
             facts=dict(census),
-            disclosure_ref=("nucleus_list_files", "nucleus_read_file"),
+            disclosure_ref=("nucleus_list_files", "read"),
         ),
         commit=commit,
     )
@@ -209,7 +166,6 @@ async def collect_all_offers(
         if result is not None:
             collected.append(result)
 
-    await _run("memory", lambda: collect_memory_invitation(service))
     await _run("file_care", lambda: collect_file_care_invitation(service, now=now))
     await _run(
         "epistemic",

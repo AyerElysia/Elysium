@@ -1037,7 +1037,6 @@ class LifeEngineService(BaseService):
         self._pending_chatter_perceptions: dict[str, PreparedPerception] = {}
         self._pending_chatter_deliveries: dict[str, ChatterRuntimeDelivery] = {}
         self._attention_router: AttentionRouter | None = None
-        self._last_memory_maintenance_prompt_at: str | None = None
         self._opportunity_bus = OpportunityBus(self)
 
     @property
@@ -1105,39 +1104,16 @@ class LifeEngineService(BaseService):
                     "error_type": type(exc).__name__,
                 }
 
-        from ..memory.boundary_resolver import (
-            get_memory_boundary_recall_coordinator,
-        )
         from ..memory.recall_delivery import (
             get_memory_search_recall_delivery_coordinator,
         )
 
-        boundary_recall = (
-            get_memory_boundary_recall_coordinator().health_snapshot()
-        )
-        search_recall = (
-            get_memory_search_recall_delivery_coordinator().health_snapshot()
-        )
-        recall_statuses = {
-            str(boundary_recall.get("status") or "failed"),
-            str(search_recall.get("status") or "failed"),
-        }
-        if "failed" in recall_statuses:
-            recall_status = "failed"
-        elif recall_statuses - {"healthy", "ok", "disabled"}:
-            recall_status = "degraded"
-        elif recall_statuses == {"disabled"}:
-            recall_status = "disabled"
-        else:
-            recall_status = "healthy"
+        search_recall = get_memory_search_recall_delivery_coordinator().health_snapshot()
         recall_delivery = {
-            "status": recall_status,
+            "status": search_recall.get("status") or "failed",
             "component": "memory_recall_exact_delivery",
-            "pending_count": sum(
-                max(0, int(item.get("pending_count") or 0))
-                for item in (boundary_recall, search_recall)
-            ),
-            "boundary": boundary_recall,
+            "pending_count": max(0, int(search_recall.get("pending_count") or 0)),
+            "boundary": {"status": "disabled", "pending_count": 0},
             "search": search_recall,
             "authority": "process_local_delivery_proof_only",
         }
@@ -1245,188 +1221,6 @@ class LifeEngineService(BaseService):
                 "memory_behavior_degraded"
             )
         return snapshot
-
-    async def get_memory_continuity_review_runtime(self, tool: Any) -> Any:
-        """Build the one public, fail-closed continuity-review dependency bundle.
-
-        A review may inspect and prepare immutable evidence only when the same
-        selected runtime owns Subject Authority, Learning decisions, Memory
-        Boundaries, and the active Presence actor.  Local Markdown is never
-        promoted into a second acceptance authority here.
-        """
-
-        from ..memory.boundary import MemoryBoundaryRepository
-        from ..memory.continuity_delivery import (
-            get_memory_continuity_delivery_coordinator,
-        )
-        from ..memory.continuity_session import (
-            ContinuityReviewActorContext,
-            ContinuityReviewRuntimeUnavailable,
-            ContinuityReviewSession,
-        )
-        from ..memory.continuity_tools import ContinuityReviewToolRuntime
-        from ..opportunity.legacy_gate import require_optional_capability
-
-        await require_optional_capability(self, "life.memory_review")
-
-        if not self._selectable_storage_enabled:
-            raise ContinuityReviewRuntimeUnavailable(
-                "ContinuityReviewSelectedSubjectAuthorityRequired"
-            )
-        memory = self._memory_service
-        scheduler = self._learning_scheduler
-        shared_state = getattr(self, "_shared_learning_state", None)
-        subject_authority = self._subject_document_store
-        ledger = getattr(shared_state, "decision_ledger", None)
-        if memory is None or shared_state is None or subject_authority is None:
-            raise ContinuityReviewRuntimeUnavailable(
-                "ContinuityReviewCoherentRuntimeUnavailable"
-            )
-        if ledger is None:
-            raise ContinuityReviewRuntimeUnavailable(
-                "ContinuityReviewLearningDecisionLedgerUnavailable"
-            )
-        selected_runtime = self._storage_runtime
-        if selected_runtime is None:
-            raise ContinuityReviewRuntimeUnavailable(
-                "ContinuityReviewCoherentRuntimeUnavailable"
-            )
-
-        def dependency_runtime(value: Any) -> Any | None:
-            runtime = getattr(value, "storage_runtime", None)
-            if runtime is None:
-                runtime = getattr(value, "runtime", None)
-            return runtime
-
-        bindings = {
-            "memory": dependency_runtime(memory),
-            "subject": dependency_runtime(subject_authority),
-            "shared_learning_state": dependency_runtime(shared_state),
-            "decision_ledger": dependency_runtime(ledger),
-        }
-        if any(runtime is not selected_runtime for runtime in bindings.values()):
-            raise ContinuityReviewRuntimeUnavailable(
-                "ContinuityReviewCoherentRuntimeMismatch"
-            )
-
-        stream_scope = str(tool.get_current_stream_id() or "").strip()
-        instance = (
-            self.consciousness_registry.get_for_stream(stream_scope)
-            if stream_scope
-            else None
-        )
-        if instance is None and str(
-            getattr(tool, "_runtime_task_name", "") or ""
-        ) == "core":
-            instance = self.consciousness_registry.get("chat_global")
-            stream_scope = stream_scope or "chat_global"
-        if instance is None or not instance.is_active:
-            raise ContinuityReviewRuntimeUnavailable(
-                "ContinuityReviewActiveStreamOwnerRequired"
-            )
-
-        tool_call_id = str(getattr(tool, "_tool_call_id", "") or "").strip()
-        if not tool_call_id:
-            raise ContinuityReviewRuntimeUnavailable(
-                "ContinuityReviewToolCallIdentityRequired"
-            )
-        message = getattr(tool, "trigger_message", None)
-        extra = getattr(message, "extra", {}) or {}
-        turn_scope = extra.get("life_turn_scope") if isinstance(extra, dict) else None
-        source_occurrence_id = str(
-            getattr(tool, "_life_source_occurrence_id", "") or ""
-        ).strip()
-        if not source_occurrence_id and isinstance(turn_scope, dict):
-            source_occurrence_id = str(turn_scope.get("turn_key") or "").strip()
-        if not source_occurrence_id:
-            source_occurrence_id = str(
-                getattr(message, "message_id", "") or ""
-            ).strip()
-        if not source_occurrence_id:
-            raise ContinuityReviewRuntimeUnavailable(
-                "ContinuityReviewSourceOccurrenceRequired"
-            )
-
-        occurred_at = _now_iso()
-        raw_time = getattr(message, "time", None)
-        if isinstance(raw_time, datetime):
-            parsed_time = (
-                raw_time
-                if raw_time.tzinfo is not None
-                else raw_time.replace(tzinfo=timezone.utc)
-            )
-            occurred_at = parsed_time.astimezone(timezone.utc).isoformat()
-        elif isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool):
-            occurred_at = datetime.fromtimestamp(
-                float(raw_time), tz=timezone.utc
-            ).isoformat()
-        elif str(raw_time or "").strip():
-            try:
-                parsed_time = datetime.fromisoformat(str(raw_time))
-                if parsed_time.tzinfo is None:
-                    parsed_time = parsed_time.replace(tzinfo=timezone.utc)
-                occurred_at = parsed_time.astimezone(timezone.utc).isoformat()
-            except ValueError:
-                pass
-
-        repository = MemoryBoundaryRepository(memory.living_memory_store)
-
-        async def record_review_outcome(outcome: Any) -> None:
-            """Project one already-durable continuity outcome idempotently."""
-
-            # The canonical continuity outcome is already durable in Memory.
-            # Learning's old cadence projection is optional, never its owner.
-            if scheduler is None or self._opportunity_runtime is not None:
-                return
-
-            outcome_kind = str(outcome.outcome_kind)
-            scheduler_outcome = (
-                "snoozed" if outcome_kind == "snooze" else outcome_kind
-            )
-            if outcome_kind == "candidate_proposed":
-                occurrence_id = str(outcome.candidate_occurrence_id)
-            elif outcome_kind in {"rejected", "kept_open", "committed"}:
-                occurrence_id = str(outcome.decision_occurrence_id)
-            else:
-                occurrence_id = str(outcome.outcome_occurrence_id)
-            subject_revision = (
-                str(outcome.subject_revision_after)
-                if outcome_kind == "committed"
-                else str(outcome.subject_revision_before)
-            )
-            await scheduler.record_subject_review_outcome(
-                target_path="MEMORY.md",
-                outcome=scheduler_outcome,
-                actor_consciousness_instance_id=(
-                    str(outcome.actor_consciousness_instance_id)
-                ),
-                subject_revision=subject_revision,
-                occurrence_id=occurrence_id,
-                reason=str(outcome.reason),
-                candidate_id=str(outcome.candidate_id),
-                candidate_sha256=str(outcome.candidate_sha256),
-                authority_occurrence_id=str(outcome.authority_occurrence_id),
-                snooze_hours=float(outcome.snooze_hours),
-            )
-
-        session = ContinuityReviewSession(
-            subject_authority=subject_authority,
-            boundary_repository=repository,
-            candidate_ledger=ledger,
-            validate_active_actor=self._validate_learning_decision_actor,
-            delivery_verifier=get_memory_continuity_delivery_coordinator(),
-            outcome_recorder=record_review_outcome,
-        )
-        return ContinuityReviewToolRuntime(
-            session=session,
-            actor=ContinuityReviewActorContext(
-                consciousness_instance_id=str(instance.instance_id),
-                stream_scope=stream_scope,
-                source_occurrence_id=source_occurrence_id,
-                action_occurrence_id=tool_call_id,
-                occurred_at=occurred_at,
-            ),
-        )
 
     @property
     def selected_subject_storage_enabled(self) -> bool:
@@ -2945,31 +2739,6 @@ class LifeEngineService(BaseService):
             raise RuntimeError("OpportunityRuntimeNotEnabledOrNotReady")
         return self._opportunity_runtime
 
-    async def query_opportunity_runtime(self, **kwargs: Any) -> dict[str, Any]:
-        return await self._require_opportunity_runtime().query(**kwargs)
-
-    async def manage_opportunity_runtime(
-        self, *, action: str, target_id: str, expected_revision: int,
-        arguments: Mapping[str, Any], reason: str, **identity: Any,
-    ) -> dict[str, Any]:
-        from ..opportunity.runtime import OpportunityCaller
-
-        return await self._require_opportunity_runtime().manage(
-            action, target_id, expected_revision, arguments, reason,
-            OpportunityCaller(**identity),
-        )
-
-    async def call_opportunity_capability(
-        self, *, capability_id: str, operation: str,
-        arguments: Mapping[str, Any], **identity: Any,
-    ) -> dict[str, Any]:
-        from ..opportunity.runtime import OpportunityCaller
-
-        result = await self._require_opportunity_runtime().call(
-            capability_id, operation, arguments, OpportunityCaller(**identity),
-        )
-        return asdict(result)
-
     async def _opportunity_loop(self) -> None:
         failures = 0
         interval = float(self._cfg().opportunity.poll_interval_seconds)
@@ -3032,7 +2801,7 @@ class LifeEngineService(BaseService):
     ) -> tuple[bool, Any]:
         """Bind an active actor and flush an explicit Skill mutation before success."""
         from ..learning.selectable import LearningMutationContext
-        from ..opportunity.tools import _source_instance, _source_occurrence
+        from ..opportunity.tool_context import _source_instance, _source_occurrence
 
         stream = str(tool.get_current_stream_id() or "")
         instance = self.consciousness_registry.get_for_stream(stream) if stream else None
@@ -5690,20 +5459,6 @@ class LifeEngineService(BaseService):
                 "omitted_ids": [],
                 "error_type": "",
             }
-        try:
-            from ..tools.todo_tools import TodoStorage, todo_health_snapshot
-
-            snapshot["todo_board"] = todo_health_snapshot(
-                TodoStorage(self._workspace_dir()).load(persist_migration=False)
-            )
-        except Exception as error:  # noqa: BLE001
-            snapshot["todo_board"] = {
-                "component": "todo_board",
-                "status": "failed",
-                "counts": {},
-                "open_count": 0,
-                "error_type": type(error).__name__,
-            }
         return snapshot
 
     def runtime_state_store(self) -> Any | None:
@@ -6020,10 +5775,8 @@ class LifeEngineService(BaseService):
 
         exact_read_hint = (
             "\n受管文件请固定上方 file_ref 对应的版本：fetch_life_memory 同时传 "
-            "version_ids={路径: version_id}；也可用 nucleus_read_file（read_file）传 "
-            "path、version_id 精确读取（正文不传 document_id），或仅传完整 file_ref"
-            "（不与 path、document_id、version_id 混用）。续读保留原选择器并传回 continuation；"
-            "不要仅凭当前路径回取历史版本。"
+            "version_ids={路径: version_id}，或用 read 的 file_path 传入完整 subject-file: 引用。"
+            "续读沿用同一引用与读取参数，并传回 continuation。"
         )
 
         # 需要 SearchResult 列表：下面既要交给 build_memory_bundles，
@@ -8873,11 +8626,14 @@ class LifeEngineService(BaseService):
 
     @staticmethod
     def _resolve_heartbeat_tool_class(registry: ToolRegistry, tool_name: str) -> Any:
-        """Resolve heartbeat tools with the same `tool-` prefix tolerance as chatter."""
+        """Resolve heartbeat names, keeping the Bash entry on its bare schema name."""
 
         from ..tools._utils import resolve_registry_tool
 
-        return resolve_registry_tool(registry, tool_name)
+        tool = resolve_registry_tool(registry, tool_name)
+        if getattr(tool, "tool_name", None) == "bash" and tool_name.strip() != "bash":
+            return None
+        return tool
 
     @staticmethod
     def _heartbeat_tool_call_metadata(call: Any) -> tuple[str, dict[str, Any]]:
@@ -9172,16 +8928,9 @@ class LifeEngineService(BaseService):
     @staticmethod
     def _register_pending_heartbeat_memory_deliveries(
         response: Any,
-    ) -> tuple[tuple[str, str], ...]:
-        """Register exact ToolResult bytes for boundary and candidate reads."""
+    ) -> tuple[str, ...]:
+        """Bind search recall plans to exact ToolResult bytes."""
 
-        from ..memory.boundary_resolver import (
-            get_memory_boundary_recall_coordinator,
-        )
-        from ..memory.continuity_delivery import (
-            ContinuityCandidateDeliveryError,
-            get_memory_continuity_delivery_coordinator,
-        )
         from ..memory.recall_delivery import (
             MemorySearchRecallDeliveryError,
             get_memory_search_recall_delivery_coordinator,
@@ -9192,88 +8941,39 @@ class LifeEngineService(BaseService):
         if not callable(register) or not isinstance(payloads, list):
             return ()
 
-        boundary = get_memory_boundary_recall_coordinator()
-        continuity = get_memory_continuity_delivery_coordinator()
         search = get_memory_search_recall_delivery_coordinator()
-        deliveries: dict[tuple[str, str], str] = {}
+        deliveries: dict[str, str] = {}
         for payload in payloads:
             if getattr(payload, "role", None) != ROLE.TOOL_RESULT:
                 continue
             for part in getattr(payload, "content", ()):
                 if not isinstance(part, ToolResult) or not isinstance(part.value, dict):
                     continue
-                expected = part.to_text()
-                boundary_id = str(
-                    part.value.get("memory_recall_delivery_id") or ""
-                ).strip()
-                if boundary_id and boundary.has_pending(boundary_id):
-                    key = ("boundary", boundary_id)
-                    previous = deliveries.get(key)
-                    if previous is not None and previous != expected:
-                        raise RuntimeError(
-                            f"MemoryBoundaryRecallToolResultConflict:{boundary_id}"
-                        )
-                    deliveries[key] = expected
-
-                search_binding = part.value.get("recall_delivery_binding")
-                search_delivery_id = (
-                    str(search_binding.get("delivery_id") or "").strip()
-                    if isinstance(search_binding, Mapping)
-                    else ""
-                )
-                if search.has_pending(search_delivery_id):
-                    try:
-                        expectation = search.register_pending_tool_result(
-                            part.value,
-                            expected,
-                        )
-                    except MemorySearchRecallDeliveryError as error:
-                        logger.warning(
-                            "memory search ToolResult could not be bound for "
-                            "exact heartbeat delivery: "
-                            f"error_type={type(error).__name__}"
-                        )
-                    else:
-                        key = ("search", expectation.delivery_id)
-                        previous = deliveries.get(key)
-                        if (
-                            previous is not None
-                            and previous != expectation.expected_text
-                        ):
-                            raise RuntimeError(
-                                "MemorySearchRecallToolResultConflict:"
-                                f"{expectation.delivery_id}"
-                            )
-                        deliveries[key] = expectation.expected_text
-
-                binding = part.value.get("delivery_binding")
-                if (
-                    part.value.get("action") != "candidate_read"
-                    or not isinstance(binding, Mapping)
-                ):
+                binding = part.value.get("recall_delivery_binding")
+                if not isinstance(binding, Mapping):
+                    continue
+                delivery_id = str(binding.get("delivery_id") or "").strip()
+                if not search.has_pending(delivery_id):
                     continue
                 try:
-                    expectation = continuity.register_pending_tool_result(
-                        part.value,
-                        expected,
+                    expectation = search.register_pending_tool_result(
+                        part.value, part.to_text()
                     )
-                except ContinuityCandidateDeliveryError as error:
+                except MemorySearchRecallDeliveryError as error:
                     logger.warning(
-                        "continuity candidate ToolResult could not be bound for "
-                        "exact delivery; acceptance remains unavailable: "
+                        "memory search ToolResult could not be bound for "
+                        "exact heartbeat delivery: "
                         f"error_type={type(error).__name__}"
                     )
                     continue
-                key = ("continuity", expectation.delivery_id)
-                previous = deliveries.get(key)
+                previous = deliveries.get(expectation.delivery_id)
                 if previous is not None and previous != expectation.expected_text:
                     raise RuntimeError(
-                        "ContinuityCandidateToolResultConflict:"
-                        f"{expectation.delivery_id}"
+                        f"MemorySearchRecallToolResultConflict:{expectation.delivery_id}"
                     )
-                deliveries[key] = expectation.expected_text
+                deliveries[expectation.delivery_id] = expectation.expected_text
 
-        for (kind, delivery_id), expected in deliveries.items():
+        for delivery_id, expected in deliveries.items():
             register(
                 delivery_id,
                 expected,
@@ -9285,83 +8985,48 @@ class LifeEngineService(BaseService):
     @staticmethod
     async def _commit_heartbeat_memory_deliveries(
         response: Any,
-        deliveries: tuple[tuple[str, str], ...],
+        deliveries: tuple[str, ...],
     ) -> None:
-        """Commit only final-attempt receipts; missing proof stays pending."""
+        """Commit search recall after the final attempt proves exact delivery."""
 
         if not deliveries:
             return
-        from ..memory.boundary_resolver import (
-            get_memory_boundary_recall_coordinator,
-        )
-        from ..memory.continuity_delivery import (
-            get_memory_continuity_delivery_coordinator,
-        )
         from ..memory.recall_delivery import (
             get_memory_search_recall_delivery_coordinator,
         )
 
-        boundary = get_memory_boundary_recall_coordinator()
-        continuity = get_memory_continuity_delivery_coordinator()
         search = get_memory_search_recall_delivery_coordinator()
         lookup = getattr(response, "effective_context_receipt", None)
-        for kind, delivery_id in deliveries:
+        for delivery_id in deliveries:
             receipt = lookup(delivery_id) if callable(lookup) else None
             if receipt is None:
-                if kind == "boundary":
-                    boundary.discard(delivery_id)
-                elif kind == "continuity":
-                    continuity.discard_pending(delivery_id)
-                else:
-                    search.discard(delivery_id)
+                search.discard(delivery_id)
                 continue
             try:
-                if kind == "boundary":
-                    await boundary.commit_exact(delivery_id, receipt)
-                elif kind == "search":
-                    await search.commit_exact(delivery_id, receipt)
-                elif not continuity.commit_effective_context_receipt(receipt):
-                    logger.warning(
-                        "continuity candidate exact-delivery receipt was rejected: "
-                        f"delivery_id={delivery_id}"
-                    )
+                await search.commit_exact(delivery_id, receipt)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - derived trace retries safely
                 logger.warning(
-                    "heartbeat memory exact-delivery commit failed: "
-                    f"kind={kind}, delivery_id={delivery_id}, "
-                    f"error_type={type(error).__name__}"
+                    "heartbeat memory search exact-delivery commit failed: "
+                    f"delivery_id={delivery_id}, error_type={type(error).__name__}"
                 )
 
     @staticmethod
     def _discard_pending_heartbeat_memory_deliveries(
-        deliveries: tuple[tuple[str, str], ...],
+        deliveries: tuple[str, ...],
     ) -> None:
-        """Drop only unverified in-process proofs after a failed model attempt."""
+        """Drop unverified in-process proofs after a failed model attempt."""
 
         if not deliveries:
             return
-        from ..memory.boundary_resolver import (
-            get_memory_boundary_recall_coordinator,
-        )
-        from ..memory.continuity_delivery import (
-            get_memory_continuity_delivery_coordinator,
-        )
         from ..memory.recall_delivery import (
             get_memory_search_recall_delivery_coordinator,
         )
 
-        boundary = get_memory_boundary_recall_coordinator()
-        continuity = get_memory_continuity_delivery_coordinator()
         search = get_memory_search_recall_delivery_coordinator()
-        for kind, delivery_id in deliveries:
-            if kind == "boundary":
-                boundary.discard(delivery_id)
-            elif kind == "continuity":
-                continuity.discard_pending(delivery_id)
-            else:
-                search.discard(delivery_id)
+        for delivery_id in deliveries:
+            search.discard(delivery_id)
 
     async def _execute_heartbeat_tool_call(
         self,
@@ -9749,10 +9414,7 @@ class LifeEngineService(BaseService):
         return effective
 
     @staticmethod
-    def _heartbeat_tool_call_counts_as_activity(
-        tool_name: str,
-        args: dict[str, Any],
-    ) -> bool:
+    def _heartbeat_tool_call_counts_as_activity(tool_name: str) -> bool:
         """Distinguish an actual chosen action from passive opportunity reading."""
 
         name = str(tool_name or "").strip()
@@ -9760,32 +9422,20 @@ class LifeEngineService(BaseService):
             name = name[5:]
         elif name.startswith("action-"):
             name = name[7:]
-        if not name or name == "nucleus_rest_heartbeat":
-            return False
-        if name == "nucleus_proactive_query":
-            return False
-        if name == "nucleus_todo":
-            action = str(args.get("action") or "list").strip().lower()
-            return action in {"write", "update_plan", "todo_write"}
-        return True
+        return name not in {"", "nucleus_rest_heartbeat", "nucleus_proactive_query"}
 
     def _update_heartbeat_idle_count(
         self,
-        tool_calls: list[tuple[str, dict[str, Any]]],
+        tool_names: list[str],
     ) -> None:
         """Advance idle unless this heartbeat actually chose a non-passive action."""
 
-        active_calls = [
-            (name, args)
-            for name, args in tool_calls
-            if self._heartbeat_tool_call_counts_as_activity(name, args)
-        ]
-        if active_calls:
+        if any(self._heartbeat_tool_call_counts_as_activity(name) for name in tool_names):
             self._state.idle_heartbeat_count = 0
             return
 
         self._state.idle_heartbeat_count += 1
-        if tool_calls:
+        if tool_names:
             logger.debug(
                 "life_engine 心跳仅观察机会或休息，空闲计数: "
                 f"{self._state.idle_heartbeat_count}"
@@ -9846,6 +9496,8 @@ class LifeEngineService(BaseService):
             registry.register(tool)
         request.add_payload(LLMPayload(ROLE.TOOL, tools))
 
+        from ..tools.dsh_file_contract import project_file_tool_history
+
         workspace = self._heartbeat_workspace_path()
         stored = await load_heartbeat_rolling(service=self, workspace_path=workspace)
         if raw_cursor_position is not None and self.runtime_state_store() is None:
@@ -9858,6 +9510,7 @@ class LifeEngineService(BaseService):
             service=self, workspace_path=workspace,
             namespace=archive_namespace, local_subdir=archive_subdir,
         )
+        stored = project_file_tool_history(stored)
         wake_text = str(wake_context or "")
         # Each accepted page starts a new native turn after history maintenance.
         current_input = LLMPayload(ROLE.USER, Text(wake_text or HEARTBEAT_QUIET_TURN_TEXT))
@@ -10013,7 +9666,7 @@ class LifeEngineService(BaseService):
         max_rounds = max(1, int(cfg.settings.max_rounds_per_heartbeat))
         last_text = ""
         final_response_observed = False
-        heartbeat_tool_calls: list[tuple[str, dict[str, Any]]] = []
+        heartbeat_tool_names: list[str] = []
         previous_successful_round_fingerprint = ""
         previous_failure_fingerprint = ""
         consecutive_no_progress = 0
@@ -10103,7 +9756,7 @@ class LifeEngineService(BaseService):
             for batch, can_parallel in iter_life_tool_call_batches(call_list):
                 for call in batch:
                     tool_name, args = self._heartbeat_tool_call_metadata(call)
-                    heartbeat_tool_calls.append((tool_name, dict(args)))
+                    heartbeat_tool_names.append(tool_name)
                     args.pop("reason", None)
                     logger.debug(
                         f"life_engine 心跳#{self._state.heartbeat_count} "
@@ -10360,7 +10013,7 @@ class LifeEngineService(BaseService):
             )
 
         # active/open 只是可见线索；只有本轮由主体实际选择的非被动动作才重置 idle。
-        self._update_heartbeat_idle_count(heartbeat_tool_calls)
+        self._update_heartbeat_idle_count(heartbeat_tool_names)
 
         # 三环自学习系统心跳（低频后台任务：审计/压缩/指标）
         try:

@@ -236,10 +236,10 @@ def test_heartbeat_and_chat_manifests_include_apply_patch() -> None:
         for cls in heartbeat_tool_classes()
     }
     assert "nucleus_apply_patch" in names
-    assert "nucleus_glob_file" in names
+    assert "glob" in names
     chat = set(get_tool_manifest("chat"))
     assert "tool-nucleus_apply_patch" in chat
-    assert "tool-nucleus_glob_file" in chat
+    assert "glob" in chat
     schema = LifeEngineApplyPatchTool.to_schema()["function"]
     assert schema["name"] == "tool-nucleus_apply_patch"
     assert "input" in schema["parameters"]["required"]
@@ -282,3 +282,61 @@ async def test_glob_file_finds_markdown_by_mtime(tmp_path: Path) -> None:
     assert "a.md" in paths
     assert ".secret.md" not in paths
     assert not any(path.startswith(".git/") for path in paths)
+
+
+async def test_dsh_edit_validates_exact_unique_text(tmp_path: Path) -> None:
+    plugin = _plugin(tmp_path)
+    target = tmp_path / "notes.md"
+    target.write_text("hello hello", encoding="utf-8")
+    editor = LifeEngineEditFileTool(plugin=plugin)
+    for old, new in [("hello", "hi"), ("1\thello", "hi"), ("", "hi"), ("hello", "hello")]:
+        ok, result = await editor.execute(
+            file_path="notes.md", old_string=old, new_string=new,
+        )
+        assert not ok, result
+        assert target.read_text(encoding="utf-8") == "hello hello"
+    ok, result = await editor.execute(
+        file_path="notes.md", old_string="hello", new_string="", replace_all=True,
+    )
+    assert ok, result
+    assert target.read_text(encoding="utf-8") == " "
+
+
+async def test_dsh_glob_braces_and_recursive_parts_are_root_relative(tmp_path: Path) -> None:
+    plugin = _plugin(tmp_path)
+    for name in ("project/a.md", "project/deep/more/a.txt", "project/deep/a.csv", "other/a.md"):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("case", encoding="utf-8")
+    tool = LifeEngineGlobFileTool(plugin=plugin)
+    ok, result = await tool.execute(pattern="**/*.{md,txt}, **/*.csv", path="project")
+    assert ok, result
+    assert {item["path"] for item in result["items"]} == {
+        "project/a.md", "project/deep/more/a.txt", "project/deep/a.csv"
+    }
+    ok, result = await tool.execute(pattern="*.md", path="project")
+    assert ok, result
+    assert [item["path"] for item in result["items"]] == ["project/a.md"]
+
+
+async def test_dsh_glob_cursor_spans_multiple_pages(tmp_path: Path) -> None:
+    tool = LifeEngineGlobFileTool(plugin=_plugin(tmp_path))
+    for i in range(60):
+        (tmp_path / f"snapshot-{i:02d}.txt").write_text("case", encoding="utf-8")
+    ok, result = await tool.execute(pattern="*.txt", max_bytes=4096)
+    assert ok, result
+    seen = [item["path"] for item in result["items"]]
+    cursor = result["continuation"]
+    assert cursor.startswith("gfc1.")
+    for _ in range(12):
+        ok, result = await tool.execute(
+            pattern="*.txt", continuation=cursor, max_bytes=4096,
+        )
+        assert ok, result
+        assert len(str(result).encode("utf-8")) <= 4096
+        seen.extend(item["path"] for item in result["items"])
+        cursor = result["continuation"]
+        if not cursor:
+            break
+    assert not cursor
+    assert len(seen) == len(set(seen)) == 60

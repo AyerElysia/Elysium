@@ -55,7 +55,6 @@ def _idle_service(**extra: Any) -> SimpleNamespace:
     payload = {
         "_proactive_authority": None,
         "_learning_scheduler": None,
-        "_last_memory_maintenance_prompt_at": None,
         "read_subject_authority_texts": _no_texts,
         "_cfg": lambda: SimpleNamespace(
             curiosity=SimpleNamespace(enabled=False, inject_to_heartbeat=False),

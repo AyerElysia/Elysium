@@ -1262,7 +1262,7 @@ async def test_review_tool_fails_closed_for_proposal_before_migration(
     )
 
     assert ok is False
-    assert "MemoryContinuityReviewRequired" in str(error)
+    assert "edit 或 write" in str(error)
     assert (tmp_path / "MEMORY.md").read_bytes() == current
     assert not (tmp_path / ".life_learning" / "subject_reviews.jsonl").exists()
 
@@ -1331,7 +1331,7 @@ async def test_generic_subject_review_rejects_memory_proposal_even_when_selected
     )
 
     assert ok is False
-    assert "MemoryContinuityReviewRequired" in str(payload)
+    assert "edit 或 write" in str(payload)
     assert ledger.candidates == []
     assert target.read_bytes() == current
     assert not (tmp_path / ".life_learning" / "subject_reviews.jsonl").exists()
@@ -1373,7 +1373,7 @@ async def test_generic_subject_review_never_reads_or_proposes_remote_memory(
     ok, status = await tool.execute(action="status", target_path="MEMORY.md")
 
     assert ok is False
-    assert "MemoryContinuityReviewRequired" in str(status)
+    assert "read" in str(status)
 
     ok, proposed = await tool.execute(
         action="propose",
@@ -1385,7 +1385,7 @@ async def test_generic_subject_review_never_reads_or_proposes_remote_memory(
     )
 
     assert ok is False
-    assert "MemoryContinuityReviewRequired" in str(proposed)
+    assert "edit 或 write" in str(proposed)
     assert (tmp_path / "MEMORY.md").read_text(encoding="utf-8") == "LOCAL SHADOW"
 
 
@@ -1520,7 +1520,7 @@ async def test_continuity_candidate_generic_read_cannot_create_delivery_proof(
     ok, payload = await tool.execute(candidate_id=candidate.candidate_id)
 
     assert ok is False
-    assert "MemoryContinuityReviewRequired" in str(payload)
+    assert "LegacyMemoryCandidateReadOnly" in str(payload)
 
 
 @pytest.mark.parametrize("target_path", ("SOUL.md", "USER.md"))

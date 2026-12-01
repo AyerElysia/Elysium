@@ -8,72 +8,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from plugins.life_engine.opportunity.execution_context import (
-    bind_capability_execution,
-    current_capability_execution,
-)
-from plugins.life_engine.opportunity.legacy_gate import require_optional_capability
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.service.core import LifeEngineService
-from plugins.life_engine.storage.opportunity_contracts import ProviderStatus
-
-
-def _service(*, managed: bool = True, enabled: bool = True):
-    state = SimpleNamespace(installed=enabled, enabled=enabled)
-    binding = SimpleNamespace(
-        status=ProviderStatus.ENABLED if enabled else ProviderStatus.PAUSED
-    )
-    return SimpleNamespace(
-        opportunity_managed=managed,
-        _opportunity_runtime=SimpleNamespace(
-            stores=SimpleNamespace(
-                authority=SimpleNamespace(
-                    get_provider=AsyncMock(return_value=binding),
-                    get_opportunity=AsyncMock(return_value=None),
-                ),
-                delivery=SimpleNamespace(
-                    latest_publication=AsyncMock(return_value=None)
-                ),
-            ),
-            registry=SimpleNamespace(state=AsyncMock(return_value=state)),
-        ),
-    )
-
-
-async def test_managed_legacy_tool_requires_trusted_admission() -> None:
-    capability = "life.memory_review"
-    service = _service()
-    with pytest.raises(PermissionError, match="RequiresCapabilityCall"):
-        await require_optional_capability(service, capability)
-    with bind_capability_execution(capability):
-        await require_optional_capability(service, capability)
-    assert current_capability_execution() == ""
-
-
-async def test_pause_and_missing_runtime_fail_closed_even_with_admission() -> None:
-    service = _service(enabled=False)
-    with bind_capability_execution("life.memory_review"):
-        with pytest.raises(PermissionError, match="NotEnabled"):
-            await require_optional_capability(service, "life.memory_review")
-        service._opportunity_runtime = None
-        with pytest.raises(RuntimeError, match="NotReady"):
-            await require_optional_capability(service, "life.memory_review")
-
-
-async def test_wrong_capability_and_cancelled_context_do_not_leak() -> None:
-    service = _service()
-    with pytest.raises(asyncio.CancelledError):
-        with bind_capability_execution("life.file_care"):
-            with pytest.raises(PermissionError):
-                await require_optional_capability(service, "life.memory_review")
-            raise asyncio.CancelledError
-    assert current_capability_execution() == ""
-
-
-async def test_unmigrated_legacy_mode_does_not_need_registry() -> None:
-    service = _service(managed=False)
-    service._opportunity_runtime = None
-    await require_optional_capability(service, "life.memory_review")
 
 
 def test_durable_cutover_cannot_be_undone_by_old_config_default() -> None:

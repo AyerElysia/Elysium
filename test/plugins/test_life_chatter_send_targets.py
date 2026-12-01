@@ -150,9 +150,9 @@ async def test_life_send_text_missing_thought_returns_structured_failure(monkeyp
     assert sent_contents == []
 
 
-@pytest.mark.parametrize("kind", ["chat", "minecraft", "livestream"])
+@pytest.mark.parametrize("kind", ["chat", "independent_test_scene", "livestream"])
 def test_visible_expression_manifests_share_atomic_persona_schema(
-    kind: str, registered_minecraft_extension,
+    kind: str, registered_test_scene_extension,
 ) -> None:
     from plugins.life_engine.service.tool_manifests import get_tool_manifest
 

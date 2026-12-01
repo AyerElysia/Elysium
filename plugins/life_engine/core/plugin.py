@@ -7,11 +7,8 @@ from src.kernel.logger import get_logger
 
 from ..agents.mission_tool import MISSION_TOOLS
 from ..learning.tools import LEARNING_TOOLS
-from ..memory.boundary_tools import MEMORY_BOUNDARY_TOOLS
-from ..memory.continuity_tools import CONTINUITY_REVIEW_TOOLS
 from ..memory.tools import MEMORY_TOOLS
 from ..proactive.tools import PROACTIVE_TOOLS
-from ..opportunity.tools import OPPORTUNITY_TOOLS
 from ..service import LifeEngineService
 from ..service.audit import (
     get_life_log_file,
@@ -25,7 +22,6 @@ from ..tools import ALL_TOOLS
 from ..tools.event_grep_tools import EVENT_GREP_TOOLS
 from ..tools.grep_tools import GREP_TOOLS
 from ..tools.skill_tools import SKILL_TOOLS
-from ..tools.todo_tools import TODO_TOOLS
 from ..tools.web_tools import WEB_TOOLS
 from .compat_tools import LifeInnerQueryTool, LifeReportStateAction
 from .config import LifeEngineConfig
@@ -44,7 +40,6 @@ class LifeEnginePlugin(BasePlugin):
     - 统一事件流：所有交互都是事件，按时间顺序展示
     - 文件系统操作：提供限定在 workspace 内的文件操作工具
     - Grep 搜索：在私人文件系统中搜索内容
-    - TODO 系统：为数字生命设计的生活愿望系统
     - 生命记忆系统：可追溯经历、见证、检索与主体决定的长期记忆治理
     - 子代理系统：启动独立代理处理复杂任务
     - 可配置可见事件数：通过 context_history_max_events 控制
@@ -94,17 +89,13 @@ class LifeEnginePlugin(BasePlugin):
             LifeReportStateAction,
             LifeInnerQueryTool,
             *ALL_TOOLS,
-            *TODO_TOOLS,
             *MEMORY_TOOLS,
-            *MEMORY_BOUNDARY_TOOLS,
-            *CONTINUITY_REVIEW_TOOLS,
             *GREP_TOOLS,
             *WEB_TOOLS,
             *SKILL_TOOLS,
             *EVENT_GREP_TOOLS,
             *LEARNING_TOOLS,
             *PROACTIVE_TOOLS,
-            *OPPORTUNITY_TOOLS,
             LifeEngineAppointmentTool,
             LifeEngineCarePoolTool,
             LifePlanPoolTool,
@@ -121,15 +112,12 @@ class LifeEnginePlugin(BasePlugin):
                 LifeChatter,
                 LifePassAndWaitAction,
                 LifeRecognizeVoiceTool,
-                LifeSaveMediaTool,
                 LifeSendFileAction,
                 LifeSendImageAction,
                 LifeSendTextAction,
                 LifeSendToAction,
                 LifeSendVoiceAction,
             )
-            from .context_stewardship import LifeReadContextGroupTool
-
             components.extend(
                 [
                     LifeChatter,
@@ -139,9 +127,7 @@ class LifeEnginePlugin(BasePlugin):
                     LifeSendImageAction,
                     LifeSendVoiceAction,
                     LifePassAndWaitAction,
-                    LifeReadContextGroupTool,
                     LifeRecognizeVoiceTool,
-                    LifeSaveMediaTool,
                 ]
             )
 

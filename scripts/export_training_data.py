@@ -52,6 +52,8 @@ AGENT_REQUEST_NAMES = {
 }
 # 工具输出往往是大段文件/命令回显，超长就截断，避免污染训练集。
 VERBOSE_TOOL_NAMES = {
+    "read",
+    "tool-read",
     "nucleus_read_file",
     "tool-nucleus_read_file",
     "bash",

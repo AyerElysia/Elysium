@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -125,6 +127,76 @@ def test_p312_memory_has_no_write_route(tmp_path: Path) -> None:
     )
     assert response.status_code == 403
     store.close()
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_p312_retired_todos_are_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int
+) -> None:
+    from src.app.api.v1 import p312_runtime
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    archive = workspace / "todos.json"
+    monkeypatch.setattr(
+        p312_runtime,
+        "_life_service",
+        lambda: SimpleNamespace(_workspace_dir=lambda: workspace),
+    )
+    timestamp = "2026-08-13T00:00:00+00:00"
+    completed = {"at": timestamp, "kind": "complete", "note": "Done"}
+    task: dict[str, Any] = {
+        "id": "todo_example",
+        "visibility": "shared",
+        "created_at": timestamp,
+        "updated_at": timestamp,
+    }
+    if version == 3:
+        task.update(content="Example", status="completed", due_at=timestamp, history=[completed])
+    else:
+        task.update(
+            title="Example", status="done", deadline=timestamp, completion_log=[completed],
+        )
+    rows = [task]
+    payload = json.dumps(rows if version == 1 else {"version": version, "tasks": rows})
+    archive.write_text(payload, encoding="utf-8")
+
+    client, store = _app(
+        tmp_path, providers=P312Providers(commitments=p312_runtime.RuntimeCommitmentsProvider())
+    )
+    token = _token(client, store, admin=True, scopes=("auth:session", "commitments:read"))
+    headers = {"Authorization": f"Bearer {token}"}
+    url = "/admin/commitments/todos"
+
+    listed = client.get(url, headers=headers)
+    detail = client.get(f"{url}/todo_ex", headers=headers)
+    events = client.get(f"{url}/todo_example/events", headers=headers)
+    assert listed.status_code == detail.status_code == events.status_code == 200
+    item = detail.json()["result"]
+    assert listed.json()["items"] == [item]
+    assert item == {
+        "id": "todo_example",
+        "content": "Example",
+        "status": "completed",
+        "visibility": "shared",
+        "source": "life_engine",
+        "created_at": timestamp,
+        "updated_at": timestamp,
+        "due_at": datetime.fromisoformat(timestamp).astimezone().isoformat(),
+        "history": [completed],
+    }
+    assert events.json()["items"] == item["history"]
+    assert archive.read_text(encoding="utf-8") == payload
+    assert set(workspace.iterdir()) == {archive}
+    store.close()
+
+
+def test_p312_absent_todo_archive_stays_absent(tmp_path: Path) -> None:
+    from src.app.api.v1 import p312_runtime
+
+    archive = tmp_path / "absent" / "todos.json"
+    assert p312_runtime._read_todo_archive(archive) == []
+    assert not archive.parent.exists()
 
 
 def test_p312_empty_provider_is_explicitly_unavailable(tmp_path: Path) -> None:

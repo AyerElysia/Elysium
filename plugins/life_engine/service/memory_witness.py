@@ -2480,7 +2480,6 @@ class MemoryWitnessCoordinator:
             claim_health["reason"] = "SelectedRuntimeClaimUnavailable"
         elif self._author_claim_mode == "selected_runtime_claim_failed":
             claim_health["reason"] = "SelectedRuntimeClaimValidationFailed"
-        continuity_delivery = self._continuity_delivery_health()
         return {
             "status": "degraded" if degraded else "healthy",
             "component": "memory_witness_pipeline",
@@ -2518,7 +2517,6 @@ class MemoryWitnessCoordinator:
             },
             "outbox": outbox,
             "projection": projection,
-            "continuity_delivery_verifier": continuity_delivery,
             "legacy_writer": {
                 "retired": True,
                 "writes_enabled": False,
@@ -2687,32 +2685,6 @@ class MemoryWitnessCoordinator:
                 ),
             }
         return projected
-
-    @staticmethod
-    def _continuity_delivery_health() -> dict[str, Any]:
-        """Read the existing content-free continuity verifier diagnostics."""
-
-        try:
-            from ..memory.continuity_delivery import (
-                get_memory_continuity_delivery_coordinator,
-            )
-
-            snapshot = get_memory_continuity_delivery_coordinator().snapshot()
-            return {
-                "status": "healthy",
-                "pending_pages": int(snapshot.pending_pages),
-                "committed_pages": int(snapshot.committed_pages),
-                "candidate_coverages": int(snapshot.candidate_coverages),
-                "limits": {
-                    "max_pending": int(snapshot.max_pending),
-                    "max_committed_pages": int(snapshot.max_committed_pages),
-                },
-            }
-        except Exception as exc:  # noqa: BLE001 - optional health aggregation
-            return {
-                "status": "unavailable",
-                "error_type": type(exc).__name__,
-            }
 
     async def _raw_ingest_health(self) -> dict[str, Any]:
         try:

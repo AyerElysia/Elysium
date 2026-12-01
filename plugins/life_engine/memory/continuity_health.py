@@ -22,10 +22,6 @@ from ..storage.subject_contracts import (
     subject_revision_from_contents,
 )
 from .boundary import MemoryBoundaryRepository, memory_boundary_uri
-from .continuity_delivery import (
-    ContinuityCandidateDeliveryCoordinator,
-    get_memory_continuity_delivery_coordinator,
-)
 from .continuity_index import (
     CONTINUITY_MEMORY_REVIEW_PRESSURE_BYTES,
     CONTINUITY_MEMORY_SOFT_TARGET_BYTES,
@@ -142,34 +138,17 @@ async def _verify_subject_source_reference(
     return True
 
 
-def _delivery_snapshot(
-    coordinator: ContinuityCandidateDeliveryCoordinator,
-) -> dict[str, int]:
-    snapshot = coordinator.snapshot()
-    return {
-        "pending_pages": snapshot.pending_pages,
-        "committed_pages": snapshot.committed_pages,
-        "candidate_coverages": snapshot.candidate_coverages,
-        "max_pending": snapshot.max_pending,
-        "max_committed_pages": snapshot.max_committed_pages,
-    }
-
-
 async def collect_continuity_memory_health(
     *,
     subject_store: SubjectDocumentStorePort,
     living_store: LivingMemoryStore,
     max_boundary_checks: int = CONTINUITY_HEALTH_MAX_BOUNDARY_CHECKS,
     max_source_checks: int = CONTINUITY_HEALTH_MAX_SOURCE_CHECKS,
-    delivery_coordinator: ContinuityCandidateDeliveryCoordinator | None = None,
 ) -> dict[str, Any]:
     """Return exact, content-free health for current ``MEMORY.md`` and links."""
 
     bounded_checks = max(1, min(4096, int(max_boundary_checks)))
     bounded_source_checks = max(1, min(16384, int(max_source_checks)))
-    coordinator = (
-        delivery_coordinator or get_memory_continuity_delivery_coordinator()
-    )
     base: dict[str, Any] = {
         "component": "memory_continuity",
         "owner": "active_consciousness_subject_authority",
@@ -177,7 +156,6 @@ async def collect_continuity_memory_health(
         "automatic_deletion": False,
         "boundary_check_limit": bounded_checks,
         "source_check_limit": bounded_source_checks,
-        "delivery": _delivery_snapshot(coordinator),
     }
     try:
         snapshot = await subject_store.read_subject_authority()

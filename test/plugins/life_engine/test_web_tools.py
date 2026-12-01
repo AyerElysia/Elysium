@@ -16,7 +16,6 @@ from plugins.life_engine.tools.web_tools import (
     WEB_TOOLS,
     LifeEngineBrowserFetchTool,
     LifeEngineWebSearchTool,
-    NucleusWebTool,
 )
 
 _FIXTURE_TOKEN = "fixture-deepseek-authorization"
@@ -351,15 +350,3 @@ def test_registered_web_tools_preserve_names_and_llm_schemas() -> None:
     search = LifeEngineWebSearchTool.to_schema()["function"]["parameters"]
     assert fetch["required"] == ["url"]
     assert search["required"] == ["query"]
-    assert NucleusWebTool not in WEB_TOOLS
-
-
-async def test_legacy_dispatcher_calls_deepseek_fetch(plugin, http_backend) -> None:
-    requests = http_backend(lambda _: httpx.Response(200, json={"content": "结果正文", "title": ""}))
-    ok, data = await NucleusWebTool(plugin=plugin).execute(action="fetch", url="https://example.com")
-
-    assert ok is True
-    assert data["action"] == "browser_fetch"
-    assert data["provider"] == "deepseek"
-    request, = requests
-    assert str(request.url) == f"{_API}/fetch"

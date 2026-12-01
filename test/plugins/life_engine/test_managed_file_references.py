@@ -14,6 +14,7 @@ import pytest
 from plugins.life_engine.memory.search import SearchResult
 from plugins.life_engine.tools.file_tools import LifeEngineReadFileTool
 from test.plugins.life_engine.test_managed_file_lifecycle_tools import (
+    _bound_write_tool,
     _patch_tool,
     _read,
     _write,
@@ -37,7 +38,7 @@ async def test_output_file_ref_alone_executes_and_keeps_path_version_compatibili
             plugin, "notes/original.txt", version_id=first["version_id"]
         )
         ok, exact = await LifeEngineReadFileTool(plugin=plugin).execute(
-            file_ref=path_read["file_ref"],
+            file_path=path_read["file_ref"],
         )
         assert ok, exact
         for key in (
@@ -85,7 +86,7 @@ async def test_file_ref_survives_update_rename_delete_reuse_and_reopen(
             reopened, data_root=data_root, monkeypatch=monkeypatch
         )
         ok, result = await LifeEngineReadFileTool(plugin=plugin).execute(
-            file_ref=original["file_ref"]
+            file_path=original["file_ref"]
         )
         assert ok, result
         assert result["content"] == "1\toriginal\n2\tbytes"
@@ -192,11 +193,70 @@ async def test_file_ref_document_mismatch_is_rejected_before_blob(
         blob.assert_not_awaited()
 
 
-def test_read_schema_exposes_optional_exact_reference() -> None:
-    parameters = LifeEngineReadFileTool.to_schema()["function"]["parameters"]
-    assert parameters["properties"]["file_ref"]["type"] == "string"
-    assert "path" not in parameters.get("required", [])
-    assert "file_ref" not in parameters.get("required", [])
+def test_read_schema_exposes_one_required_path_or_reference() -> None:
+    function = LifeEngineReadFileTool.to_schema()["function"]
+    assert function["name"] == "read"
+    parameters = function["parameters"]
+    assert parameters["required"] == ["file_path"]
+    assert "subject-file:" in parameters["properties"]["file_path"]["description"]
+    assert {"path", "version_id", "document_id", "file_ref"}.isdisjoint(
+        parameters["properties"]
+    )
+
+
+async def test_new_read_history_cursor_keeps_document_and_view_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _local_store(tmp_path) as (_, store, _):
+        plugin, _, _ = _memory_plugin(
+            store, data_root=tmp_path / "data", monkeypatch=monkeypatch
+        )
+        current = await _write(plugin, "journal.txt", "first\n", "history:first")
+        versions = {current["version_id"]}
+        for index in range(4):
+            pin = await _read(plugin, "journal.txt")
+            current = await _write(
+                plugin, "journal.txt", f"revision {index}\n",
+                f"history:{index}", pin["expected_version"],
+            )
+            versions.add(current["version_id"])
+
+        tool = LifeEngineReadFileTool(plugin=plugin)
+        selector = f"subject-file:{current['document_id']}"
+        ok, result = await tool.execute(
+            file_path=selector, view="history", history_limit=2,
+        )
+        assert ok, result
+        provided = result["continuation"]
+        assert provided.startswith("mfh1.")
+        seen = [item["version_id"] for item in result["items"]]
+
+        invalid, mismatch = await tool.execute(
+            file_path=selector, view="operations", history_limit=2,
+            continuation=provided,
+        )
+        assert not invalid and "binding mismatch" in str(mismatch)
+        for _ in range(5):
+            ok, result = await tool.execute(
+                file_path=selector, view="history", history_limit=2,
+                continuation=provided,
+            )
+            assert ok, result
+            seen.extend(item["version_id"] for item in result["items"])
+            provided = result["continuation"]
+            if not provided:
+                break
+        assert not provided
+        assert len(seen) == len(set(seen)) == 5
+        assert set(seen) == versions
+
+        ok, receipt = await tool.execute(
+            file_path=selector, view="operation",
+            occurrence_id=current["occurrence_id"],
+        )
+        assert ok, receipt
+        assert receipt["items"][0]["result"]["version_id"] == current["version_id"]
 
 
 async def test_actor_search_hint_and_emitted_ref_execute_real_read_tool(
@@ -230,12 +290,11 @@ async def test_actor_search_hint_and_emitted_ref_execute_real_read_tool(
             ),
         )
         output = await service.search_actor_memory("hint", enable_association=False)
-        assert "path、version_id 精确读取（正文不传 document_id）" in output
-        assert "或仅传完整 file_ref" in output
+        assert "read 的 file_path" in output
         match = re.search(r"file_ref=(subject-file:[^\s]+)", output)
         assert match is not None
         tool = LifeEngineReadFileTool(plugin=plugin)
-        ok, by_ref = await tool.execute(file_ref=match.group(1))
+        ok, by_ref = await tool.execute(file_path=match.group(1))
         assert ok, by_ref
         ok, by_path = await tool.execute(
             path="hint.txt", version_id=first["version_id"]
@@ -450,7 +509,7 @@ async def test_reference_continuation_is_version_bound_and_budgeted_after_reuse(
             if not cursor:
                 break
             ok, page = await tool.execute(
-                file_ref=reference, limit=0, max_bytes=4096, continuation=cursor
+                file_path=reference, limit=0, max_bytes=4096, continuation=cursor
             )
             assert ok, page
             assert page["file_ref"] == reference
@@ -462,3 +521,36 @@ async def test_reference_continuation_is_version_bound_and_budgeted_after_reuse(
         assert "".join(pieces) == "\n".join(
             f"{n}\t{line}" for n, line in enumerate(content.splitlines(), 1)
         )
+
+
+async def test_dsh_write_replays_a_recorded_pre_rename_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugins.life_engine.tools.managed_files import ManagedFileSession
+
+    async with _local_store(tmp_path) as (_, store, _):
+        plugin, _, _ = _memory_plugin(
+            store, data_root=tmp_path / "data", monkeypatch=monkeypatch
+        )
+        text = "persisted contents\n"
+        first = await _write(plugin, "resume.txt", text, "transition:old-write")
+        stored = await store.get_document_operation(first["occurrence_id"])
+        assert stored is not None
+        assert stored.change_context["file_tool_request_sha256"] == (
+            ManagedFileSession.request_digest({
+                "tool": "nucleus_write_file",
+                "path": "resume.txt",
+                "content": text,
+                "encoding": "utf-8",
+                "reason": "",
+                "expected_version": "",
+                "old_text": None,
+                "replace_all": False,
+            })
+        )
+        tool = _bound_write_tool(plugin, source_id="transition:old-write")
+        ok, replay = await tool.execute(file_path="resume.txt", content=text)
+        assert ok, replay
+        assert replay["idempotent_replay"]
+        assert replay["occurrence_id"] == first["occurrence_id"]
+        assert replay["version_id"] == first["version_id"]

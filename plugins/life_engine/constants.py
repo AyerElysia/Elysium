@@ -23,16 +23,6 @@ MEMORY_DECAY_CHECK_INTERVAL_HOURS: int = 24
 
 
 # ============================================================================
-# TODO 优先级常量
-# ============================================================================
-
-# TODO 截止时间优先级
-TODO_NO_DEADLINE_PRIORITY: int = 9999
-TODO_OVERDUE_BASE_PRIORITY: int = -1000
-TODO_URGENT_DAYS_THRESHOLD: int = 3
-
-
-# ============================================================================
 # 梦境系统常量
 # ============================================================================
 
@@ -112,7 +102,6 @@ MEMORY_MAX_DURABLE_ITEMS: int = 80
 MEMORY_MAX_FADING_ITEMS: int = 8
 MEMORY_CHATTER_MAX_DURABLE_ITEMS: int = 32
 MEMORY_CHATTER_MAX_ACTIVE_ITEMS: int = 10
-MEMORY_MAINTENANCE_INTERVAL_HOURS: int = 24
 
 # 主动唤醒理由验证
 PROACTIVE_WAKE_MIN_REASON_CHARS: int = 28

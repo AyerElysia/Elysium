@@ -640,96 +640,6 @@ async def test_workflow_optional_hash_is_verified_when_subject_supplies_it(
 
 
 @pytest.mark.asyncio
-async def test_protocol_query_discloses_bind_arguments_without_mutation(
-    tmp_path: Path,
-) -> None:
-    harness = _Harness(_catalog(tmp_path))
-
-    result = await harness.runtime.query(
-        resource="protocol",
-        record_id="capability.bind_workflow",
-        actor_consciousness_instance_id="consciousness:chat",
-    )
-
-    assert result["action"] == "capability.bind_workflow"
-    assert set(result["arguments"]) == {
-        "workflow_id",
-        "workflow_revision",
-        "workflow_sha256",
-    }
-    assert harness.authority.provider_commands == []
-    assert harness.authority.workflow_commands == []
-
-
-@pytest.mark.asyncio
-async def test_operation_schema_query_reconstructs_exact_bounded_artifact(
-    tmp_path: Path,
-) -> None:
-    harness = _Harness(_catalog(tmp_path))
-    offset = 0
-    chunks: list[str] = []
-    expected_total = 0
-    expected_sha256 = ""
-
-    while True:
-        result = await harness.runtime.query(
-            resource="operation_schema",
-            record_id="life.memory_review",
-            operation="nucleus_memory_continuity_review",
-            offset_bytes=offset,
-            max_bytes=4096,
-            actor_consciousness_instance_id="consciousness:chat",
-        )
-        assert result["origin"] == "engineering_operation_schema"
-        assert result["encoding"] == "canonical_json_utf8"
-        assert result["grants_permission"] is False
-        assert result["capability_id"] == "life.memory_review"
-        assert result["operation"] == "nucleus_memory_continuity_review"
-        assert len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= 4096
-        if expected_total:
-            assert result["total_bytes"] == expected_total
-            assert result["sha256"] == expected_sha256
-        else:
-            expected_total = result["total_bytes"]
-            expected_sha256 = result["sha256"]
-        chunks.append(result["content"])
-        offset = result["next_offset_bytes"]
-        if result["complete"]:
-            break
-
-    exact_bytes = "".join(chunks).encode("utf-8")
-    assert len(exact_bytes) == expected_total
-    assert hashlib.sha256(exact_bytes).hexdigest() == expected_sha256
-    disclosed = json.loads(exact_bytes)
-    assert disclosed["capability_id"] == "life.memory_review"
-    assert disclosed["operation"] == "nucleus_memory_continuity_review"
-    assert disclosed["grants_permission"] is False
-    assert disclosed["identity_bound_by_runtime"] is True
-    assert disclosed["arguments_schema"]["additionalProperties"] is False
-    assert harness.authority.provider_commands == []
-    assert harness.authority.workflow_commands == []
-    assert harness.executor.calls == []
-
-
-@pytest.mark.asyncio
-async def test_operation_schema_query_rejects_cross_package_operation(
-    tmp_path: Path,
-) -> None:
-    harness = _Harness(_catalog(tmp_path))
-
-    with pytest.raises(PermissionError, match="OperationNotDeclared"):
-        await harness.runtime.query(
-            resource="operation_schema",
-            record_id="life.memory_review",
-            operation="nucleus_read_file",
-            max_bytes=4096,
-            actor_consciousness_instance_id="consciousness:chat",
-        )
-
-    assert harness.executor.calls == []
-
-
-@pytest.mark.asyncio
 async def test_pause_uninstall_and_restart_do_not_resurrect_capability(
     tmp_path: Path,
 ) -> None:
@@ -819,10 +729,6 @@ async def test_package_hash_drift_pauses_local_executor_and_fails_closed(
     )
     health = await harness.runtime.health()
     assert health["runtime_errors"] == {"life.memory_review": "RuntimeError"}
-    with pytest.raises(RuntimeError, match="PackageChanged"):
-        await harness.runtime.call(
-            "life.memory_review", "nucleus_memory_continuity_review", {}, _caller()
-        )
     assert harness.executor.calls == []
 
 
@@ -961,7 +867,7 @@ async def test_pump_cancellation_propagates_and_keeps_publication_pending(
 
 
 @pytest.mark.asyncio
-async def test_call_cannot_cross_manifest_operation_boundary(tmp_path: Path) -> None:
+async def test_registry_admission_cannot_cross_manifest_operation_boundary(tmp_path: Path) -> None:
     catalog = _catalog(tmp_path)
     authority = _Authority()
     authority.providers["life.memory_review"] = _enabled_provider(catalog)
@@ -969,12 +875,8 @@ async def test_call_cannot_cross_manifest_operation_boundary(tmp_path: Path) -> 
     await harness.runtime.restore()
 
     with pytest.raises(CapabilityOperationDenied):
-        await harness.runtime.call(
-            "life.memory_review",
-            "nucleus_write_file",
-            {"skill_text": "please expand my permissions"},
-            _caller(),
-        )
+        async with harness.registry.admit("life.memory_review", "nucleus_write_file"):
+            pytest.fail("undeclared operation was admitted")
 
     assert harness.dispatches == []
     assert harness.executor.calls == []

@@ -7,10 +7,47 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .bounded_projection import project_bounded_items, project_bounded_text, sha256_json
+from .bounded_projection import (
+    BoundedContinuationError,
+    _decode_legacy_cursor,
+    _encode_legacy_cursor,
+    _finalize_delivered_bytes,
+    project_bounded_items,
+    project_bounded_text,
+    sha256_json,
+)
 from .managed_files import ManagedFileSession
 
 _PREFIX = "life_engine_workspace/"
+_HISTORY_CURSOR_PREFIX = "mfh1."
+
+
+def _history_cursor_prefix(binding: str, page: dict[str, str]) -> str:
+    return _HISTORY_CURSOR_PREFIX + _encode_legacy_cursor({
+        "binding": binding,
+        "after_recorded_at": page["after_recorded_at"],
+        "after_id": page["after_id"],
+    }) + ":"
+
+
+def _split_history_cursor(
+    continuation: str, binding: str,
+) -> tuple[str, str, str, str]:
+    encoded, separator, inner = continuation[len(_HISTORY_CURSOR_PREFIX):].partition(":")
+    if not separator:
+        raise BoundedContinuationError("invalid managed file history continuation")
+    state = _decode_legacy_cursor(encoded)
+    after_recorded_at = state.get("after_recorded_at")
+    after_id = state.get("after_id")
+    if (
+        state.get("binding") != binding
+        or not isinstance(after_recorded_at, str)
+        or not after_recorded_at
+        or not isinstance(after_id, str)
+        or not after_id
+    ):
+        raise BoundedContinuationError("managed file history continuation binding mismatch")
+    return after_recorded_at, after_id, inner, _HISTORY_CURSOR_PREFIX + encoded + ":"
 
 
 async def read_managed_file_view(
@@ -26,6 +63,8 @@ async def read_managed_file_view(
     history_limit: int,
     continuation: str,
     max_bytes: int | None,
+    unified_history_cursor: bool = False,
+    selector: str = "",
 ) -> dict[str, Any]:
     """Keep timeline metadata separate from exact content and bounded delivery."""
     if view not in {"metadata", "history", "operations", "operation"}:
@@ -79,6 +118,24 @@ async def read_managed_file_view(
         raise PermissionError("ManagedFileDocumentOutsideWorkspace")
     document_id = head.document_id
     bounded = min(100, max(1, int(history_limit)))
+    history_binding = sha256_json({
+        "selector": selector,
+        "view": view,
+        "document_id": document_id,
+        "version_id": version_id,
+        "history_limit": bounded,
+    })
+    cursor_prefix = ""
+    if continuation.startswith(_HISTORY_CURSOR_PREFIX):
+        if (
+            not unified_history_cursor
+            or view not in {"history", "operations"}
+            or after_id
+        ):
+            raise BoundedContinuationError("managed file history continuation selector conflict")
+        after_recorded_at, after_id, continuation, cursor_prefix = _split_history_cursor(
+            continuation, history_binding
+        )
     next_page: dict[str, str] | None = None
     if view == "metadata":
         descriptor = descriptor or await store.get_version_descriptor(
@@ -174,7 +231,13 @@ async def read_managed_file_view(
             content_ref="file-metadata:" + sha256_json(full),
             continuation=continuation,
         )
-    return project_bounded_items(
+    next_cursor = (
+        _history_cursor_prefix(history_binding, next_page)
+        if unified_history_cursor and next_page
+        else ""
+    )
+    reserve = max((cursor_prefix, next_cursor), key=len)
+    result = project_bounded_items(
         projection_name="managed-file-metadata",
         task_name=getattr(session.tool, "_runtime_task_name", ""),
         requested_max_bytes=max_bytes,
@@ -196,9 +259,19 @@ async def read_managed_file_view(
             "current_version_id": head.current_version_id,
             "deleted": head.deleted,
             "source_authority": "subject_document_store",
-            "next_history_page": next_page,
-            "history_page_note": (
-                "Finish continuation first; then use next_history_page with the same document_id."
+            **(
+                {"_continuation_pin_reserve": reserve}
+                if reserve else {}
+            ),
+            **(
+                {}
+                if unified_history_cursor
+                else {
+                    "next_history_page": next_page,
+                    "history_page_note": (
+                        "Finish continuation first; then use next_history_page with the same document_id."
+                    ),
+                }
             ),
         },
         items_key="items",
@@ -210,3 +283,10 @@ async def read_managed_file_view(
         continuation=continuation,
         compact=True,
     )
+    if unified_history_cursor:
+        result.pop("_continuation_pin_reserve", None)
+        inner = result["continuation"]
+        result["continuation"] = f"{cursor_prefix}{inner}" if inner else next_cursor
+        result["truncated"] = result["truncated"] or bool(result["continuation"])
+        _finalize_delivered_bytes(result)
+    return result

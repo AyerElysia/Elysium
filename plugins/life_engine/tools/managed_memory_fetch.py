@@ -24,7 +24,7 @@ MAX_FETCH_PATH_BYTES = 1024
 MAX_FETCH_DOCUMENT_BYTES = DEFAULT_MAX_DOCUMENT_BYTES
 MAX_FETCH_READ_BYTES = 16 * 1024 * 1024
 _PREFIX = "life_engine_workspace/"
-_RETRY = "Reduce file_paths, or use read_file with the returned exact version_id."
+_RETRY = "Reduce file_paths, or call read with the returned read arguments."
 
 
 def _wire_bytes(value: Any) -> int:
@@ -102,7 +102,7 @@ def _descriptor_reference(path: str, descriptor: dict[str, Any]) -> dict[str, An
         "file_ref": f"subject-file:{document_id}@{version_id}",
         "source_authority": "subject_document_store",
         "archived": True,
-        "read_file": {"path": path, "version_id": version_id},
+        "read": {"file_path": f"subject-file:{document_id}@{version_id}", "limit": 0},
     }
 
 
@@ -129,7 +129,7 @@ def _snapshot_reference(snapshot: FileSnapshot) -> dict[str, Any]:
         "byte_length": len(snapshot.content),
         "source_authority": "unregistered_filesystem",
         "archived": False,
-        "read_file": {"path": snapshot.path},
+        "read": {"file_path": snapshot.path, "limit": 0},
         "read_warning": "Unarchived bytes: later reads may change; compare legacy_sha256.",
     }
 
@@ -166,7 +166,7 @@ def _batch_overflow(
     result["max_result_bytes"] = cap
     result["read_references"] = []
     for item in files:
-        if "read_file" not in item:
+        if "read" not in item:
             continue
         reference = {
             key: item[key]
@@ -176,7 +176,7 @@ def _batch_overflow(
                 "content_hash",
                 "legacy_sha256",
                 "archived",
-                "read_file",
+                "read",
             )
             if key in item
         }
@@ -295,7 +295,7 @@ async def fetch_managed_memories(
     Callers supply their resolved service explicitly. Missing selected storage,
     released bindings, malformed UTF-8 and failed reads never fall back to disk.
     Complete documents are delivered only if they fit both transport budgets;
-    otherwise immutable references enable the existing read_file paging tool.
+    otherwise immutable references can be paged with read.
     Ordinary unregistered files are never auto-imported or given invented IDs.
     """
     try:

@@ -1327,7 +1327,6 @@ class _SelectedMedia:
 
     message: Message
     kind: str
-    data: Any
     data_for_native: str
     mime_type: str
 
@@ -1416,7 +1415,6 @@ class _MessageMediaTool(BaseTool):
         return _SelectedMedia(
             message=message,
             kind=kind,
-            data=data,
             data_for_native=data_for_native,
             mime_type=mime_type,
         )
@@ -1501,11 +1499,6 @@ class _MessageMediaTool(BaseTool):
             return "image/png"
         return "image/png"
 
-    @staticmethod
-    def _normalize_choice(value: str, allowed: set[str], default: str) -> str:
-        normalized = str(value or default).strip().lower()
-        return normalized if normalized in allowed else default
-
 
 class LifeRecognizeVoiceTool(_MessageMediaTool):
     """按需识别当前会话中的语音。"""
@@ -1544,279 +1537,6 @@ class LifeRecognizeVoiceTool(_MessageMediaTool):
         if not summary:
             return False, "语音识别失败；请检查 voice 模型配置、协议兼容性和音频格式"
         return True, summary
-
-
-class LifeSaveMediaTool(_MessageMediaTool):
-    """把收到的媒体或普通附件存到 workspace。"""
-
-    tool_name = "nucleus_save_media"
-    tool_description = (
-        "把用户发来的图片、语音、视频或普通文件保存到 workspace，持久化到磁盘。\n\n"
-        "**save_path 说明：**\n"
-        "- 留空 → 自动存到 workspace/received/，普通文件保留安全化后的原文件名\n"
-        "- 相对路径（如 'vibes/ref.png'）→ workspace/<路径>\n"
-        "- 必须在 workspace 内\n\n"
-        "**返回：** 保存路径、文件大小、SHA-256、附件类型；文件正文不会进入工具结果"
-    )
-    chatter_allow: list[str] = ["life_chatter"]
-    _SAVEABLE_MEDIA_TYPES = {"auto", "image", "video", "audio", "file"}
-    MAX_SAVABLE_BYTES = 200 * 1024 * 1024
-
-    def _select_saveable_media(
-        self,
-        target: str,
-        media_type: str,
-    ) -> _SelectedMedia | None:
-        expected_message_id = (
-            "" if target.lower() in {"", "latest", "recent"} else target
-        )
-        seen_messages: set[str] = set()
-        for message in self._iter_candidate_messages():
-            message_id = str(getattr(message, "message_id", "") or "")
-            if message_id and message_id in seen_messages:
-                continue
-            if message_id:
-                seen_messages.add(message_id)
-            if expected_message_id and message_id != expected_message_id:
-                continue
-            for media in reversed(self._get_message_media(message)):
-                original_type = str(media.get("type", "") or "").strip().lower()
-                if original_type == "file":
-                    kind = "file"
-                    data = self._extract_media_data(media, kind)
-                    raw = data if isinstance(data, dict) else {}
-                    source = ""
-                    if isinstance(data, str):
-                        source = data.strip()
-                    else:
-                        for key in (
-                            "base64",
-                            "data",
-                            "path",
-                            "file_path",
-                            "local_path",
-                            "file",
-                            "url",
-                            "storage_key",
-                        ):
-                            value = raw.get(key)
-                            if (
-                                not isinstance(value, str)
-                                or not value.strip()
-                                or value.strip() == "[removed]"
-                            ):
-                                continue
-                            if key == "storage_key":
-                                source = str(
-                                    Path.cwd()
-                                    / "data"
-                                    / "received_files"
-                                    / value.strip()
-                                )
-                            else:
-                                source = value.strip()
-                            break
-                    filename = str(
-                        raw.get("name")
-                        or raw.get("filename")
-                        or raw.get("file_name")
-                        or media.get("filename")
-                        or media.get("name")
-                        or "attachment.bin"
-                    )
-                    mime_type = str(
-                        raw.get("mime_type")
-                        or media.get("mime_type")
-                        or "application/octet-stream"
-                    )
-                    selected = _SelectedMedia(
-                        message=message,
-                        kind=kind,
-                        data={**raw, "filename": filename},
-                        data_for_native=source,
-                        mime_type=mime_type,
-                    )
-                else:
-                    selected = self._normalize_media_item(message, media)
-                if selected is None:
-                    continue
-                if media_type != "auto" and selected.kind != media_type:
-                    continue
-                return selected
-        return None
-
-    @staticmethod
-    def _managed_received_path(raw: str) -> Path | None:
-        if not raw or raw.startswith(("data:", "base64|", "base64://")):
-            return None
-        if raw.startswith(("http://", "https://")):
-            return None
-        try:
-            source = Path(raw).expanduser().resolve(strict=True)
-            managed_root = (Path.cwd() / "data" / "received_files").resolve()
-            source.relative_to(managed_root)
-        except (OSError, ValueError):
-            return None
-        return source if source.is_file() else None
-
-    @staticmethod
-    def _sha256_file(path: Path) -> str:
-        digest = hashlib.sha256()
-        with path.open("rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-
-    async def execute(
-        self,
-        target: Annotated[
-            str,
-            "要保存的媒体：latest 表示最近一条；也可以传具体 message_id",
-        ] = "latest",
-        media_type: Annotated[
-            str,
-            "附件类型过滤：auto/image/video/audio/file",
-        ] = "auto",
-        save_path: Annotated[
-            str,
-            "workspace 内的保存路径（相对路径），留空则自动命名存到 received/ 下",
-        ] = "",
-    ) -> tuple[bool, str | dict]:
-        import base64
-        import binascii
-        import mimetypes
-        import shutil
-        import tempfile
-        import time as _time
-
-        from ..tools._utils import _get_workspace
-
-        normalized_type = self._normalize_choice(
-            media_type,
-            self._SAVEABLE_MEDIA_TYPES,
-            "auto",
-        )
-        selected = self._select_saveable_media(target, normalized_type)
-        if selected is None:
-            return False, "当前会话没有找到可保存的媒体/附件，或指定 message_id 不存在"
-
-        raw = selected.data_for_native
-        if not raw:
-            return False, "找到了媒体记录，但原始数据不在当前运行态，无法保存"
-
-        source_path = self._managed_received_path(raw)
-        decoded_bytes: bytes | None = None
-        if source_path is None:
-            if raw.startswith(("http://", "https://")):
-                return (
-                    False,
-                    "这条媒体记录只有远程地址，当前没有已物化的附件原件可保存",
-                )
-            encoded = raw
-            if encoded.startswith("data:"):
-                _, separator, encoded = encoded.partition(",")
-                if not separator:
-                    return False, "附件 data URL 不合法"
-            if encoded.startswith("base64|"):
-                encoded = encoded.removeprefix("base64|")
-            elif encoded.startswith("base64://"):
-                encoded = encoded.removeprefix("base64://")
-            if len(encoded) > ((self.MAX_SAVABLE_BYTES + 2) // 3) * 4 + 4:
-                return False, "附件超过保存字节上限"
-            try:
-                decoded_bytes = base64.b64decode(encoded, validate=True)
-            except (ValueError, binascii.Error):
-                return False, "附件既不是受管本地文件，也不是合法 base64 数据"
-            if len(decoded_bytes) > self.MAX_SAVABLE_BYTES:
-                return False, "附件超过保存字节上限"
-        else:
-            source_size = await asyncio.to_thread(lambda: source_path.stat().st_size)
-            if source_size > self.MAX_SAVABLE_BYTES:
-                return False, "附件超过保存字节上限"
-
-        # 推断扩展名
-        mime = selected.mime_type or ""
-        ext = mimetypes.guess_extension(mime.split(";")[0].strip()) or ""
-        if ext in (".ksh", ".bat", ""):
-            ext = {"image": ".png", "video": ".mp4", "audio": ".mp3"}.get(
-                selected.kind, ".bin"
-            )
-        selected_data = selected.data if isinstance(selected.data, dict) else {}
-        original_name = Path(
-            str(selected_data.get("filename") or f"attachment{ext}")
-        ).name
-        original_name = original_name.strip().replace("\x00", "") or f"attachment{ext}"
-
-        workspace = _get_workspace(self.plugin).resolve()
-
-        # 解析保存路径
-        raw_path = str(save_path or "").strip()
-        if not raw_path:
-            ts = int(_time.time())
-            filename = (
-                f"{ts}_{original_name}" if selected.kind == "file" else f"{ts}{ext}"
-            )
-            dest = workspace / "received" / filename
-        else:
-            candidate = Path(raw_path)
-            dest = candidate if candidate.is_absolute() else workspace / candidate
-            try:
-                dest.resolve().relative_to(workspace.resolve())
-            except ValueError:
-                return False, f"保存路径超出 workspace 范围: {dest}"
-            if dest.is_dir():
-                filename = (
-                    f"{int(_time.time())}_{original_name}"
-                    if selected.kind == "file"
-                    else f"{int(_time.time())}{ext}"
-                )
-                dest = dest / filename
-
-        await asyncio.to_thread(dest.parent.mkdir, parents=True, exist_ok=True)
-
-        def _write_atomically() -> None:
-            descriptor = tempfile.NamedTemporaryFile(
-                mode="wb",
-                prefix=".save-media-",
-                suffix=".tmp",
-                dir=dest.parent,
-                delete=False,
-            )
-            temp_path = Path(descriptor.name)
-            try:
-                with descriptor:
-                    if source_path is not None:
-                        with source_path.open("rb") as source:
-                            shutil.copyfileobj(source, descriptor, 1024 * 1024)
-                    else:
-                        assert decoded_bytes is not None
-                        descriptor.write(decoded_bytes)
-                    descriptor.flush()
-                    os.fsync(descriptor.fileno())
-                os.replace(temp_path, dest)
-            finally:
-                temp_path.unlink(missing_ok=True)
-
-        await asyncio.to_thread(_write_atomically)
-
-        size = await asyncio.to_thread(lambda: dest.stat().st_size)
-        digest = await asyncio.to_thread(self._sha256_file, dest)
-        size_str = (
-            f"{size / 1024:.1f} KB"
-            if size < 1024 * 1024
-            else f"{size / 1024 / 1024:.1f} MB"
-        )
-        rel = str(dest.relative_to(workspace))
-
-        return True, {
-            "saved_to": str(dest),
-            "workspace_relative": rel,
-            "size": size_str,
-            "size_bytes": size,
-            "sha256": digest,
-            "kind": selected.kind,
-            "mime_type": mime or "unknown",
-        }
 
 
 # ── LifeChatter ───────────────────────────────────────────────
@@ -2405,10 +2125,13 @@ class LifeChatter(BaseChatter):
     ) -> list[LLMPayload]:
         """Normalize the derived rolling projection without rewriting authority."""
 
+        from ..tools.dsh_file_contract import project_file_tool_history
+
         derived = cls._without_retired_context_summaries(payloads)
         derived = cls._without_retired_think_history(derived)
         derived = cls._without_retired_proactive_history(derived)
         derived = cls._without_retired_reaction_guidance(derived)
+        derived = project_file_tool_history(derived)
         if strip_wake_envelopes:
             derived = cls._without_internal_wake_envelopes(derived)
         return derived
@@ -3670,15 +3393,14 @@ class LifeChatter(BaseChatter):
             "- `life_send_file`：发送本地文件给用户。\n"
             "- `action-life_pass_and_wait`：结束本轮，等待用户新消息。\n"
             "- `bash`：在隔离的临时工作目录运行前台 Bash 命令。持久文件请用专用文件工具。\n"
-            "- `nucleus_read_file`：读取 workspace 文件；结果带行号，编辑时不要把行号拷进文本。\n"
-            "- `nucleus_grep_file`：在 workspace 里搜文件内容或文件名。\n"
-            "- `nucleus_edit_file`：精确替换一段唯一原文。\n"
+            "- `read`：按 file_path 读取工作区文件；受管文件可传完整 subject-file: 引用。结果带行号，复制编辑原文时取行号后的内容。\n"
+            "- `grep`：搜索文件正文，提供匹配行和行号。可用 include 限定文件模式。\n"
+            "- `edit`：用 old_string 和 new_string 精确替换原文。\n"
+            "- `write`：按 file_path 创建或整体覆盖文本。改受管文件时沿用 read 返回的 expected_version。\n"
             "- `nucleus_apply_patch`：多处/多文件精确改写（Codex patch 格式）。\n"
-            "- `nucleus_glob_file`：按 glob 找路径。\n"
+            "- `glob`：按 glob 查找文件路径。\n"
             "- `nucleus_web_search`：联网搜索公开网页。\n"
             "- `nucleus_browser_fetch`：打开已有 URL 并提取可读正文。\n"
-            "- `nucleus_todo`：写入或查看 TODO 板（整组 `{id, content, status}`，可 merge）。\n"
-            "- 通过 `tool-read_context_group` 可以分页回读已归档的旧对话。\n"
             "- 按当前工具列表提供的名称调用工具。\n"
             "- 不要把 `reason`、`thought` 等元信息写进 `content`。"
         )
@@ -4144,11 +3866,8 @@ class LifeChatter(BaseChatter):
 
     @staticmethod
     def _register_pending_memory_recall_deliveries(response: Any) -> tuple[str, ...]:
-        """Bind boundary/search recall plans to complete ToolResult bytes."""
+        """Bind search recall plans to complete ToolResult bytes."""
 
-        from ..memory.boundary_resolver import (
-            get_memory_boundary_recall_coordinator,
-        )
         from ..memory.recall_delivery import (
             MemorySearchRecallDeliveryError,
             get_memory_search_recall_delivery_coordinator,
@@ -4158,7 +3877,6 @@ class LifeChatter(BaseChatter):
         payloads = getattr(response, "payloads", None)
         if not callable(register) or not isinstance(payloads, list):
             return ()
-        boundary = get_memory_boundary_recall_coordinator()
         search = get_memory_search_recall_delivery_coordinator()
         deliveries: dict[str, str] = {}
         for payload in payloads:
@@ -4167,18 +3885,6 @@ class LifeChatter(BaseChatter):
             for part in getattr(payload, "content", ()):
                 if not isinstance(part, ToolResult) or not isinstance(part.value, dict):
                     continue
-                delivery_id = str(
-                    part.value.get("memory_recall_delivery_id") or ""
-                ).strip()
-                expected = part.to_text()
-                if delivery_id and boundary.has_pending(delivery_id):
-                    previous = deliveries.get(delivery_id)
-                    if previous is not None and previous != expected:
-                        raise RuntimeError(
-                            f"MemoryBoundaryRecallToolResultConflict:{delivery_id}"
-                        )
-                    deliveries[delivery_id] = expected
-
                 search_binding = part.value.get("recall_delivery_binding")
                 if not isinstance(search_binding, dict):
                     continue
@@ -4190,7 +3896,7 @@ class LifeChatter(BaseChatter):
                 try:
                     expectation = search.register_pending_tool_result(
                         part.value,
-                        expected,
+                        part.to_text(),
                     )
                 except MemorySearchRecallDeliveryError as error:
                     logger.warning(
@@ -4224,27 +3930,19 @@ class LifeChatter(BaseChatter):
 
         if not delivery_ids:
             return
-        from ..memory.boundary_resolver import (
-            get_memory_boundary_recall_coordinator,
-        )
         from ..memory.recall_delivery import (
             get_memory_search_recall_delivery_coordinator,
         )
 
-        boundary = get_memory_boundary_recall_coordinator()
         search = get_memory_search_recall_delivery_coordinator()
         lookup = getattr(response, "effective_context_receipt", None)
         for delivery_id in delivery_ids:
             receipt = lookup(delivery_id) if callable(lookup) else None
             if receipt is None:
-                boundary.discard(delivery_id)
                 search.discard(delivery_id)
                 continue
             try:
-                if search.has_pending(delivery_id):
-                    await search.commit_exact(delivery_id, receipt)
-                else:
-                    await boundary.commit_exact(delivery_id, receipt)
+                await search.commit_exact(delivery_id, receipt)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - derived trace can retry later
@@ -4257,120 +3955,17 @@ class LifeChatter(BaseChatter):
     def _discard_pending_memory_recall_deliveries(
         delivery_ids: tuple[str, ...],
     ) -> None:
-        """Drop search/boundary plans after a failed or cancelled model attempt."""
+        """Drop search recall plans after a failed or cancelled model attempt."""
 
         if not delivery_ids:
             return
-        from ..memory.boundary_resolver import (
-            get_memory_boundary_recall_coordinator,
-        )
         from ..memory.recall_delivery import (
             get_memory_search_recall_delivery_coordinator,
         )
 
-        boundary = get_memory_boundary_recall_coordinator()
         search = get_memory_search_recall_delivery_coordinator()
         for delivery_id in delivery_ids:
-            boundary.discard(delivery_id)
             search.discard(delivery_id)
-
-    @staticmethod
-    def _register_pending_continuity_candidate_deliveries(
-        response: Any,
-    ) -> tuple[str, ...]:
-        """Bind candidate pages to exact final ``ToolResult`` bytes."""
-
-        from ..memory.continuity_delivery import (
-            ContinuityCandidateDeliveryError,
-            get_memory_continuity_delivery_coordinator,
-        )
-
-        register = getattr(response, "register_context_delivery", None)
-        payloads = getattr(response, "payloads", None)
-        if not callable(register) or not isinstance(payloads, list):
-            return ()
-        coordinator = get_memory_continuity_delivery_coordinator()
-        deliveries: dict[str, str] = {}
-        for payload in payloads:
-            if getattr(payload, "role", None) != ROLE.TOOL_RESULT:
-                continue
-            for part in getattr(payload, "content", ()):
-                if not isinstance(part, ToolResult) or not isinstance(part.value, dict):
-                    continue
-                if (
-                    part.value.get("action") != "candidate_read"
-                    or not isinstance(part.value.get("delivery_binding"), dict)
-                ):
-                    continue
-                try:
-                    expectation = coordinator.register_pending_tool_result(
-                        part.value,
-                        part.to_text(),
-                    )
-                except ContinuityCandidateDeliveryError as error:
-                    logger.warning(
-                        "continuity candidate ToolResult could not be bound for "
-                        "exact delivery; acceptance remains unavailable: "
-                        f"error_type={type(error).__name__}"
-                    )
-                    continue
-                previous = deliveries.get(expectation.delivery_id)
-                if previous is not None and previous != expectation.expected_text:
-                    raise RuntimeError(
-                        "ContinuityCandidateToolResultConflict:"
-                        f"{expectation.delivery_id}"
-                    )
-                deliveries[expectation.delivery_id] = expectation.expected_text
-        for delivery_id, expected in deliveries.items():
-            register(
-                delivery_id,
-                expected,
-                marker=delivery_id,
-                part_kind="tool_result",
-            )
-        return tuple(deliveries)
-
-    @staticmethod
-    def _discard_pending_continuity_candidate_deliveries(
-        delivery_ids: tuple[str, ...],
-    ) -> None:
-        """Drop unverified in-process pages after a failed model attempt."""
-
-        if not delivery_ids:
-            return
-        from ..memory.continuity_delivery import (
-            get_memory_continuity_delivery_coordinator,
-        )
-
-        coordinator = get_memory_continuity_delivery_coordinator()
-        for delivery_id in delivery_ids:
-            coordinator.discard_pending(delivery_id)
-
-    @staticmethod
-    async def _commit_continuity_candidate_deliveries(
-        response: Any,
-        delivery_ids: tuple[str, ...],
-    ) -> None:
-        """Commit pages only when the successful attempt proves exact bytes."""
-
-        if not delivery_ids:
-            return
-        from ..memory.continuity_delivery import (
-            get_memory_continuity_delivery_coordinator,
-        )
-
-        coordinator = get_memory_continuity_delivery_coordinator()
-        lookup = getattr(response, "effective_context_receipt", None)
-        for delivery_id in delivery_ids:
-            receipt = lookup(delivery_id) if callable(lookup) else None
-            if receipt is None:
-                coordinator.discard_pending(delivery_id)
-                continue
-            if not coordinator.commit_effective_context_receipt(receipt):
-                logger.warning(
-                    "continuity candidate exact-delivery receipt was rejected: "
-                    f"delivery_id={delivery_id}"
-                )
 
     @staticmethod
     def _perception_receipt_from_model_response(
@@ -6239,11 +5834,6 @@ class LifeChatter(BaseChatter):
                 pending_memory_recall_delivery_ids = (
                     self._register_pending_memory_recall_deliveries(rt.response)
                 )
-                pending_continuity_delivery_ids = (
-                    self._register_pending_continuity_candidate_deliveries(
-                        rt.response
-                    )
-                )
 
                 source_response_before_model = rt.response
 
@@ -6310,10 +5900,6 @@ class LifeChatter(BaseChatter):
                         rt.response,
                         pending_memory_recall_delivery_ids,
                     )
-                    await self._commit_continuity_candidate_deliveries(
-                        rt.response,
-                        pending_continuity_delivery_ids,
-                    )
 
                 try:
                     async def _send_and_collect_response() -> Any:
@@ -6342,9 +5928,6 @@ class LifeChatter(BaseChatter):
                 except asyncio.CancelledError:
                     self._discard_pending_memory_recall_deliveries(
                         pending_memory_recall_delivery_ids
-                    )
-                    self._discard_pending_continuity_candidate_deliveries(
-                        pending_continuity_delivery_ids
                     )
                     self._recover_failed_model_turn(
                         rt,
@@ -6383,9 +5966,6 @@ class LifeChatter(BaseChatter):
                             self._discard_pending_memory_recall_deliveries(
                                 pending_memory_recall_delivery_ids
                             )
-                            self._discard_pending_continuity_candidate_deliveries(
-                                pending_continuity_delivery_ids
-                            )
                             self._recover_failed_model_turn(
                                 rt,
                                 payloads_before_model_request,
@@ -6402,9 +5982,6 @@ class LifeChatter(BaseChatter):
                                 )
                             self._discard_pending_memory_recall_deliveries(
                                 pending_memory_recall_delivery_ids
-                            )
-                            self._discard_pending_continuity_candidate_deliveries(
-                                pending_continuity_delivery_ids
                             )
                             self._recover_failed_model_turn(
                                 rt,
@@ -6433,9 +6010,6 @@ class LifeChatter(BaseChatter):
                                 )
                         self._discard_pending_memory_recall_deliveries(
                             pending_memory_recall_delivery_ids
-                        )
-                        self._discard_pending_continuity_candidate_deliveries(
-                            pending_continuity_delivery_ids
                         )
                         self._recover_failed_model_turn(
                             rt,

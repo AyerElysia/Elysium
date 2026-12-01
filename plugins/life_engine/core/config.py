@@ -20,7 +20,6 @@ from ..constants import (
     RRF_K,
     SPREAD_DECAY,
     SPREAD_THRESHOLD,
-    TODO_URGENT_DAYS_THRESHOLD,
 )
 
 # 默认工作空间路径
@@ -279,9 +278,6 @@ class LifeEngineConfig(BaseConfig):
             le=20,
             description=(
                 "单次心跳内允许的模型轮数上限；独立工具优先在同一轮并行调用。"
-                "默认 5 适合常规心跳。压缩维护回合必须逐组分页读取旧组"
-                "（read_context_group 一次一组一页），再亲自书写检查点，"
-                "此时需要更多轮次；超过 5 轮不改变默认行为，只打开调优空间。"
             ),
         )
 
@@ -1173,12 +1169,6 @@ class LifeEngineConfig(BaseConfig):
             default=HEARTBEAT_IDLE_CRITICAL_THRESHOLD,
             ge=1,
             description="心跳空闲严重警告阈值",
-        )
-
-        todo_urgent_days: int = Field(
-            default=TODO_URGENT_DAYS_THRESHOLD,
-            ge=1,
-            description="TODO 紧急截止天数阈值",
         )
 
     @config_section("memory_algorithm")

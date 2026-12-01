@@ -2979,9 +2979,7 @@ class LearningScheduler:
 
     def _compression_work_due(self) -> bool:
         # Compression versions are durable epistemic/knowledge artifacts.  They
-        # are deliberately not bridged into a subject-document candidate: the
-        # only producer and acceptance path for MEMORY.md is the continuity
-        # review session with exact full-candidate delivery proof.
+        # stay separate from direct Subject Authority edits to MEMORY.md.
         return self.compressor.should_compress()
 
     async def _backfill_epistemic_claims(self) -> None:

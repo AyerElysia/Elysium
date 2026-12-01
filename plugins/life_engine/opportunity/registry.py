@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
@@ -107,7 +108,7 @@ class CapabilityRuntimeState:
 @dataclass(slots=True)
 class _InstalledCapability:
     descriptor: CapabilityDescriptor
-    executor: CapabilityExecutor
+    executor: CapabilityExecutor | None
     enabled: bool = False
     dispatch_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     lifecycle_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -129,21 +130,20 @@ class CapabilityRuntimeRegistry:
     """Manage executors without owning shared storage or caller permissions.
 
     Factories receive only the descriptor. The Life Engine owner injects any
-    already-open shared runtime or domain ports into factory closures. Every
-    invocation goes through one trusted dispatcher supplied at construction,
-    so manifest declaration never bypasses the caller consciousness' current
-    tool permissions. Skill text is data and is never evaluated by this class.
+    already-open shared runtime or domain ports into factory closures. With a
+    dispatcher, each invocation uses that trusted dispatcher. A registry without
+    one only tracks lifecycle and admission for explicitly bound operations.
     """
 
     def __init__(
         self,
         catalog: CapabilityCatalog,
         *,
-        dispatch: CapabilityDispatch,
+        dispatch: CapabilityDispatch | None = None,
         factories: Mapping[str, CapabilityExecutorFactory] | None = None,
         quiescence_timeout_seconds: float = 5.0,
     ) -> None:
-        if not callable(dispatch) or not _is_async_callable(dispatch):
+        if dispatch is not None and not _is_async_callable(dispatch):
             raise TypeError("capability dispatch must be an async callable")
         self._catalog = catalog
         self._dispatch = dispatch
@@ -212,20 +212,19 @@ class CapabilityRuntimeRegistry:
                 if existing is not None:
                     return self._state_for(existing)
                 factory = self._factories.get(capability_id)
-            if factory is None:
-                raise CapabilityFactoryMissing(
-                    f"capability has no injected factory: {capability_id}"
-                )
-            executor_or_awaitable = factory(descriptor)
-            if inspect.isawaitable(executor_or_awaitable):
-                executor = await executor_or_awaitable
-            else:
-                executor = executor_or_awaitable
-            execute = getattr(executor, "execute", None)
-            if not callable(execute) or not inspect.iscoroutinefunction(execute):
-                raise CapabilityExecutorContractError(
-                    "factory must return an executor with async execute"
-                )
+            executor = None
+            if self._dispatch is not None:
+                if factory is None:
+                    raise CapabilityFactoryMissing(
+                        f"capability has no injected factory: {capability_id}"
+                    )
+                result = factory(descriptor)
+                executor = await result if inspect.isawaitable(result) else result
+                execute = getattr(executor, "execute", None)
+                if not callable(execute) or not inspect.iscoroutinefunction(execute):
+                    raise CapabilityExecutorContractError(
+                        "factory must return an executor with async execute"
+                    )
             installed = _InstalledCapability(
                 descriptor=descriptor,
                 executor=executor,
@@ -285,46 +284,60 @@ class CapabilityRuntimeRegistry:
     ) -> Any:
         """Dispatch an installed, enabled, manifest-declared operation.
 
-        The dispatcher is mandatory and fixed at construction. Callers and
+        The dispatcher, when present, is fixed at construction. Callers and
         workflow documents cannot supply a replacement or add permissions.
         """
 
+        dispatch = self._dispatch
+        if dispatch is None:
+            raise CapabilityRuntimeError("capability dispatch is unavailable")
         operation = str(operation_id or "")
         if not isinstance(arguments, Mapping) and arguments is not None:
             raise TypeError("capability operation arguments must be a mapping")
-        task = asyncio.current_task()
-        if task is None:
-            raise CapabilityRuntimeError(
-                "capability execution requires an asyncio task"
-            )
-        entry = await self._require_installed(capability_id)
-        invocation: CapabilityInvocation
-        async with self._state_lock:
-            self._require_admission_open()
-            self._require_current(capability_id, entry)
-            if not entry.enabled:
-                raise CapabilityDisabled(f"capability is disabled: {capability_id}")
-            if not entry.descriptor.declares_operation(operation):
-                raise CapabilityOperationDenied(
-                    "operation is not declared by the capability manifest: "
-                    f"{capability_id}/{operation}"
-                )
-            if task in entry.active_tasks:
-                raise CapabilityRuntimeError(
-                    f"reentrant capability execution is not allowed: {capability_id}"
-                )
-            entry.active_tasks.add(task)
-            executor = entry.executor
+        async with self.admit(capability_id, operation) as executor:
+            if executor is None:
+                raise CapabilityFactoryMissing(capability_id)
             invocation = CapabilityInvocation(
                 capability_id=capability_id,
                 operation_id=operation,
                 arguments=MappingProxyType(dict(arguments or {})),
                 caller_context=caller_context,
             )
+            dispatched = dispatch(executor, invocation)
+            if not inspect.isawaitable(dispatched):
+                raise CapabilityExecutorContractError(
+                    "capability dispatch must return an awaitable"
+                )
+            return await dispatched
+
+    @asynccontextmanager
+    async def admit(
+        self, capability_id: str, operation_id: str
+    ) -> AsyncIterator[CapabilityExecutor | None]:
+        """Hold one installed operation until its caller finishes or is quiesced."""
+        task = asyncio.current_task()
+        if task is None:
+            raise CapabilityRuntimeError(
+                "capability execution requires an asyncio task"
+            )
+        entry = await self._require_installed(capability_id)
+        async with self._state_lock:
+            self._require_admission_open()
+            self._require_current(capability_id, entry)
+            if not entry.enabled:
+                raise CapabilityDisabled(f"capability is disabled: {capability_id}")
+            if not entry.descriptor.declares_operation(operation_id):
+                raise CapabilityOperationDenied(
+                    "operation is not declared by the capability manifest: "
+                    f"{capability_id}/{operation_id}"
+                )
+            if task in entry.active_tasks:
+                raise CapabilityRuntimeError(
+                    f"reentrant capability execution is not allowed: {capability_id}"
+                )
+            entry.active_tasks.add(task)
         try:
-            # Preserve one atomic operation at a time per capability, but do not
-            # make lifecycle calls wait for this lock.  Quiescence cancels both
-            # the current owner and admitted waiters by their exact task ids.
+            # Lifecycle calls cancel both the current owner and admitted waiters.
             async with entry.dispatch_lock:
                 async with self._state_lock:
                     self._require_current(capability_id, entry)
@@ -332,15 +345,9 @@ class CapabilityRuntimeRegistry:
                         raise CapabilityDisabled(
                             f"capability is disabled: {capability_id}"
                         )
-                dispatched = self._dispatch(executor, invocation)
-                if not inspect.isawaitable(dispatched):
-                    raise CapabilityExecutorContractError(
-                        "capability dispatch must return an awaitable"
-                    )
-                return await dispatched
+                yield entry.executor
         finally:
-            # Synchronous cleanup is cancellation-safe and touches only the
-            # exact entry/task admitted above.
+            # Synchronous cleanup touches only the exact entry and task admitted.
             entry.active_tasks.discard(task)
             entry.completion_exempt_tasks.discard(task)
 

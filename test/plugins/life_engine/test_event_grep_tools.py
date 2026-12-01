@@ -285,8 +285,8 @@ async def test_grep_finds_ledger_event_after_runtime_history_is_cleared(
 async def test_grep_empty_query_filters_by_tool_success_and_person() -> None:
     service = LifeEngineService(SimpleNamespace(config=None))
     service._event_history = [
-        _event(1, "成功调用", event_type=EventType.TOOL_RESULT, tool_name="nucleus_todo"),
-        _event(2, "失败调用", event_type=EventType.TOOL_RESULT, tool_name="nucleus_todo"),
+        _event(1, "成功调用", event_type=EventType.TOOL_RESULT, tool_name="nucleus_plan_pool"),
+        _event(2, "失败调用", event_type=EventType.TOOL_RESULT, tool_name="nucleus_plan_pool"),
     ]
     service._event_history[0].tool_success = True
     service._event_history[1].tool_success = False
@@ -298,7 +298,7 @@ async def test_grep_empty_query_filters_by_tool_success_and_person() -> None:
     registry.register_life_engine_service(service)
     result = await grep_life_events(
         query="",
-        tool_names=["nucleus_todo"],
+        tool_names=["nucleus_plan_pool"],
         tool_success=False,
         person="other",
     )

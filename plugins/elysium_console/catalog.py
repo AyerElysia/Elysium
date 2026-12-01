@@ -199,26 +199,10 @@ async def _maybe_await(value: Any) -> Any:
 
 
 class ElysiumDataCatalog:
-    """Bounded facade plus the explicit local Minecraft session controls."""
+    """Bounded, read-only view of Life Engine data."""
 
-    def __init__(
-        self, service_provider: Callable[[], Any] | None = None, *,
-        minecraft_provider: Callable[[], Any] | None = None,
-    ) -> None:
+    def __init__(self, service_provider: Callable[[], Any] | None = None) -> None:
         self._service_provider = service_provider or get_life_engine_service
-        self._minecraft_provider = minecraft_provider
-
-    def _minecraft_session(self) -> Any | None:
-        if self._minecraft_provider is not None:
-            service = self._minecraft_provider()
-        else:
-            # The console remains usable when the optional game plugin is absent.
-            import sys
-
-            module = sys.modules.get("plugins.minecraft.service")
-            provider = getattr(module, "get_minecraft_service", None)
-            service = provider() if callable(provider) else None
-        return getattr(service, "session", None)
 
     def _service(self) -> Any:
         service = self._service_provider()
@@ -251,88 +235,6 @@ class ElysiumDataCatalog:
             memory=content_free_health(memory_health),
             presence=presence,
             workspace=workspace,
-        )
-
-    async def minecraft_status(self) -> dict[str, Any]:
-        """Return a bounded operational view without exposing full observations."""
-
-        session = self._minecraft_session()
-        if session is None:
-            return self._envelope(
-                "minecraft_status",
-                read_only=True,
-                available=False,
-                active=False,
-                readiness="disabled",
-                readiness_detail="Minecraft is not enabled or initialized",
-            )
-        raw = dict(await session.get_status())
-        observation = raw.pop("latest_observation", None)
-        if isinstance(observation, Mapping):
-            facts = observation.get("facts")
-            fact_map = dict(facts) if isinstance(facts, Mapping) else {}
-            raw["latest_observation"] = {
-                "observation_id": observation.get("observation_id"),
-                "sequence": observation.get("sequence"),
-                "observed_at": observation.get("observed_at"),
-                "world": safe_value(fact_map.get("world"), max_depth=2),
-                "player": safe_value(fact_map.get("player"), max_depth=2),
-                "bot_tasks": safe_value(fact_map.get("bot_tasks"), max_depth=4),
-            }
-        return self._envelope(
-            "minecraft_status",
-            read_only=True,
-            available=True,
-            **safe_value(raw, max_depth=5),
-        )
-
-    async def minecraft_preflight(self, *, body_name: str = "bot") -> dict[str, Any]:
-        """Check the companion body and configured LAN world without starting it."""
-
-        if body_name not in {"bot", "agent"}:
-            raise ConsoleDataInvalid("unsupported Minecraft companion body")
-        session = self._minecraft_session()
-        if session is None:
-            raise ConsoleDataUnavailable("Minecraft is not enabled or initialized")
-        result = await session.preflight(body_name=body_name)
-        return self._envelope(
-            "minecraft_preflight",
-            read_only=True,
-            body_name=body_name,
-            result=safe_value(result, max_depth=5),
-        )
-
-    async def minecraft_start(self, *, goal: str = "", body_name: str = "bot") -> dict[str, Any]:
-        """Start the explicitly selected independent companion body."""
-
-        normalized_goal = " ".join(str(goal or "").split())
-        if body_name not in {"bot", "agent"}:
-            raise ConsoleDataInvalid("unsupported Minecraft companion body")
-        if len(normalized_goal) > 500:
-            raise ConsoleDataInvalid("Minecraft session goal is too long")
-        session = self._minecraft_session()
-        if session is None:
-            raise ConsoleDataUnavailable("Minecraft is not enabled or initialized")
-        result = await session.start(goal=normalized_goal, body_name=body_name)
-        return self._envelope(
-            "minecraft_start",
-            read_only=False,
-            body_name=body_name,
-            result=safe_value(result, max_depth=6),
-        )
-
-    async def minecraft_stop(self) -> dict[str, Any]:
-        """Stop only the Elysium-owned companion session and bot process."""
-
-        session = self._minecraft_session()
-        if session is None:
-            raise ConsoleDataUnavailable("Minecraft is not enabled or initialized")
-        result = await session.stop()
-        return self._envelope(
-            "minecraft_stop",
-            read_only=False,
-            body_name=getattr(getattr(session, "state", None), "body_name", None),
-            result=safe_value(result, max_depth=6),
         )
 
     async def timeline(self, *, limit: int = 80) -> dict[str, Any]:

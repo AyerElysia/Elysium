@@ -197,10 +197,8 @@ async def test_large_registered_descriptor_is_referenced_without_blob_read(fixtu
     assert not ok and not store.version_reads
     item = payload["files"][0]
     assert item["error_type"] == "ManagedMemoryFetchDocumentTooLarge"
-    assert item["read_file"] == {
-        "path": "notes/large.md",
-        "version_id": version.version_id,
-    }
+    assert item["read"] == {"file_path": item["file_ref"], "limit": 0}
+    assert item["file_ref"].endswith(f"@{version.version_id}")
     assert "content" not in item and item["truncated"] is False
 
 
@@ -224,7 +222,7 @@ async def test_legacy_over_output_budget_remains_unarchived(fixture):
     assert not ok
     item = payload["files"][0]
     assert not item["archived"] and "version_id" not in item
-    assert item["read_file"] == {"path": "notes/large.md"}
+    assert item["read"] == {"file_path": "notes/large.md", "limit": 0}
     assert "legacy_sha256" in item and "content" not in item
 
 
@@ -239,7 +237,10 @@ async def test_many_references_fail_explicitly_with_bounded_actionable_pins(fixt
     ok, payload = await _fetch(fixture, paths)
     assert not ok and payload["error_type"] == "ManagedMemoryFetchResultBudgetExceeded"
     assert 1 <= len(payload["read_references"]) <= 3
-    assert all(item["read_file"]["version_id"] for item in payload["read_references"])
+    assert all(
+        item["read"] == {"file_path": item["file_ref"], "limit": 0}
+        for item in payload["read_references"]
+    )
     assert not store.version_reads
 
 

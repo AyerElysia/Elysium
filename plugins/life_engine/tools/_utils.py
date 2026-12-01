@@ -23,12 +23,8 @@ def resolve_registry_tool(registry: Any, name: str) -> Any | None:
     BaseTool schemas register as ``tool-{tool_name}``. Models often call the bare
     name, so both spellings must resolve. Two further spellings matter: most
     heartbeat tools carry a ``nucleus_`` namespace segment (``tool-nucleus_foo``)
-    while a minority register without it (``tool-read_context_group``), and a
-    model that has just called twenty namespaced tools routinely prefixes the
-    bare ones too. Refusing that spelling reported a real tool as unknown and
-    made the maintenance turn impossible to complete. Every addressing prefix is
-    therefore optional, and a stripped name is re-expanded with each transport
-    prefix so the lookup is symmetric.
+    while others register without it (``tool-recall_context``). The lookup
+    considers both bare and namespaced forms for each transport prefix.
     """
 
     raw_name = str(name or "").strip()

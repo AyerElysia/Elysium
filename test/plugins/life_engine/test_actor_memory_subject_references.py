@@ -69,11 +69,8 @@ def _service(tmp_path, monkeypatch, results, bundles, *, selected=True, error=No
 
 def _assert_exact_read_hint(output: str) -> None:
     assert "version_ids={路径: version_id}" in output
-    assert "nucleus_read_file（read_file）传 path、version_id" in output
-    assert "正文不传 document_id" in output
-    assert "仅传完整 file_ref" in output
-    assert "不与 path、document_id、version_id 混用" in output
-    assert "续读保留原选择器并传回 continuation" in output
+    assert "read 的 file_path 传入完整 subject-file: 引用" in output
+    assert "续读沿用同一引用与读取参数，并传回 continuation" in output
     assert "document_id、version_id 精确续读" not in output
 
 

@@ -1,11 +1,10 @@
-"""Exact read-only tools for subject-owned long-memory boundaries."""
+"""Historical boundary authoring compatibility and revision-conflict diagnostics."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, ClassVar
 from urllib.parse import quote
 
@@ -19,7 +18,6 @@ from .boundary import (
     MemoryBoundarySegment,
     memory_boundary_uri,
 )
-from .boundary_resolver import MemoryBoundaryResolver
 from .continuity_index import (
     build_continuity_memory_index_health,
     diagnose_continuity_memory_index,
@@ -32,7 +30,6 @@ logger = log_api.get_logger("life_engine.memory_boundary_tools")
 @dataclass(frozen=True, slots=True)
 class _BoundaryToolRuntime:
     service: Any
-    memory_service: Any
     scheduler: Any
     repository: MemoryBoundaryRepository
     actor_consciousness_instance_id: str
@@ -135,55 +132,6 @@ def _stable_occurrence(tool: BaseTool, prefix: str, material: Any) -> str:
     return f"{prefix}:{digest}"
 
 
-def _stable_recall_chain(tool: BaseTool, prefix: str, material: Any) -> str:
-    """Bind all continuation pages in one subject turn to one recall episode."""
-
-    message = getattr(tool, "trigger_message", None)
-    message_id = str(getattr(message, "message_id", "") or "").strip()
-    trigger_extra = getattr(message, "extra", {}) or {}
-    turn_scope = trigger_extra.get("life_turn_scope")
-    turn_key = (
-        str(turn_scope.get("turn_key") or "").strip()
-        if isinstance(turn_scope, dict)
-        else ""
-    )
-    if not message_id and not turn_key:
-        raise RuntimeError("MemoryBoundaryRecallTurnIdentityRequired")
-    digest = hashlib.sha256(
-        (
-            tool.get_current_stream_id()
-            + "\0"
-            + message_id
-            + "\0"
-            + turn_key
-            + "\0"
-            + _canonical_hash(material)
-        ).encode("utf-8")
-    ).hexdigest()
-    return f"{prefix}:{digest}"
-
-
-def _stable_recall_time(tool: BaseTool) -> str:
-    """Use the source turn time so paginated recall remains replay-identical."""
-
-    message = getattr(tool, "trigger_message", None)
-    value = getattr(message, "time", None)
-    if isinstance(value, datetime):
-        timestamp = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-        return timestamp.astimezone(UTC).isoformat()
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return datetime.fromtimestamp(float(value), tz=UTC).isoformat()
-    text = str(value or "").strip()
-    if text:
-        try:
-            return datetime.fromisoformat(text).astimezone(UTC).isoformat()
-        except ValueError:
-            pass
-    # The tool-call identity still prevents replay ambiguity.  This fallback is
-    # only for legacy synthetic turns that did not carry a source timestamp.
-    return datetime.now(UTC).isoformat()
-
-
 async def _resolve_runtime(tool: BaseTool) -> _BoundaryToolRuntime:
     from ..service.registry import get_life_engine_service
 
@@ -219,7 +167,6 @@ async def _resolve_runtime(tool: BaseTool) -> _BoundaryToolRuntime:
     living = memory_service.living_memory_store
     return _BoundaryToolRuntime(
         service=service,
-        memory_service=memory_service,
         scheduler=scheduler,
         repository=MemoryBoundaryRepository(living),
         actor_consciousness_instance_id=actor,
@@ -338,10 +285,8 @@ def _segment_from_subject_range(
     )
 
 
-# Compatibility quarantine only.  These legacy classes are intentionally not
-# exported or registered; the formal authoring/inspection/decision surface is
-# nucleus_memory_continuity_review.  Keeping the class bodies importable avoids
-# breaking old serialized references while preventing a second authority path.
+# Preserve import compatibility for old Boundary and candidate references.
+# These legacy classes are excluded from the model tool registry.
 class LifeCreateMemoryBoundaryTool(BaseTool):
     """Create or revise one complete immutable long-memory boundary."""
 
@@ -625,160 +570,6 @@ class LifeCreateMemoryBoundaryFromSubjectRangeTool(BaseTool):
             )
             return False, {"error": type(exc).__name__, "detail": str(exc)}
 
-class LifeReadMemoryBoundaryTool(BaseTool):
-    """Read exact boundary context, provenance, segments, or history."""
-
-    tool_name = "nucleus_read_memory_boundary"
-    tool_description = (
-        "沿 MEMORY.md 中的精确 memory://boundary URI 读取完整长记忆。"
-        "mode=overview 查看边界与分段目录，mode=context 分页读完整边界语义，"
-        "mode=provenance 分页读完整来源标签（明确标记为外部未验证），"
-        "mode=segment 按 segment_id 分页读正文，"
-        "mode=history 查看某个 boundary_id 的不可变版本链。永远不会自动漂移到最新版。"
-    )
-    chatter_allow: ClassVar[list[str]] = ["life_engine_internal", "life_chatter"]
-
-    async def execute(
-        self,
-        mode: Annotated[
-            str,
-            "overview / context / provenance / segment / history",
-        ] = "overview",
-        exact_uri: Annotated[str, "MEMORY.md 中完整的精确 URI"] = "",
-        boundary_id: Annotated[str, "history 模式使用的 boundary ID"] = "",
-        segment_id: Annotated[str, "segment 模式使用的分段 ID"] = "",
-        continuation: Annotated[str, "上一页返回的稳定 continuation"] = "",
-        max_bytes: Annotated[int | None, "可选，只能下调当前任务硬顶"] = None,
-        reason: Annotated[
-            str, "你这次为什么沿着索引回忆；开放文本"
-        ] = "沿长期记忆索引回忆",
-    ) -> tuple[bool, dict[str, Any]]:
-        try:
-            runtime = await _resolve_runtime(self)
-            normalized = str(mode or "overview").strip().lower()
-            task_name = str(getattr(self, "_runtime_task_name", "") or "")
-            if normalized == "history":
-                descriptors = await runtime.repository.history_descriptors(
-                    str(boundary_id)
-                )
-                items = [asdict(item) for item in descriptors]
-                payload = project_bounded_items(
-                    projection_name="memory-boundary-history-v1",
-                    task_name=task_name,
-                    requested_max_bytes=max_bytes,
-                    binding={
-                        "mode": "history",
-                        "boundary_id": boundary_id,
-                        "stream_scope": runtime.stream_scope,
-                    },
-                    frontier=items,
-                    base_payload={
-                        "action": "read_memory_boundary_history",
-                        "boundary_id": str(boundary_id),
-                    },
-                    items_key="revisions",
-                    items=items,
-                    item_refs=[
-                        f"memory-boundary-revision:{item.artifact_id}"
-                        for item in descriptors
-                    ],
-                    continuation=continuation,
-                )
-                return True, payload
-
-            resolver = MemoryBoundaryResolver(
-                runtime.repository,
-                recall=runtime.memory_service,
-            )
-            recall_chain_id = _stable_recall_chain(
-                self,
-                "memory_boundary_recall",
-                {
-                    "mode": normalized,
-                    "exact_uri": str(exact_uri),
-                    "segment_id": str(segment_id),
-                    "reason_sha256": hashlib.sha256(
-                        str(reason).encode("utf-8")
-                    ).hexdigest(),
-                },
-            )
-            delivery_occurrence_id = _stable_occurrence(
-                self,
-                "memory_boundary_delivery",
-                {
-                    "mode": normalized,
-                    "exact_uri": str(exact_uri),
-                    "segment_id": str(segment_id),
-                    "continuation": str(continuation),
-                    "max_bytes": max_bytes,
-                    "reason_sha256": hashlib.sha256(
-                        str(reason).encode("utf-8")
-                    ).hexdigest(),
-                },
-            )
-            recorded_at = _stable_recall_time(self)
-            if normalized == "overview":
-                return True, await resolver.overview(
-                    str(exact_uri),
-                    task_name=task_name,
-                    consciousness_instance_id=(runtime.actor_consciousness_instance_id),
-                    stream_scope=runtime.stream_scope,
-                    continuation=str(continuation),
-                    max_bytes=max_bytes,
-                    retrieval_reason=str(reason),
-                    recall_chain_id=recall_chain_id,
-                    delivery_occurrence_id=delivery_occurrence_id,
-                    recorded_at=recorded_at,
-                )
-            if normalized == "context":
-                return True, await resolver.read_context(
-                    str(exact_uri),
-                    task_name=task_name,
-                    consciousness_instance_id=(runtime.actor_consciousness_instance_id),
-                    stream_scope=runtime.stream_scope,
-                    continuation=str(continuation),
-                    max_bytes=max_bytes,
-                    retrieval_reason=str(reason),
-                    recall_chain_id=recall_chain_id,
-                    delivery_occurrence_id=delivery_occurrence_id,
-                    recorded_at=recorded_at,
-                )
-            if normalized == "provenance":
-                return True, await resolver.read_provenance(
-                    str(exact_uri),
-                    task_name=task_name,
-                    consciousness_instance_id=(runtime.actor_consciousness_instance_id),
-                    stream_scope=runtime.stream_scope,
-                    continuation=str(continuation),
-                    max_bytes=max_bytes,
-                    retrieval_reason=str(reason),
-                    recall_chain_id=recall_chain_id,
-                    delivery_occurrence_id=delivery_occurrence_id,
-                    recorded_at=recorded_at,
-                )
-            if normalized == "segment":
-                return True, await resolver.read_segment(
-                    str(exact_uri),
-                    str(segment_id),
-                    task_name=task_name,
-                    consciousness_instance_id=(runtime.actor_consciousness_instance_id),
-                    stream_scope=runtime.stream_scope,
-                    continuation=str(continuation),
-                    max_bytes=max_bytes,
-                    retrieval_reason=str(reason),
-                    recall_chain_id=recall_chain_id,
-                    delivery_occurrence_id=delivery_occurrence_id,
-                    recorded_at=recorded_at,
-                )
-            return False, {
-                "error": (
-                    "mode must be overview, context, provenance, segment, or history"
-                )
-            }
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"长期记忆边界读取失败: error_type={type(exc).__name__}")
-            return False, {"error": type(exc).__name__, "detail": str(exc)}
-
 
 class LifeInspectMemoryContinuityTool(BaseTool):
     """Inspect the current exact MEMORY index without assigning importance."""
@@ -1008,14 +799,4 @@ class LifeProposeMemoryContinuityRevisionTool(BaseTool):
             )
 
 
-# Exact immutable recall remains a small standalone capability. Boundary
-# authoring, current-index inspection, candidate preparation, and decisions are
-# exposed only through nucleus_memory_continuity_review, which keeps one pinned
-# subject revision and one recoverable decision chain.
-MEMORY_BOUNDARY_TOOLS = [LifeReadMemoryBoundaryTool]
-
-
-__all__ = [
-    "MEMORY_BOUNDARY_TOOLS",
-    "LifeReadMemoryBoundaryTool",
-]
+__all__: list[str] = []

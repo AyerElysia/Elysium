@@ -9,7 +9,6 @@ Every database and file is below pytest's temporary directory.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import socket
 from pathlib import Path
@@ -21,10 +20,10 @@ import pytest
 from plugins.life_engine.core.chatter import LifeChatter
 from plugins.life_engine.core.context_stewardship import (
     ARCHIVE_NAMESPACE,
-    LifeReadContextGroupTool,
     archive_context_groups,
     build_group_manifest,
     current_checkpoint_data,
+    read_context_group_archive,
 )
 from plugins.life_engine.service.event_bus import LifeEventBus
 from plugins.life_engine.service.event_handler import LifeEngineMessageCollectorHandler
@@ -247,28 +246,13 @@ async def _checkpoint(chatter: LifeChatter, response: Any, continuity: str):
 
 
 async def _archive_text(plugin: Any, group_ref: str) -> str:
-    tool = LifeReadContextGroupTool.__new__(LifeReadContextGroupTool)
-    tool.plugin = plugin
-    offset = 0
-    chunks: list[str] = []
-    for _ in range(100):
-        ok, page = await tool.execute(group_ref, offset_bytes=offset, max_bytes=257)
-        assert ok, page
-        assert page["group_ref"] == group_ref
-        assert page["offset_bytes"] == offset
-        assert page["delivered_bytes"] == len(page["content"].encode("utf-8"))
-        assert page["delivered_bytes"] <= 257
-        chunks.append(page["content"])
-        if page["complete"]:
-            exact = "".join(chunks)
-            assert len(exact.encode("utf-8")) == page["original_bytes"]
-            assert hashlib.sha256(exact.encode("utf-8")).hexdigest() == (
-                group_ref.removeprefix("ctxg_")
-            )
-            return exact
-        assert page["next_offset_bytes"] > offset
-        offset = page["next_offset_bytes"]
-    raise AssertionError("exact context archive pagination did not terminate")
+    archive = await read_context_group_archive(
+        group_ref,
+        service=plugin.service,
+        workspace_path=plugin.config.settings.workspace_path,
+    )
+    return canonical_json(archive["record"])
+
 
 
 async def test_same_chain_raw_memory_two_checkpoints_and_fresh_recall(
@@ -385,8 +369,6 @@ async def test_same_chain_raw_memory_two_checkpoints_and_fresh_recall(
             query="MINIMAL-RAW-A",
             cross_stream=True,
             include_pending=False,
-            context_before=0,
-            context_after=0,
             max_bytes=8192,
         )
         assert ok, result

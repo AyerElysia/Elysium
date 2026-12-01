@@ -588,28 +588,26 @@ class TestConsciousnessManifestContracts:
         assert CONSCIOUSNESS_TOOL_MANIFESTS["memory_witness"] == []
 
     def test_chat_manifest_contains_deep_memory_and_platform_capabilities(
-        self, registered_minecraft_extension,
+        self, registered_test_scene_extension,
     ) -> None:
         manifest = set(get_tool_manifest("chat"))
         assert {
             "tool-recall_context",
             "tool-nucleus_search_memory",
-            "tool-nucleus_read_memory_boundary",
-            "tool-nucleus_capability_call",
             "tool-nucleus_relations",
             "action-life_send_file",
             "action-life_send_image",
             "action-life_send_voice",
             "tool-recognize_voice",
-            "tool-nucleus_save_media",
             "tool-platform_action",
-            "tool-nucleus_minecraft",
+            *registered_test_scene_extension.chat_tools,
         } <= manifest
         assert {
             "tool-nucleus_relate_file",
             "tool-nucleus_view_relations",
             "tool-nucleus_forget_relation",
             "tool-nucleus_memory_stats",
+            "tool-nucleus_save_media",
             "action-record_inner_monologue",
             "action-report_state",
             "tool-inner_query",
@@ -629,11 +627,11 @@ class TestConsciousnessManifestContracts:
         assert "tool-conversation_evidence" in manifest
         assert "tool-fetch_chat_history" not in manifest
 
-    @pytest.mark.parametrize("kind", ["chat", "minecraft", "livestream"])
+    @pytest.mark.parametrize("kind", ["chat", "independent_test_scene", "livestream"])
     def test_visible_expression_manifests_retire_standalone_think_action(
         self,
         kind: str,
-        registered_minecraft_extension,
+        registered_test_scene_extension,
     ) -> None:
         assert "action-life_send_text" in get_tool_manifest(kind)
         assert "action-think" not in get_tool_manifest(kind)

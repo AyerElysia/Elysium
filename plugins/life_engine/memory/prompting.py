@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
 import re
 
 from ..constants import (
     MEMORY_CHATTER_MAX_ACTIVE_ITEMS,
     MEMORY_CHATTER_MAX_DURABLE_ITEMS,
-    MEMORY_MAINTENANCE_INTERVAL_HOURS,
     MEMORY_MAX_DURABLE_ITEMS,
     MEMORY_MAX_FADING_ITEMS,
     MEMORY_PROMPT_SOFT_LIMIT_BYTES,
@@ -140,28 +138,6 @@ def build_memory_write_warning(path: str, content: str) -> str | None:
             "请确认不是意外覆盖整个记忆文档"
         )
     return None
-
-
-def should_emit_memory_maintenance_prompt(
-    data: MemoryPromptData,
-    last_prompt_at: str | None,
-    *,
-    now: datetime | None = None,
-) -> bool:
-    """判断当前是否应该再次向心跳注入 MEMORY 维护任务。"""
-    if not data.needs_maintenance:
-        return False
-
-    if not last_prompt_at:
-        return True
-
-    try:
-        last_dt = datetime.fromisoformat(last_prompt_at)
-    except ValueError:
-        return True
-
-    current = now or datetime.now().astimezone()
-    return current - last_dt >= timedelta(hours=MEMORY_MAINTENANCE_INTERVAL_HOURS)
 
 
 def _parse_sections(text: str) -> dict[str, MemorySection]:

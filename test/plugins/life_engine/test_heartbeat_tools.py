@@ -8,7 +8,10 @@ import pytest
 
 from plugins.life_engine.learning.tools import LEARNING_TOOLS
 from plugins.life_engine.service.core import LifeEngineService
-from plugins.life_engine.service.tool_manifests import HEARTBEAT_TOOL_NAMES
+from plugins.life_engine.service.tool_manifests import (
+    HEARTBEAT_TOOL_NAMES,
+    LIFE_ENGINE_INTERNAL_MANIFEST,
+)
 from src.kernel.llm import ToolRegistry
 
 
@@ -28,7 +31,7 @@ def test_heartbeat_pool_matches_allowlist_exactly(enabled: bool) -> None:
     assert "nucleus_learn" not in names
     assert "nucleus_write_narrative" not in names
     assert "author_self_continuity_checkpoint" not in names
-    assert "read_context_group" in names
+    assert "read_context_group" not in names
     assert "nucleus_web_search" in names
     assert "nucleus_browser_fetch" in names
     banned = {
@@ -52,7 +55,10 @@ def test_heartbeat_pool_matches_allowlist_exactly(enabled: bool) -> None:
     schema_names = [tool.to_schema()["function"]["name"] for tool in tools]
     assert "tool-nucleus_learn" not in schema_names
     assert "action-author_self_continuity_checkpoint" not in schema_names
-    assert "tool-read_context_group" in schema_names
+    assert "bash" in schema_names
+    assert "bash" in LIFE_ENGINE_INTERNAL_MANIFEST
+    assert "tool-bash" not in LIFE_ENGINE_INTERNAL_MANIFEST
+    assert "tool-read_context_group" not in schema_names
     assert "tool-nucleus_web_search" in schema_names
     assert "tool-nucleus_browser_fetch" in schema_names
     assert "tool-nucleus_reflect_now" not in schema_names
@@ -65,32 +71,9 @@ def test_learning_tool_classes_still_exist_outside_heartbeat() -> None:
     assert "nucleus_learn" not in names
 
 
-def test_heartbeat_idle_strips_tool_prefix_for_todo() -> None:
-    assert (
-        LifeEngineService._heartbeat_tool_call_counts_as_activity(
-            "nucleus_todo",
-            {"action": "list"},
-        )
-        is False
-    )
-    assert (
-        LifeEngineService._heartbeat_tool_call_counts_as_activity(
-            "tool-nucleus_todo",
-            {"action": "write"},
-        )
-        is True
-    )
-    assert (
-        LifeEngineService._heartbeat_tool_call_counts_as_activity(
-            "nucleus_rest_heartbeat",
-            {},
-        )
-        is False
-    )
-
-
 @pytest.mark.parametrize(
-    "name", ["tool-nucleus_bash", "tool-nucleus_learn", "tool-nucleus_write_narrative"],
+    "name",
+    ["tool-nucleus_bash", "tool-nucleus_learn", "tool-nucleus_write_narrative", "tool-nucleus_todo"],
 )
 async def test_unknown_heartbeat_tool_fails_closed(name: str) -> None:
     service = LifeEngineService.__new__(LifeEngineService)
@@ -114,7 +97,6 @@ def test_heartbeat_tool_prefix_resolves_resident_schema() -> None:
     for cls in service._get_nucleus_tools():
         registry.register(cls)
 
-    todo_cls = service._resolve_heartbeat_tool_class(registry, "nucleus_todo")
     prefixed = service._resolve_heartbeat_tool_class(
         registry,
         "tool-nucleus_proactive_query",
@@ -123,6 +105,9 @@ def test_heartbeat_tool_prefix_resolves_resident_schema() -> None:
         registry,
         "nucleus_proactive_query",
     )
-    assert todo_cls is not None
     assert prefixed is not None
     assert bare is prefixed
+    bash = service._resolve_heartbeat_tool_class(registry, "bash")
+    assert bash is not None
+    assert bash.to_schema()["function"]["name"] == "bash"
+    assert "life_engine_internal" in bash.chatter_allow

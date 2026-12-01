@@ -11,9 +11,6 @@ from plugins.life_engine.memory.boundary import (
     MemoryBoundaryRepository,
     MemoryBoundarySegment,
 )
-from plugins.life_engine.memory.continuity_delivery import (
-    ContinuityCandidateDeliveryCoordinator,
-)
 from plugins.life_engine.memory.continuity_health import (
     collect_continuity_memory_health,
 )
@@ -167,7 +164,6 @@ async def test_continuity_health_proves_every_exact_boundary_link(tmp_path) -> N
     health = await collect_continuity_memory_health(
         subject_store=_SubjectStore(contents),  # type: ignore[arg-type]
         living_store=living,
-        delivery_coordinator=ContinuityCandidateDeliveryCoordinator(),
     )
 
     assert health["status"] == "healthy"
@@ -175,7 +171,6 @@ async def test_continuity_health_proves_every_exact_boundary_link(tmp_path) -> N
     assert health["verified_boundary_count"] == 1
     assert health["broken_boundary_count"] == 0
     assert health["automatic_importance_judgment"] is False
-    assert health["delivery"]["pending_pages"] == 0
     await memory.close()
 
 
@@ -198,7 +193,6 @@ async def test_continuity_health_reports_hash_drift_without_content(tmp_path) ->
     health = await collect_continuity_memory_health(
         subject_store=_SubjectStore(contents),  # type: ignore[arg-type]
         living_store=living,
-        delivery_coordinator=ContinuityCandidateDeliveryCoordinator(),
     )
 
     assert health["status"] == "degraded"
@@ -231,7 +225,6 @@ async def test_continuity_health_proves_exact_subject_source_version(tmp_path) -
     health = await collect_continuity_memory_health(
         subject_store=_SubjectStore(contents),  # type: ignore[arg-type]
         living_store=living,
-        delivery_coordinator=ContinuityCandidateDeliveryCoordinator(),
     )
 
     assert health["status"] == "healthy"
@@ -268,7 +261,6 @@ async def test_continuity_health_degrades_when_subject_source_is_unreachable(
     health = await collect_continuity_memory_health(
         subject_store=_SubjectStore(contents),  # type: ignore[arg-type]
         living_store=living,
-        delivery_coordinator=ContinuityCandidateDeliveryCoordinator(),
     )
 
     assert health["status"] == "degraded"
@@ -306,7 +298,6 @@ async def test_continuity_health_degrades_when_subject_source_hash_drifts(
     health = await collect_continuity_memory_health(
         subject_store=_SubjectStore(contents),  # type: ignore[arg-type]
         living_store=living,
-        delivery_coordinator=ContinuityCandidateDeliveryCoordinator(),
     )
 
     assert health["status"] == "degraded"
@@ -334,7 +325,6 @@ async def test_continuity_health_fails_closed_on_subject_revision_drift() -> Non
     health = await collect_continuity_memory_health(
         subject_store=store,  # type: ignore[arg-type]
         living_store=SimpleNamespace(),  # type: ignore[arg-type]
-        delivery_coordinator=ContinuityCandidateDeliveryCoordinator(),
     )
 
     assert health["status"] == "failed"

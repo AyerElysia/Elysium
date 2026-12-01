@@ -329,31 +329,6 @@ class OpportunityRuntime:
         )
         return {"authority_committed": True, "opportunity": asdict(result)}
 
-    async def call(
-        self,
-        capability_id: str,
-        operation: str,
-        arguments: Mapping[str, Any],
-        caller: OpportunityCaller,
-    ) -> Any:
-        self._require_open()
-        await self._check_actor(caller.actor_consciousness_instance_id)
-        binding = await self.stores.authority.get_provider(capability_id)
-        if binding is None or binding.status != ProviderStatus.ENABLED:
-            raise PermissionError("OpportunityCapabilityNotEnabled")
-        descriptor = self.catalog.require(capability_id)
-        if descriptor.package_sha256 != binding.descriptor_sha256:
-            raise RuntimeError("OpportunityCapabilityPackageChanged")
-        # Registry owns execution admission and cancellation. Holding the
-        # management lock over an LLM call would prevent pause/uninstall and
-        # deadlock a self-awakening capability managing its own registration.
-        return await self.registry.execute(
-            capability_id,
-            operation,
-            arguments,
-            caller_context=caller,
-        )
-
     async def query(
         self,
         *,
@@ -364,7 +339,6 @@ class OpportunityRuntime:
         max_bytes: int = 8192,
         limit: int = 20,
         revision: int = 0,
-        operation: str = "",
         family: str = "registration",
         actor_consciousness_instance_id: str,
     ) -> dict[str, Any]:
@@ -376,32 +350,7 @@ class OpportunityRuntime:
         # Conservative serialized-byte headroom; every final result is checked.
         page_limit = min(limit, max(1, (max_bytes - 512) // 2200))
         authority = self.stores.authority
-        if resource == "protocol":
-            from .protocol import describe_protocol
-
-            result = describe_protocol(record_id)
-        elif resource == "operation_schema":
-            from .native_dispatch import describe_operation_schema
-
-            descriptor = self.catalog.require(record_id)
-            if not descriptor.declares_operation(operation):
-                raise PermissionError("OpportunityOperationNotDeclared")
-            schema = describe_operation_schema(record_id, operation)
-            result = _artifact_chunk(
-                canonical_json(schema).encode("utf-8"),
-                offset_bytes,
-                max(4, (max_bytes - 1024) // 6),
-            )
-            result.update(
-                {
-                    "capability_id": record_id,
-                    "operation": operation,
-                    "encoding": "canonical_json_utf8",
-                    "origin": "engineering_operation_schema",
-                    "grants_permission": False,
-                }
-            )
-        elif resource == "catalog":
+        if resource == "catalog":
             descriptors = [
                 item
                 for item in self.catalog.list_descriptors()

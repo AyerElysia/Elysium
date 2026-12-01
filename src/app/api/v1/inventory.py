@@ -510,7 +510,7 @@ POST /api/v1/admin/commitments/schedules/{record_id}:resume
             "commitments:suggest",
         ),
         resource_authorization="要求全能管理员；建议留在主体权威外，pause／resume 只控制技术执行",
-        anchor="plugins/life_engine/tools/todo_tools.py 与 schedule_tools.py；需新增只读 facade",
+        anchor="src/app/api/v1/p312_runtime.py 的只读历史 TODO 和现行日程／建议入口",
     ),
     *_contracts(
         """

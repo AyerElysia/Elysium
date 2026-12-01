@@ -370,10 +370,6 @@ async def test_memory_behavior_health_combines_witness_and_continuity(
             }
 
     monkeypatch.setattr(
-        "plugins.life_engine.memory.boundary_resolver.get_memory_boundary_recall_coordinator",
-        lambda: _IdleRecallDelivery("memory_recall_exact_delivery"),
-    )
-    monkeypatch.setattr(
         "plugins.life_engine.memory.recall_delivery.get_memory_search_recall_delivery_coordinator",
         lambda: _IdleRecallDelivery("memory_search_recall_delivery"),
     )
@@ -384,9 +380,10 @@ async def test_memory_behavior_health_combines_witness_and_continuity(
     assert snapshot["backlog"] == 5
     assert snapshot["last_success_at"] == "2026-08-12T00:00:00+00:00"
     assert snapshot["continuity"]["verified_boundary_count"] == 4
-    assert snapshot["recall_delivery"]["boundary"]["component"] == (
-        "memory_recall_exact_delivery"
-    )
+    assert snapshot["recall_delivery"]["boundary"] == {
+        "status": "disabled",
+        "pending_count": 0,
+    }
     assert snapshot["recall_delivery"]["search"]["component"] == (
         "memory_search_recall_delivery"
     )
@@ -758,53 +755,6 @@ async def test_selected_storage_skips_local_subject_validation(
     await service._validate_local_subject_authority()
 
     assert not any(tmp_path.iterdir())
-
-
-async def test_memory_maintenance_prompt_emits_once_per_interval(tmp_path: Path) -> None:
-    """MEMORY 超限时，维护提醒只在机会页 exact receipt 后进入冷却。"""
-    (tmp_path / "SOUL.md").write_text("SOUL_CONTENT", encoding="utf-8")
-    (tmp_path / "USER.md").write_text("USER_CONTENT", encoding="utf-8")
-    oversize_item = "很长的叙事内容" * 80
-    (tmp_path / "MEMORY.md").write_text(
-        "\n".join(
-            [
-                "# 值得记住的事",
-                "",
-                "### Durable（持久）",
-                *(f"- {oversize_item}{i}" for i in range(90)),
-            ]
-        ),
-        encoding="utf-8",
-    )
-    service = _make_service(tmp_path)
-    bus = service._opportunity_bus
-
-    first = await bus.collect_and_render()
-    assert first is not None
-    assert "memory:maintenance" in first.text
-    assert "MEMORY.md" in first.text or "结构压力" in first.text
-    assert service._last_memory_maintenance_prompt_at is None
-
-    second = await bus.collect_and_render()
-    assert second is not None
-    assert "memory:maintenance" in second.shown_ids
-    assert await bus.commit_page_delivery(
-        second.delivery_id,
-        EffectiveContextReceipt(
-            delivery_id=second.delivery_id,
-            exact_present=True,
-            expected_utf8_bytes=32,
-            expected_sha256="b" * 64,
-            effective_utf8_bytes=32,
-            effective_sha256="b" * 64,
-            part_kind="text",
-        ),
-    )
-    assert service._last_memory_maintenance_prompt_at is not None
-
-    third = await bus.collect_and_render()
-    if third is not None:
-        assert "memory:maintenance" not in third.shown_ids
 
 
 async def test_enqueue_direct_message_appends_pending_event(tmp_path: Path) -> None:

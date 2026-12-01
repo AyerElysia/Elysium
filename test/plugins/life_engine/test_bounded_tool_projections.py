@@ -513,17 +513,16 @@ async def test_file_grep_pages_are_bounded_and_reject_changed_files(
 
     ok, first = await tool.execute(
         pattern="needle",
-        output_mode="content",
         max_results=20,
     )
     assert ok is True
     assert isinstance(first, dict)
     _assert_exact_budget(first, CORE_TOOL_RESULT_MAX_BYTES)
     assert first["continuation"]
+    assert first["output_mode"] == "content"
 
     ok, second = await tool.execute(
         pattern="needle",
-        output_mode="content",
         max_results=20,
         continuation=first["continuation"],
     )
@@ -541,7 +540,6 @@ async def test_file_grep_pages_are_bounded_and_reject_changed_files(
     )
     ok, error = await tool.execute(
         pattern="needle",
-        output_mode="content",
         max_results=20,
         continuation=first["continuation"],
     )
@@ -605,7 +603,7 @@ async def test_file_grep_files_with_matches_counts_files_not_lines(
 
     ok, payload = await tool.execute(
         pattern=".",
-        glob="2026-08*.md,2026-09*.md",
+        include="2026-08*.md,2026-09*.md",
         output_mode="files_with_matches",
         max_results=20,
     )
@@ -656,7 +654,7 @@ async def test_file_grep_max_depth_stays_in_one_directory(tmp_path: Path) -> Non
 
     ok, payload = await tool.execute(
         pattern="needle",
-        max_depth=1,
+        filters={"max_depth": 1},
         output_mode="files_with_matches",
     )
     assert ok is True
@@ -676,7 +674,7 @@ async def test_file_grep_exclude_glob_skips_directory_prefix(tmp_path: Path) -> 
 
     ok, payload = await tool.execute(
         pattern="needle",
-        exclude_glob="diaries/witness",
+        filters={"exclude_glob": "diaries/witness"},
         output_mode="files_with_matches",
     )
     assert ok is True
@@ -698,7 +696,7 @@ async def test_file_grep_modified_after_and_fixed_string(tmp_path: Path) -> None
 
     ok, payload = await tool.execute(
         pattern="needle",
-        modified_after="2026-01-01",
+        filters={"modified_after": "2026-01-01"},
         output_mode="files_with_matches",
     )
     assert ok is True
@@ -710,12 +708,49 @@ async def test_file_grep_modified_after_and_fixed_string(tmp_path: Path) -> None
     dotted.write_text("a.b\nplain\n", encoding="utf-8")
     ok, literal = await tool.execute(
         pattern=".",
-        glob="dot.md",
+        include="dot.md",
         fixed_string=True,
         output_mode="content",
-        sort="name",
+        filters={"sort": "name"},
     )
     assert ok is True
     assert isinstance(literal, dict)
     assert literal["total_files"] == 1
     assert literal["results"][0]["match_count"] == 1
+
+
+
+@pytest.mark.asyncio
+async def test_dsh_grep_include_supports_braces_and_preserves_workspace_scope(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for name in ("note.md", "note.txt", "listed.log", "excluded.rst"):
+        (workspace / name).write_text("before\nneedle\nafter\n", encoding="utf-8")
+    hidden = workspace / ".hidden"
+    hidden.mkdir()
+    (hidden / "note.md").write_text("needle", encoding="utf-8")
+    outside = tmp_path / "outside.md"
+    outside.write_text("needle", encoding="utf-8")
+    try:
+        (workspace / "outside.md").symlink_to(outside)
+    except (NotImplementedError, OSError):
+        pass
+
+    tool = LifeEngineGrepFileTool(plugin=_workspace_plugin(workspace))
+    ok, result = await tool.execute(
+        "needle", include="*.{md,{txt,rst}},listed.log",
+        context_lines=1, filters={"exclude_glob": "*.rst"}
+    )
+    assert ok, result
+    assert [item["path"] for item in result["results"]] == [
+        "listed.log", "note.md", "note.txt"
+    ]
+    assert result["results"][0]["matches"][0] == {
+        "line": 2, "content": "needle",
+        "context_before": ["1: before"], "context_after": ["3: after"]
+    }
+    ok, result = await tool.execute("needle", path="note.txt", include="*.md")
+    assert ok, result
+    assert result["total_files"] == 0

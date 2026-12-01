@@ -156,7 +156,7 @@ class LifeEngineBashTool(BaseTool):
         "可用 Python 和常见命令处理计算、管道与临时文件。工作区每次调用重新创建，"
         "运行环境无外网。爱莉的持久文件请用专用文件工具。"
     )
-    chatter_allow: list[str] = ["life_chatter"]
+    chatter_allow: list[str] = ["life_chatter", "life_engine_internal"]
     auto_reason_parameter: ClassVar[bool] = False
 
     @classmethod

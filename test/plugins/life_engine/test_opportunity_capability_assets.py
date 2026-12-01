@@ -91,16 +91,6 @@ EXPECTED_PACKAGES = {
         "operations": ("opportunity.schedule", "opportunity.query"),
         "dependencies": ("life.subconscious", "life.timeline"),
     },
-    "todo_reminder": {
-        "capability_id": "life.todo_reminder",
-        "provider_kind": "todo_reminder",
-        "operations": ("nucleus_todo",),
-        "dependencies": (
-            "life.presence",
-            "life.timeline",
-            "life.todo_board",
-        ),
-    },
 }
 
 

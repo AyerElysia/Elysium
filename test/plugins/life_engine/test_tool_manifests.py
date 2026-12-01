@@ -14,18 +14,22 @@ import pytest
 
 from plugins.life_engine.service.tool_manifests import get_tool_manifest
 from plugins.life_engine.tools import ALL_TOOLS
+from plugins.life_engine.tools.dsh_file_contract import (
+    DSH_FILE_TOOL_NAMES,
+    LEGACY_FILE_TOOL_NAMES,
+)
 
 # 与 chatter.py `_build_primary_tool_guide` 核心工具文案对齐（注册名 = schema 名）
 _CHAT_GUIDE_TOOLS = {
     "bash",
-    "tool-nucleus_read_file",
-    "tool-nucleus_grep_file",
-    "tool-nucleus_edit_file",
+    "read",
+    "grep",
+    "edit",
+    "write",
     "tool-nucleus_apply_patch",
-    "tool-nucleus_glob_file",
+    "glob",
     "tool-nucleus_web_search",  # 联网搜索公开网页
     "tool-nucleus_browser_fetch",  # 打开 URL 提取正文
-    "tool-nucleus_todo",  # TODO 板
     "action-life_send_text",  # 发送文字给用户
     "action-life_pass_and_wait",  # 结束本轮
     "tool-nucleus_proactive_query",
@@ -53,19 +57,19 @@ def test_chat_manifest_contains_file_tools() -> None:
     """文件读写/搜索类基础能力必须在 chat 清单（读日记/搜索 workspace 依赖它们）。"""
     chat = set(get_tool_manifest("chat"))
     required = {
-        "tool-nucleus_grep_file",
-        "tool-nucleus_read_file",
+        "grep",
+        "read",
         "tool-nucleus_list_files",
-        "tool-nucleus_edit_file",
+        "edit",
         "tool-nucleus_apply_patch",
-        "tool-nucleus_glob_file",
-        "tool-nucleus_write_file",
+        "glob",
+        "write",
     }
     missing = required - chat
     assert not missing, f"chat manifest 缺少文件类工具: {sorted(missing)}"
     names = {tool.tool_name for tool in ALL_TOOLS}
     assert "nucleus_apply_patch" in names
-    assert "nucleus_glob_file" in names
+    assert "glob" in names
 
 
 @pytest.mark.parametrize("kind", ["chat", "livestream", "voice_live", "memory_witness"])
@@ -73,7 +77,11 @@ def test_manifest_kind_declared(kind: str) -> None:
     """已声明的意识类型必须能取到清单（未声明的 kind 抛 KeyError 是设计）。"""
     manifest = get_tool_manifest(kind)
     assert isinstance(manifest, list)
-    assert all(name == "bash" or name.startswith(("tool-", "action-")) for name in manifest)
+    assert all(
+        name in DSH_FILE_TOOL_NAMES or name == "bash"
+        or name.startswith(("tool-", "action-"))
+        for name in manifest
+    )
 
 
 @pytest.mark.parametrize("kind", ["chat", "livestream", "voice_live"])
@@ -103,13 +111,19 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
         "nucleus_download", "life_run_agent", "nucleus_schedule",
         "nucleus_learn", "nucleus_write_narrative",
         "nucleus_mkdir", "nucleus_run_agent", "inspect_media", "nucleus_view_screen",
-        "nucleus_proactive_command", "inner_dialogue", "nucleus_bash",
+        "nucleus_proactive_command", "inner_dialogue",
+        "nucleus_web", "nucleus_batch_fetch", "nucleus_deep_research",
+        "nucleus_bash", "nucleus_todo", "nucleus_save_media",
+        "nucleus_read_memory_boundary", "nucleus_memory_continuity_review", "read_context_group",
+        "nucleus_opportunity_query", "nucleus_opportunity_command", "nucleus_capability_call",
+        *LEGACY_FILE_TOOL_NAMES,
     }
-    assert {f"tool-{name}" for name in retired}.isdisjoint(get_tool_manifest("chat"))
+    for kind in ("chat", "livestream", "voice_live", "memory_witness"):
+        assert {f"tool-{name}" for name in retired}.isdisjoint(get_tool_manifest(kind))
     heartbeat = {tool.tool_name for tool in heartbeat_tool_classes()}
     assert retired.isdisjoint(heartbeat)
-    assert "bash" not in heartbeat
-    assert "nucleus_glob_file" in heartbeat
+    assert "bash" in heartbeat
+    assert "glob" in heartbeat
     assert "life_send_to" not in heartbeat
 
     manifest = json.loads(Path("plugins/life_engine/manifest.json").read_text(encoding="utf-8"))
@@ -126,7 +140,7 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
     }
     assert "life_send_to" in names
     assert retired.isdisjoint(names)
-    assert {"bash", "nucleus_appointment", "nucleus_glob_file", "nucleus_save_media", "recognize_voice"} <= names
+    assert {"bash", "nucleus_appointment", "glob", "recognize_voice"} <= names
 
 
 def test_stream_bound_wake_and_followup_are_not_registered() -> None:
@@ -141,7 +155,6 @@ def test_stream_bound_wake_and_followup_are_not_registered() -> None:
     assert "nucleus_manage_autonomy_intent" not in component_names
     assert "nucleus_browser_fetch" in component_names
     assert "nucleus_web_search" in component_names
-    assert "nucleus_web" not in component_names
 
 
 @pytest.mark.parametrize(
@@ -166,6 +179,7 @@ def test_grep_sort_enum_has_no_empty_value() -> None:
     from plugins.life_engine.tools.grep_tools import LifeEngineGrepFileTool
 
     schema = LifeEngineGrepFileTool.to_schema()
-    enum = schema["function"]["parameters"]["properties"]["sort"]["enum"]
+    fields = schema["function"]["parameters"]["properties"]
+    enum = fields["filters"]["properties"]["sort"]["enum"]
     assert "" not in enum
     assert enum[0] == "auto"

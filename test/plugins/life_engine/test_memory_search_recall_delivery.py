@@ -474,7 +474,7 @@ async def test_heartbeat_registers_and_commits_search_delivery(
         response
     )
     delivery_id = payload["recall_delivery_binding"]["delivery_id"]
-    assert deliveries == (("search", delivery_id),)
+    assert deliveries == (delivery_id,)
     expected = response.registrations[delivery_id][0]
     response.receipts[delivery_id] = _exact_receipt(expected, delivery_id)
 

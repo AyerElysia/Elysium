@@ -177,7 +177,7 @@ async def test_life_chatter_system_prompt_includes_memory_and_chatter_tools_not_
     assert "nucleus_apply_patch" in LifeChatter._build_primary_tool_guide()
     assert "`bash`" in LifeChatter._build_primary_tool_guide()
     assert "nucleus_bash" not in LifeChatter._build_primary_tool_guide()
-    assert "nucleus_glob_file" in LifeChatter._build_primary_tool_guide()
+    assert "`glob`" in LifeChatter._build_primary_tool_guide()
     assert "需要的轻量思考应在当前模型决策内完成" in prompt
     assert "普通回复直接调用 `action-life_send_text`" in prompt
     assert "一次能完成的事拆成两次模型调用" in prompt

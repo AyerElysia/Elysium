@@ -85,7 +85,7 @@ def _message(
 def test_virtual_send_includes_operator_platforms() -> None:
     assert MessageSender._should_use_virtual_send(Message(platform="live"))
     assert MessageSender._should_use_virtual_send(Message(platform="game.sts2.operator"))
-    assert MessageSender._should_use_virtual_send(Message(platform="game.minecraft.operator"))
+    assert not MessageSender._should_use_virtual_send(Message(platform="game.minecraft.operator"))
     assert not MessageSender._should_use_virtual_send(Message(platform="qq"))
 
 

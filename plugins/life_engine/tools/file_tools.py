@@ -50,10 +50,13 @@ from .bounded_projection import (
     resolve_tool_result_budget,
     sha256_json,
 )
+from .dsh_file_contract import DSHFileTool
+from .file_glob_patterns import expand_glob_patterns, match_glob_patterns
 from .managed_file_reads import read_managed_file_view
 from .managed_files import (
     FileSnapshot,
     ManagedFileSession,
+    parse_file_reference,
     pin_file_continuation,
     selected_file_session,
     split_file_continuation,
@@ -66,6 +69,7 @@ _GLOB_IGNORE_DIRS = {".memory", "__pycache__", ".git", ".svn", "node_modules"}
 
 _MEMORY_READ_MAX_BYTES = DEFAULT_MAX_DOCUMENT_BYTES
 DEFAULT_READ_LINE_LIMIT = 80
+_DSH_GLOB_CURSOR_PREFIX = "gfc1."
 _SUBJECT_AUTHORITY_PATHS = frozenset({"SOUL.md", "USER.md", "MEMORY.md"})
 _PROACTIVE_PATH_DEFAULTS = {
     "local_database_path": "runtime/proactive/proactive.sqlite3",
@@ -118,6 +122,10 @@ def _list_glob_matches(rel_path: str, name: str, glob: str) -> bool:
         )
         for pattern in patterns
     )
+
+
+def _glob_path_hidden(relative_path: Path) -> bool:
+    return any(part.startswith(".") or part in _GLOB_IGNORE_DIRS for part in relative_path.parts)
 
 
 def select_read_line_window(
@@ -722,6 +730,7 @@ async def _execute_managed_write(
     expected_version: str,
     old_text: str | None = None,
     replace_all: bool = False,
+    allow_numbered_text: bool = True,
 ) -> tuple[bool, str | dict[str, Any]] | None:
     try:
         session = selected_file_session(tool, _plugin_life_service(tool.plugin))
@@ -736,7 +745,9 @@ async def _execute_managed_write(
         origin = await session.origin()
         occurrence = session.occurrence(origin[0], origin[1])
         request = {
-            "tool": tool.tool_name, "path": session.relative(target),
+            # Persisted operation identity predates the model-facing rename.
+            "tool": "nucleus_edit_file" if old_text is not None else "nucleus_write_file",
+            "path": session.relative(target),
             "content": content, "encoding": encoding, "reason": reason,
             "expected_version": expected_version, "old_text": old_text,
             "replace_all": replace_all,
@@ -753,7 +764,7 @@ async def _execute_managed_write(
                 before = snapshot.content.decode(encoding)
                 search = old_text
                 count = before.count(search)
-                if count == 0:
+                if count == 0 and allow_numbered_text:
                     stripped = strip_read_line_prefixes(old_text)
                     if stripped is not None:
                         search = stripped
@@ -818,7 +829,7 @@ def _bounded_file_batch_receipt(tool: Any, payload: dict[str, Any]) -> dict[str,
     compact = dict(payload)
     captures = compact.pop("legacy_captures", [])
     compact["legacy_capture_count"] = len(captures)
-    compact["receipt_details"] = "read_file view=operation with each occurrence_id returns its immutable receipt"
+    compact["receipt_details"] = "read view=operation with file_path and each occurrence_id returns its immutable receipt"
     if "files" in compact:
         compact["files"] = [
             {
@@ -1024,73 +1035,30 @@ async def _execute_managed_patch(
         return ok, _bounded_file_batch_receipt(tool, failure)
 
 
-class LifeEngineReadFileTool(BaseTool):
-    """读取文件内容工具。"""
-
-    tool_name: str = "nucleus_read_file"
-    tool_description: str = (
-        "读取你私人空间中的文件内容。"
-        "\n\n"
-        "**何时使用：**\n"
-        "- ✓ 回顾自己写过的日记、笔记、计划\n"
-        "- ✓ 查看某个文件的具体内容\n"
-        "- ✓ 在编辑文件前，先读取确认内容\n"
-        "\n"
-        "**何时不用：**\n"
-        "- ✗ 不知道文件路径 → 先用 nucleus_list_files 或 nucleus_grep_file 找\n"
-        "- ✗ 想搜索内容关键词 → 用 nucleus_grep_file\n"
-        "\n"
-        "**怎么读，由你决定：**\n"
-        "- 默认只读 80 行（文件开头）。不是全文。\n"
-        "- 日记、追加记录看最新一段：`from_end=true`。\n"
-        "- 已经知道大概位置：`offset` 从第几行起，`limit` 读几行。\n"
-        "- 先 `nucleus_grep_file` 要命中行，再按行号读周围。\n"
-        "- 确实要全文：`limit=0`，此时忽略 offset / from_end 并选择整份文件。\n"
-        "- source_selection_truncated 表示行窗口是否遗漏文件开头或结尾；"
-        "truncated/continuation 只描述该窗口的传输分页，不能单独证明全文已读。\n"
-        "- 全文核验需同一版本、完整行范围及完整传输页；用 remaining_lines_before "
-        "/ remaining_lines / next_offset 定位未选行，续传页保持原参数与引用。\n"
-        "\n"
-        "**注意：** 结果每行是 `行号<TAB>正文`。行号只用于定位。"
-        "`nucleus_edit_file` / `nucleus_apply_patch` 的文本必须是去掉行号之后的原文，"
-        "不要把 `12\\t` 这种前缀拷进去。"
-        "受管文件返回 expected_version；修改时原样传回。旧版用 path＋version_id 精确回取，"
-        "或只传完整 file_ref=subject-file:document_id@version_id（不混用其它身份选择器）。"
-        "file_ref 只读固定版本正文，续读时保持同一 file_ref 和读取参数。"
-        "view=history/operations 查版本或操作历史；改名/删除后用 document_id 查原文档。"
-        "view=metadata 可看二进制元信息；view=operation + occurrence_id 可核对提交回执。"
-    )
+class LifeEngineReadFileTool(DSHFileTool):
+    tool_name = "read"
+    tool_description = "读取 UTF-8 文本并返回行号。可读固定历史版本，也可检查文件版本和提交回执。"
     chatter_allow: list[str] = FILE_CHATTER_ALLOW
 
     async def execute(
         self,
-        path: Annotated[str, "相对于工作空间的文件路径；仅用 file_ref 精确读取时省略"] = "",
-        offset: Annotated[int, "从第几行开始读（1-indexed），from_end=true 时忽略"] = 1,
-        limit: Annotated[
-            int,
-            "最多读取多少行。默认 80；0 表示全部",
-        ] = DEFAULT_READ_LINE_LIMIT,
-        from_end: Annotated[
-            bool,
-            "true 时从文件末尾往前取 limit 行，适合日记看最新一段",
-        ] = False,
-        encoding: Annotated[str, "文件编码，默认utf-8"] = "utf-8",
-        continuation: Annotated[
-            str,
-            "Optional continuation returned by the previous read page",
-        ] = "",
-        max_bytes: Annotated[
-            int | None,
-            "Optional result byte budget; the task hard cap still applies",
-        ] = None,
-        version_id: Annotated[str, "可选：精确历史 version_id；不填读取当前版本，续读自动固定原版"] = "",
-        view: Annotated[Literal["content", "metadata", "history", "operations", "operation"], "正文、字节元信息、版本历史、操作历史或查询单次提交"] = "content",
-        document_id: Annotated[str, "可选稳定文档身份；改名或删除后查询历史时使用"] = "",
-        occurrence_id: Annotated[str, "view=operation 时传提交回执中的 occurrence_id"] = "",
-        after_recorded_at: Annotated[str, "历史下一数据库页返回的时间游标；先读完 continuation"] = "",
-        after_id: Annotated[str, "与 after_recorded_at 一同原样传回"] = "",
-        history_limit: Annotated[int, "每数据库页最多100个元数据条目，正文仍按 max_bytes 分页"] = 50,
-        file_ref: Annotated[str, "可选完整 subject-file:document_id@version_id；仅正文，不能混用 path/document_id/version_id"] = "",
+        path: str = "",
+        offset: int = 1,
+        limit: int = DEFAULT_READ_LINE_LIMIT,
+        from_end: bool = False,
+        encoding: str = "utf-8",
+        continuation: str = "",
+        max_bytes: int | None = None,
+        version_id: str = "",
+        view: Literal["content", "metadata", "history", "operations", "operation"] = "content",
+        document_id: str = "",
+        occurrence_id: str = "",
+        after_recorded_at: str = "",
+        after_id: str = "",
+        history_limit: int = 50,
+        file_ref: str = "",
+        *,
+        file_path: str | None = None,
     ) -> tuple[bool, str | dict]:
         """读取文件内容，支持行号和偏移/限制。
 
@@ -1098,13 +1066,28 @@ class LifeEngineReadFileTool(BaseTool):
             成功返回 (True, {"path": ..., "content": ..., "size": ...})
             失败返回 (False, error_message)
         """
+        reference_selector = ""
+        if file_path is not None:
+            if path or file_ref or document_id or version_id:
+                return False, "ManagedFileReferenceSelectorConflict"
+            if not file_path.strip():
+                return False, "FileReadSelectorRequired: provide file_path"
+            if offset < 1 or limit < 0:
+                return False, "FileReadRangeInvalid: offset >= 1 and limit >= 0"
+            if file_path.startswith("subject-file:"):
+                if view == "content":
+                    file_ref = file_path
+                else:
+                    reference_selector = file_path
+            else:
+                path = file_path
         if file_ref and (
             path or document_id or version_id or view != "content"
             or occurrence_id or after_recorded_at or after_id
         ):
             return False, "ManagedFileReferenceSelectorConflict"
-        if not path and not file_ref:
-            return False, "FileReadSelectorRequired: provide path or exact file_ref"
+        if not (path or file_ref or reference_selector):
+            return False, "FileReadSelectorRequired: provide file_path or exact file_ref"
         try:
             session = selected_file_session(self, _plugin_life_service(self.plugin))
             reference_document_id = ""
@@ -1112,6 +1095,24 @@ class LifeEngineReadFileTool(BaseTool):
                 if session is None:
                     return False, "HistoricalFileReadRequiresSelectedStorage"
                 target, reference_document_id, version_id = await session.resolve_reference(file_ref)
+                path = session.relative(target)
+            elif reference_selector:
+                if session is None:
+                    return False, "ManagedFileHistoryRequiresSelectedStorage"
+                exact_reference = reference_selector
+                if "@" not in reference_selector:
+                    document_id, _ = parse_file_reference(
+                        f"{reference_selector}@ver_syntax_only"
+                    )
+                    head = await session.store.get_document_head(document_id)
+                    if head is None:
+                        return False, "ManagedFileDocumentNotFound"
+                    exact_reference = f"{reference_selector}@{head.current_version_id}"
+                target, document_id, resolved_version = await session.resolve_reference(
+                    exact_reference
+                )
+                if "@" in reference_selector:
+                    version_id = resolved_version
                 path = session.relative(target)
             else:
                 valid, result = _resolve_path(self.plugin, path)
@@ -1127,7 +1128,8 @@ class LifeEngineReadFileTool(BaseTool):
                     version_id=version_id, occurrence_id=occurrence_id,
                     after_recorded_at=after_recorded_at, after_id=after_id,
                     history_limit=history_limit, continuation=continuation,
-                    max_bytes=max_bytes,
+                    max_bytes=max_bytes, unified_history_cursor=file_path is not None,
+                    selector=file_path or "",
                 )
             if document_id:
                 return False, "ContentReadUseExactVersionId: resolve document_id with view=metadata first"
@@ -1263,46 +1265,26 @@ class LifeEngineReadFileTool(BaseTool):
             )
             return False, f"读取文件失败: {e}"
         except UnicodeDecodeError as e:
-            return False, f"文件编码错误，请尝试其他编码: {e}"
+            return False, f"文件编码错误: {e}"
         except Exception as e:
             logger.error(f"读取文件失败 {path}: {e}", exc_info=True)
             return False, f"读取文件失败: {e}"
 
 
-class LifeEngineWriteFileTool(BaseTool):
-    """写入文件工具（覆盖）。"""
-
-    tool_name: str = "nucleus_write_file"
-    tool_description: str = (
-        "创建新文件或覆盖已有文件的全部内容。"
-        "\n\n"
-        "**何时使用：**\n"
-        "- ✓ 写一篇新的日记、笔记或计划\n"
-        "- ✓ 创建一个全新的文件\n"
-        "- ✓ 需要完全重写某个文件的内容\n"
-        "\n"
-        "**何时不用：**\n"
-        "- ✗ 只想修改文件中的一小部分 → 用 nucleus_edit_file（更安全、更精准）\n"
-        "- ✗ 不确定文件当前内容 → 先用 nucleus_read_file 确认\n"
-        "受管已有文件必须携带读取返回的 expected_version；commit_status=committed 表示已保存，"
-        "即使 projection 失败也不要改用新请求重复写入，先按 occurrence_id 查回执。\n"
-        "\n"
-        "**⚠️ 注意：** 如果文件已存在，其全部内容会被覆盖。"
-        "修改文件的局部内容，优先使用 nucleus_edit_file。\n"
-        "SOUL.md、USER.md、MEMORY.md、EXISTENCE.md 会固定进入下一轮提示词；"
-        "改它们和改日记一样，由你判断。不要清空 SOUL.md，也不要删除或改名这三份身份文件。\n"
-        "**💡 记忆提示：** 写入新文件后，想一想它和已有文件有没有关联？"
-        "如需由当前主体明确表达关系，请使用 nucleus_relations(action=add)。"
-    )
+class LifeEngineWriteFileTool(DSHFileTool):
+    tool_name = "write"
+    tool_description = "创建或整体替换 UTF-8 文本文件。覆盖受管文件时先读取并带回版本。"
     chatter_allow: list[str] = FILE_CHATTER_ALLOW
 
     async def execute(
         self,
-        path: Annotated[str, "相对于工作空间的文件路径"],
-        content: Annotated[str, "要写入的内容"],
-        encoding: Annotated[str, "文件编码，默认utf-8"] = "utf-8",
-        reason: Annotated[str, "可选：这次写入/覆盖文件的原因，便于未来追溯"] = "",
-        expected_version: Annotated[str, "覆盖已有文件必须原样传入最近读取返回的 expected_version；新文件可留空"] = "",
+        path: str = "",
+        content: str | None = None,
+        encoding: str = "utf-8",
+        reason: str = "",
+        expected_version: str = "",
+        *,
+        file_path: str | None = None,
     ) -> tuple[bool, str | dict]:
         """写入文件（覆盖模式）。
 
@@ -1310,6 +1292,14 @@ class LifeEngineWriteFileTool(BaseTool):
             成功返回 (True, {"path": ..., "size": ..., "created": ...})
             失败返回 (False, error_message)
         """
+        if file_path is not None:
+            if path:
+                return False, "FileWriteSelectorConflict"
+            path = file_path
+        if not path.strip() or content is None:
+            return False, "FileWriteRequiresPathAndContent"
+        if file_path is not None and path.startswith("subject-file:"):
+            return False, "FileMutationRequiresWorkspacePath"
         valid, result = _resolve_path(self.plugin, path)
         if not valid:
             return False, str(result)
@@ -1391,40 +1381,24 @@ class LifeEngineWriteFileTool(BaseTool):
             return False, f"写入文件失败: {e}"
 
 
-class LifeEngineEditFileTool(BaseTool):
-    """编辑文件工具（查找替换）。"""
-
-    tool_name: str = "nucleus_edit_file"
-    tool_description: str = (
-        "精确编辑文件中的特定内容（查找并替换）。"
-        "\n\n"
-        "**何时使用：**\n"
-        "- ✓ 修改文件中的一段具体文字（如改日记中的一句话）\n"
-        "- ✓ 批量重命名文件中的某个词（用 replace_all=True）\n"
-        "\n"
-        "**使用规则：**\n"
-        "- 必须先用 nucleus_read_file 读取文件，确认要替换的内容\n"
-        "- 受管文件同时原样传 expected_version，陈旧读取会被拒绝\n"
-        "- old_text 必须与文件中的内容完全一致（包括缩进），不要包含读结果里的行号前缀\n"
-        "- 如果 old_text 在文件中出现多次且你只想改一处，提供更长的上下文使其唯一\n"
-        "- 用 replace_all=True 可以替换所有出现位置（如重命名变量）\n"
-        "\n"
-        "**何时不用：**\n"
-        "- ✗ 想重写整个文件 → 用 nucleus_write_file\n"
-        "- ✗ 还没看过文件内容 → 先用 nucleus_read_file\n"
-        "- ✗ 一次改多处或不连续片段 → 用 nucleus_apply_patch"
-    )
+class LifeEngineEditFileTool(DSHFileTool):
+    tool_name = "edit"
+    tool_description = "在 UTF-8 文本中逐字匹配并替换。默认要求恰好出现一次。"
     chatter_allow: list[str] = FILE_CHATTER_ALLOW
 
     async def execute(
         self,
-        path: Annotated[str, "相对于工作空间的文件路径"],
-        old_text: Annotated[str, "要查找的原始文本（必须与文件内容完全一致）"],
-        new_text: Annotated[str, "替换后的新文本"],
-        replace_all: Annotated[bool, "是否替换所有出现的位置（默认只替换第一处）"] = False,
-        encoding: Annotated[str, "文件编码，默认utf-8"] = "utf-8",
-        reason: Annotated[str, "可选：这次编辑文件的原因，便于未来追溯"] = "",
-        expected_version: Annotated[str, "原样传入最近读取返回的 expected_version，以拒绝陈旧覆盖"] = "",
+        path: str = "",
+        old_text: str | None = None,
+        new_text: str | None = None,
+        replace_all: bool = False,
+        encoding: str = "utf-8",
+        reason: str = "",
+        expected_version: str = "",
+        *,
+        file_path: str | None = None,
+        old_string: str | None = None,
+        new_string: str | None = None,
     ) -> tuple[bool, str | dict]:
         """编辑文件中的特定内容。
 
@@ -1432,6 +1406,16 @@ class LifeEngineEditFileTool(BaseTool):
             成功返回 (True, {"path": ..., "replacements": ...})
             失败返回 (False, error_message)
         """
+        legacy_call = file_path is None and old_string is None and new_string is None
+        if not legacy_call:
+            if path or old_text is not None or new_text is not None:
+                return False, "FileEditSelectorConflict"
+            path = file_path or ""
+            old_text, new_text = old_string, new_string
+        if not path.strip() or not old_text or new_text is None or old_text == new_text:
+            return False, "FileEditRequiresPathNonemptyOldStringAndDifferentNewString"
+        if not legacy_call and path.startswith("subject-file:"):
+            return False, "FileMutationRequiresWorkspacePath"
         valid, result = _resolve_path(self.plugin, path)
         if not valid:
             return False, str(result)
@@ -1444,7 +1428,7 @@ class LifeEngineEditFileTool(BaseTool):
         managed = await _execute_managed_write(
             self, target, content=new_text, encoding=encoding, reason=reason,
             expected_version=expected_version, old_text=old_text,
-            replace_all=replace_all,
+            replace_all=replace_all, allow_numbered_text=legacy_call,
         )
         if managed is not None:
             return managed
@@ -1461,7 +1445,7 @@ class LifeEngineEditFileTool(BaseTool):
                 content = await asyncio.to_thread(target.read_text, encoding=encoding)
             search_text = old_text
             count = content.count(search_text)
-            if count == 0:
+            if count == 0 and legacy_call:
                 stripped = strip_read_line_prefixes(old_text)
                 if stripped is not None:
                     search_text = stripped
@@ -1470,14 +1454,14 @@ class LifeEngineEditFileTool(BaseTool):
             if count == 0:
                 return False, (
                     "未找到要替换的文本。请确认：\n"
-                    "1. 是否先用 nucleus_read_file 读取了最新内容？\n"
-                    "2. old_text 是否与文件内容完全一致（注意空格和缩进，不要包含行号）？"
+                    "1. 是否先用 read 读取了最新内容？\n"
+                    "2. old_string 是否与文件内容完全一致（注意空格和缩进，不要包含行号）？"
                 )
 
             if count > 1 and not replace_all:
                 return False, (
-                    f"old_text 在文件中出现了 {count} 次，无法确定要替换哪一处。\n"
-                    "请提供更多上下文使 old_text 唯一，或使用 replace_all=True 替换全部。"
+                    f"old_string 在文件中出现了 {count} 次，无法确定要替换哪一处。\n"
+                    "请提供更多上下文使 old_string 唯一，或使用 replace_all=True 替换全部。"
                 )
 
             replacement = new_text
@@ -1569,8 +1553,8 @@ class LifeEngineApplyPatchTool(BaseTool):
         "- ✓ 一次提交里新增、更新、删除、重命名多个文件\n"
         "\n"
         "**何时不用：**\n"
-        "- ✗ 只改一处连续原文 → 用 nucleus_edit_file\n"
-        "- ✗ 整篇覆盖或新建一篇完整文档 → 用 nucleus_write_file\n"
+        "- ✗ 只改一处连续原文 → 用 edit\n"
+        "- ✗ 整篇覆盖或新建一篇完整文档 → 用 write\n"
         "- ✗ 删除或改名 SOUL.md / USER.md / MEMORY.md（改内容可以直接做）\n"
         "\n"
         "**格式：**\n"
@@ -1586,7 +1570,7 @@ class LifeEngineApplyPatchTool(BaseTool):
         "*** Delete File: notes/gone.md\n"
         "*** End Patch\n"
         "```\n"
-        "每个 hunk 必须在文件中唯一匹配。不要把 nucleus_read_file 的行号前缀写进 patch。"
+        "每个 hunk 必须在文件中唯一匹配。不要把 read 的行号前缀写进 patch。"
         "受管已有文件需在 expected_versions 中提供路径到读取版本的映射。"
         "*** Copy to: 与 *** Move to: 互斥；纯复制保留原作者来源并产生新文档身份。"
         "一批路径必须互不重叠；权威提交是同一事务，文件/索引投影可逐项失败，须看每项回执。"
@@ -1800,11 +1784,11 @@ class LifeEngineListFilesTool(BaseTool):
         "- ✓ 需要按名字从旧到新翻档案时，传 sort=\"name\"\n"
         "\n"
         "**截断：** 目录很大时看 truncated / omitted_items / continuation，那一页不是全集。"
-        "不要用 nucleus_grep_file 的 pattern=\".\" 来列目录。\n"
+        "不要用 grep 的 pattern=\".\" 来列目录。\n"
         "\n"
         "**何时不用：**\n"
-        "- ✗ 想搜索文件内容 → 用 nucleus_grep_file\n"
-        "- ✗ 只知道文件名模式、不知道在哪一层 → 用 nucleus_glob_file\n"
+        "- ✗ 想搜索文件内容 → 用 grep\n"
+        "- ✗ 只知道文件名模式、不知道在哪一层 → 用 glob\n"
         "- ✗ 想看文件的大小/修改时间等 → nucleus_list_files 返回的列表已经包含这些信息"
     )
     chatter_allow: list[str] = FILE_CHATTER_ALLOW
@@ -2004,23 +1988,9 @@ class LifeEngineListFilesTool(BaseTool):
             return False, f"列出目录失败: {e}"
 
 
-class LifeEngineGlobFileTool(BaseTool):
-    """按 glob 查找 workspace 文件路径。"""
-
-    tool_name: str = "nucleus_glob_file"
-    tool_description: str = (
-        "按 glob 查找工作区内的文件路径，默认递归，按最近修改时间倒序。"
-        "\n\n"
-        "**何时使用：**\n"
-        "- ✓ 知道文件名模式但不知道目录（如 `**/*.md`、`diaries/2026-09*.md`）\n"
-        "- ✓ 只要路径列表，不要目录浏览\n"
-        "\n"
-        "**何时不用：**\n"
-        "- ✗ 已经知道目录、想看这一层有什么 → 用 nucleus_list_files\n"
-        "- ✗ 要搜文件内容 → 用 nucleus_grep_file\n"
-        "\n"
-        "忽略 .git / .memory / __pycache__ / node_modules 和隐藏路径。"
-    )
+class LifeEngineGlobFileTool(DSHFileTool):
+    tool_name = "glob"
+    tool_description = "按 glob 递归查找工作区文件路径，按最近修改时间排序。"
     chatter_allow: list[str] = FILE_CHATTER_ALLOW
 
     async def execute(
@@ -2054,8 +2024,27 @@ class LifeEngineGlobFileTool(BaseTool):
             return False, f"路径不是目录: {path}"
 
         workspace = _get_workspace_read_only(self.plugin)
+        if _glob_path_hidden(search_root.relative_to(workspace)):
+            return False, "GlobSearchRootOutsideVisibleWorkspace"
+        # Unprefixed cursors were issued with the pre-migration matching rules.
+        new_cursor = continuation.startswith(_DSH_GLOB_CURSOR_PREFIX)
+        legacy_page = bool(continuation) and not new_cursor
+        if new_cursor:
+            continuation = continuation.removeprefix(_DSH_GLOB_CURSOR_PREFIX)
+            if not continuation:
+                return False, "GlobContinuationInvalid"
         source_items: list[dict[str, Any]] = []
         try:
+            patterns = () if legacy_page else expand_glob_patterns(glob_filter)
+            if not legacy_page and not patterns:
+                return False, "glob pattern 不能为空"
+
+            def matches(rel_path: str, name: str) -> bool:
+                if legacy_page:
+                    return _list_glob_matches(rel_path, name, glob_filter)
+                relative = (workspace / rel_path).relative_to(search_root)
+                return match_glob_patterns(relative, name, patterns)
+
             if managed_session is not None:
                 from .managed_file_inventory import load_managed_inventory
 
@@ -2064,7 +2053,7 @@ class LifeEngineGlobFileTool(BaseTool):
                         managed_session, root=search_root, include_hidden=False,
                     )
                     if item["type"] == "file"
-                    and _list_glob_matches(item["path"], item["name"], glob_filter)
+                    and matches(item["path"], item["name"])
                 ]
             for root, dirs, filenames in (() if managed_session is not None else os.walk(search_root)):
                 dirs[:] = [
@@ -2077,10 +2066,15 @@ class LifeEngineGlobFileTool(BaseTool):
                     if filename.startswith("."):
                         continue
                     entry = root_path / filename
-                    if not entry.is_file():
+                    relative_target = _workspace_relative(workspace, entry)
+                    if (
+                        relative_target is None
+                        or _glob_path_hidden(Path(relative_target))
+                        or not entry.is_file()
+                    ):
                         continue
-                    rel_path = str(entry.relative_to(workspace))
-                    if not _list_glob_matches(rel_path, filename, glob_filter):
+                    rel_path = entry.relative_to(workspace).as_posix()
+                    if not matches(rel_path, filename):
                         continue
                     stat = entry.stat()
                     source_items.append(
@@ -2119,6 +2113,7 @@ class LifeEngineGlobFileTool(BaseTool):
                     "pattern": glob_filter,
                     "path": path or "(root)",
                     "total_items": len(source_items),
+                    **({"_continuation_pin_reserve": _DSH_GLOB_CURSOR_PREFIX} if not legacy_page else {}),
                 },
                 items_key="items",
                 items=source_items,
@@ -2126,6 +2121,11 @@ class LifeEngineGlobFileTool(BaseTool):
                 continuation=continuation,
                 compact=True,
             )
+            if not legacy_page:
+                payload.pop("_continuation_pin_reserve", None)
+                if payload["continuation"]:
+                    payload["continuation"] = _DSH_GLOB_CURSOR_PREFIX + payload["continuation"]
+                _finalize_delivered_bytes(payload)
             if len(str(payload).encode("utf-8")) > payload["budget_bytes"]:
                 return False, "glob file projection exceeded its byte budget"
             return True, payload
@@ -2158,7 +2158,7 @@ class FetchLifeMemoryTool(BaseTool):
         "- 返回经过安全大小校验的完整文档，不会静默截断记忆\n"
         "- 如需控制上下文，应先缩小 file_paths，而不是切断文档内容\n"
         "- 文件路径必须是 life_memory_search 返回的路径"
-        "；受管文件请同时传搜索结果的 version_ids 固定版本，超预算时按返回提示用 read_file 续读"
+        "；受管文件请同时传搜索结果的 version_ids 固定版本，超预算时按返回提示用 read 续读"
     )
     chatter_allow: list[str] = ["life_engine_internal"]
 

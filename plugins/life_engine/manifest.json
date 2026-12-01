@@ -1,31 +1,13 @@
 {
   "name": "life_engine",
   "version": "3.4.0",
-  "description": "生命中枢：统一事件流、文件搜索、TODO、仿生记忆与网络能力",
+  "description": "生命中枢：统一事件流、文件搜索、主动计划、仿生记忆与网络能力",
   "author": "Elysium",
   "dependencies": {
     "plugins": [],
     "components": []
   },
   "include": [
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_opportunity_query",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_opportunity_command",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_capability_call",
-      "dependencies": [],
-      "enabled": true
-    },
     {
       "component_type": "tool",
       "component_name": "nucleus_plan_pool",
@@ -58,19 +40,19 @@
     },
     {
       "component_type": "tool",
-      "component_name": "nucleus_read_file",
+      "component_name": "read",
       "dependencies": [],
       "enabled": true
     },
     {
       "component_type": "tool",
-      "component_name": "nucleus_write_file",
+      "component_name": "write",
       "dependencies": [],
       "enabled": true
     },
     {
       "component_type": "tool",
-      "component_name": "nucleus_edit_file",
+      "component_name": "edit",
       "dependencies": [],
       "enabled": true
     },
@@ -82,7 +64,7 @@
     },
     {
       "component_type": "tool",
-      "component_name": "nucleus_glob_file",
+      "component_name": "glob",
       "dependencies": [],
       "enabled": true
     },
@@ -94,19 +76,13 @@
     },
     {
       "component_type": "tool",
-      "component_name": "nucleus_grep_file",
+      "component_name": "grep",
       "dependencies": [],
       "enabled": true
     },
     {
       "component_type": "tool",
       "component_name": "bash",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_todo",
       "dependencies": [],
       "enabled": true
     },
@@ -119,12 +95,6 @@
     {
       "component_type": "tool",
       "component_name": "nucleus_relations",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_read_memory_boundary",
       "dependencies": [],
       "enabled": true
     },
@@ -197,12 +167,6 @@
     {
       "component_type": "tool",
       "component_name": "recognize_voice",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_save_media",
       "dependencies": [],
       "enabled": true
     },

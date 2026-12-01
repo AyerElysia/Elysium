@@ -7,7 +7,7 @@ from typing import Annotated, ClassVar, Literal
 from src.app.plugin_system.base import BaseTool
 
 from ..core.context_stewardship import CHATTER_RUNTIME_KEY, HEARTBEAT_RUNTIME_KEY
-from ..opportunity.tools import _decision_occurrence, _service_actor, _source_occurrence
+from ..opportunity.tool_context import _decision_occurrence, _service_actor, _source_occurrence
 from ..service.session_mailbox import SessionName, session_mail_view
 
 SessionMailAction = Literal["send", "list", "read"]

@@ -1,6 +1,6 @@
 """life_engine 中枢文件内容搜索工具。
 
-参考 Claude Code GrepTool 的设计理念，为数字生命的私人文件系统提供正则搜索能力。
+采用 DSH 的基础参数，在工作区授权范围内搜索文件内容。
 这是在自己的记忆空间中查找具体内容的工具——帮助回忆"我在哪里写过这件事"。
 """
 
@@ -11,13 +11,14 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypedDict
 
 from src.app.plugin_system.api import log_api
-from src.app.plugin_system.base import BaseTool
 
 from ._utils import _get_workspace, _resolve_path
 from .bounded_projection import project_bounded_items, sha256_json
+from .dsh_file_contract import DSHFileTool
+from .file_glob_patterns import expand_glob_patterns
 
 logger = log_api.get_logger("life_engine.grep")
 
@@ -32,21 +33,12 @@ _MAX_FILE_SIZE = 1024 * 1024  # 1MB
 
 def _should_skip_path(path: Path) -> bool:
     """判断是否应跳过此路径。"""
-    # 跳过隐藏目录和忽略目录
-    for part in path.parts:
-        if part in _IGNORE_DIRS:
-            return True
-    # 跳过隐藏文件（以 . 开头的文件名）
-    if path.name.startswith("."):
+    if any(part.startswith(".") or part in _IGNORE_DIRS for part in path.parts):
         return True
     # 跳过特定扩展名
     if path.suffix.lower() in _IGNORE_EXTENSIONS:
         return True
     return False
-
-
-def _split_globs(glob_pattern: str) -> list[str]:
-    return [item.strip() for item in str(glob_pattern or "").split(",") if item.strip()]
 
 
 def _posix_relative(path: Path, workspace: Path) -> str:
@@ -58,15 +50,18 @@ def _glob_hit(rel_posix: str, name: str, pattern: str) -> bool:
     basename = PurePosixPath(name)
     if relative.match(pattern) or basename.match(pattern):
         return True
+    while pattern.startswith("**/") and len(pattern) > 3:
+        pattern = pattern.removeprefix("**/")
+        if relative.match(pattern):
+            return True
     prefix = pattern.rstrip("/*")
     if prefix and (rel_posix == prefix or rel_posix.startswith(prefix + "/")):
         return True
     return False
 
 
-def _matches_glob(path: Path, glob_pattern: str, workspace: Path) -> bool:
+def _matches_glob(path: Path, patterns: tuple[str, ...], workspace: Path) -> bool:
     """Include filter: workspace-relative path, basename, or directory prefix."""
-    patterns = _split_globs(glob_pattern)
     if not patterns:
         return True
     try:
@@ -76,8 +71,7 @@ def _matches_glob(path: Path, glob_pattern: str, workspace: Path) -> bool:
     return any(_glob_hit(rel_posix, path.name, pattern) for pattern in patterns)
 
 
-def _excluded_by_glob(path: Path, exclude_glob: str, workspace: Path) -> bool:
-    patterns = _split_globs(exclude_glob)
+def _excluded_by_glob(path: Path, patterns: tuple[str, ...], workspace: Path) -> bool:
     if not patterns:
         return False
     try:
@@ -173,91 +167,54 @@ def _grep_file(
     return matches
 
 
-class LifeEngineGrepFileTool(BaseTool):
-    """在私人文件系统中搜索内容的工具。"""
+class GrepFilters(TypedDict, total=False):
+    exclude_glob: str
+    max_depth: int
+    modified_after: str
+    modified_before: str
+    sort: Literal["auto", "mtime", "name"]
 
-    tool_name: str = "nucleus_grep_file"
+
+class LifeEngineGrepFileTool(DSHFileTool):
+    """搜索工作区文件正文。"""
+
+    tool_name: str = "grep"
     tool_description: str = (
-        "在你的私人文件系统中搜索内容——帮你回忆「我在哪里写过这件事」。"
-        "\n\n"
-        "**何时使用：**\n"
-        "- ✓ 想找回「我之前在哪篇日记里提到过音乐」\n"
-        "- ✓ 搜索某个关键词在所有笔记中出现的位置\n"
-        "- ✓ 在动手编辑前，先确认文件中某段内容的确切位置\n"
-        "- ✓ 按时间/目录收窄：modified_after、modified_before、max_depth、exclude_glob\n"
-        "\n"
-        "**常用收窄：**\n"
-        "- `path=diaries` + `max_depth=1`：只看手写日记根目录，不钻进 witness 回望\n"
-        "- `exclude_glob=diaries/witness`：整棵见证投影树都跳过\n"
-        "- `modified_after=2026-08-01`、`modified_before=2026-09-01`：按修改时间（也可用 `7d`/`24h`）\n"
-        "- `glob=2026-08*.md`：按文件名；`fixed_string=true`：把 pattern 当普通文字，不要当正则\n"
-        "\n"
-        "**何时不用：**\n"
-        "- ✗ 已经知道文件路径，只想读取内容 → 用 nucleus_read_file"
-        "（默认一页 80 行；日记用 from_end=true；全文才 limit=0）\n"
-        "- ✗ 想看目录结构或最近有哪些文件 → 用 nucleus_list_files"
-        "（默认最近修改在前）。不要用 pattern=\".\" 当列目录。\n"
-        "- ✗ 想按语义搜索记忆 → 用 nucleus_search_memory\n"
-        "\n"
-        "**输出模式：**\n"
-        "- `files_with_matches`（默认）：只返回匹配的文件列表；max_results 计文件数；默认按修改时间新→旧\n"
-        "- `content`：返回匹配行和上下文；max_results 计匹配行数；默认按路径名\n"
-        "\n"
-        "搜索因上限提前停止时，看 search_truncated / candidate_files / files_returned，"
-        "那不是「目录里只有这些文件」。"
+        "在工作区文件正文中搜索。默认按文件返回匹配行和行号，"
+        "可选只返回命中文件路径。"
     )
     chatter_allow: list[str] = ["life_engine_internal", "life_chatter"]
 
     async def execute(
         self,
-        pattern: Annotated[str, "搜索模式（默认正则；fixed_string=true 时当普通文字）"],
-        path: Annotated[str, "搜索路径（workspace 相对路径，空字符串搜索整个空间）"] = "",
-        glob: Annotated[str, "只包含这些文件（如 '*.md', '2026-08*.md'），逗号分隔"] = "",
-        exclude_glob: Annotated[
-            str,
-            "排除这些路径（目录前缀也可，如 diaries/witness），逗号分隔",
-        ] = "",
-        max_depth: Annotated[
-            int,
-            "相对搜索根的最大目录深度；0=不限制。1=只搜这一层，不进子目录",
-        ] = 0,
-        modified_after: Annotated[
-            str,
-            "只搜此时间之后改过的文件。YYYY-MM-DD、ISO，或相对时间如 7d / 24h",
-        ] = "",
-        modified_before: Annotated[
-            str,
-            "只搜此时间之前改过的文件。日期-only 表示当天 0 点之前（不含当天）",
-        ] = "",
-        fixed_string: Annotated[bool, "true 时按字面匹配，不把 pattern 当正则"] = False,
-        sort: Annotated[
-            Literal["auto", "mtime", "name"],
-            "auto=按输出模式选择（files_with_matches 用 mtime，content 用 name）；mtime=新→旧；name=路径名",
-        ] = "auto",
-        output_mode: Annotated[
-            Literal["content", "files_with_matches"],
-            "输出模式：'files_with_matches'返回文件列表，'content'返回匹配行内容",
-        ] = "files_with_matches",
-        case_insensitive: Annotated[bool, "是否忽略大小写"] = True,
-        context_lines: Annotated[int, "匹配行前后显示几行上下文（仅 content 模式有效）"] = 0,
-        max_results: Annotated[int, "最大结果数量"] = _DEFAULT_MAX_RESULTS,
-        continuation: Annotated[
-            str,
-            "Optional continuation returned by the previous file grep page",
-        ] = "",
-        max_bytes: Annotated[
-            int | None,
-            "Optional result byte budget; the task hard cap still applies",
-        ] = None,
+        pattern: Annotated[str, "搜索正则。fixed_string=true 时按原样查找。"],
+        path: Annotated[str, "工作区相对文件或目录。省略时搜索工作区。"] = "",
+        include: Annotated[str, "文件名 glob，例如 *.md 或 *.{md,txt}。"] = "",
+        output_mode: Literal["content", "files_with_matches"] = "content",
+        context_lines: int = 0,
+        fixed_string: bool = False,
+        case_insensitive: bool = True,
+        max_results: int = _DEFAULT_MAX_RESULTS,
+        continuation: str = "",
+        filters: GrepFilters | None = None,
+        *,
+        max_bytes: int | None = None,
     ) -> tuple[bool, str | dict]:
-        """在 workspace 文件中搜索匹配内容。
-
-        Returns:
-            成功返回 (True, {...})
-            失败返回 (False, error_message)
-        """
-        if not pattern.strip():
+        """读取授权范围内的匹配行。max_bytes 仅供已持久化调用续读。"""
+        if not pattern:
             return False, "搜索模式不能为空"
+
+        filters = filters or {}
+        exclude_glob = filters.get("exclude_glob", "")
+        max_depth = filters.get("max_depth", 0)
+        modified_after = filters.get("modified_after", "")
+        modified_before = filters.get("modified_before", "")
+        sort = filters.get("sort", "auto")
+        try:
+            include_patterns = expand_glob_patterns(include)
+            exclude_patterns = expand_glob_patterns(exclude_glob)
+        except ValueError as exc:
+            return False, str(exc)
 
         workspace = _get_workspace(self.plugin)
         from .file_tools import _plugin_life_service
@@ -310,18 +267,23 @@ class LifeEngineGrepFileTool(BaseTool):
                     file_path = workspace / item["path"]
                     if is_file_query and file_path != search_root:
                         continue
-                    if _should_skip_path(file_path):
+                    if _should_skip_path(file_path.relative_to(workspace)):
                         continue
-                    if _excluded_by_glob(file_path, exclude_glob, workspace):
+                    if _excluded_by_glob(file_path, exclude_patterns, workspace):
                         continue
-                    if not _matches_glob(file_path, glob, workspace):
+                    if not _matches_glob(file_path, include_patterns, workspace):
                         continue
                     managed_items[file_path] = item
                 files_to_search = list(managed_items)
             except Exception as exc:
                 return False, f"ManagedFileInventoryUnavailable: {type(exc).__name__}: {exc}"
         elif search_root.is_file():
-            files_to_search = [search_root]
+            allowed = (
+                not _should_skip_path(search_root.relative_to(workspace))
+                and not _excluded_by_glob(search_root, exclude_patterns, workspace)
+                and _matches_glob(search_root, include_patterns, workspace)
+            )
+            files_to_search = [search_root] if allowed else []
         else:
             files_to_search = []
             for root, dirs, filenames in os.walk(search_root):
@@ -331,12 +293,12 @@ class LifeEngineGrepFileTool(BaseTool):
                     if name not in _IGNORE_DIRS and not name.startswith(".")
                 ]
                 root_path = Path(root)
-                if exclude_glob:
+                if exclude_patterns:
                     dirs[:] = [
                         name
                         for name in dirs
                         if not _excluded_by_glob(
-                            root_path / name, exclude_glob, workspace
+                            root_path / name, exclude_patterns, workspace
                         )
                     ]
                 if max_depth > 0:
@@ -346,13 +308,13 @@ class LifeEngineGrepFileTool(BaseTool):
                         dirs[:] = []
                 for fname in filenames:
                     fpath = root_path / fname
-                    if _should_skip_path(fpath):
+                    if fpath.is_symlink() or _should_skip_path(fpath.relative_to(workspace)):
                         continue
-                    if exclude_glob and _excluded_by_glob(
-                        fpath, exclude_glob, workspace
+                    if exclude_patterns and _excluded_by_glob(
+                        fpath, exclude_patterns, workspace
                     ):
                         continue
-                    if glob and not _matches_glob(fpath, glob, workspace):
+                    if include_patterns and not _matches_glob(fpath, include_patterns, workspace):
                         continue
                     files_to_search.append(fpath)
 
@@ -458,11 +420,13 @@ class LifeEngineGrepFileTool(BaseTool):
                     "match_count": len(file_matches),
                 })
             else:
-                # content mode: 包含匹配行内容
+                remaining = max_results - (total_match_count - len(file_matches))
+                if len(file_matches) > remaining:
+                    search_truncated = True
                 matched_files.append({
                     "path": rel_path,
                     "match_count": len(file_matches),
-                    "matches": file_matches[:max_results - (total_match_count - len(file_matches))],
+                    "matches": file_matches[:remaining],
                 })
             if pinned_version_id:
                 matched_files[-1]["document_id"] = version.document_id
@@ -526,7 +490,7 @@ class LifeEngineGrepFileTool(BaseTool):
                 binding={
                     "pattern": str(pattern),
                     "path": str(path),
-                    "glob": str(glob),
+                    "glob": str(include),
                     "exclude_glob": str(exclude_glob),
                     "max_depth": int(max_depth),
                     "modified_after": str(modified_after),

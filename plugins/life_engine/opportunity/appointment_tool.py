@@ -9,7 +9,7 @@ from src.app.plugin_system.base import BaseTool
 from ..service.chat_events import build_chat_message_event
 from ..service.event_bus import LifeEvent
 from .appointments import AppointmentRejected, AppointmentStore
-from .tools import _decision_occurrence, _service_actor, _source_occurrence
+from .tool_context import _decision_occurrence, _service_actor, _source_occurrence
 
 AppointmentOperation = Literal["create", "list", "update", "cancel"]
 AppointmentTarget = Literal["chatter", "heartbeat", ""]

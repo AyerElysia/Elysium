@@ -15,7 +15,6 @@ from plugins.life_engine.core.context_compaction import (
 )
 from plugins.life_engine.core.context_stewardship import (
     ContextStewardshipError,
-    LifeReadContextGroupTool,
     archive_context_groups,
     build_group_manifest,
     read_context_group_archive,
@@ -93,7 +92,7 @@ def test_group_archive_identity_includes_reasoning_replay_metadata() -> None:
 
 
 @pytest.mark.asyncio
-async def test_exact_archive_is_content_addressed_and_utf8_pageable(tmp_path: Path) -> None:
+async def test_exact_archive_preserves_content_address_and_utf8_bytes(tmp_path: Path) -> None:
     payloads = [
         LLMPayload(ROLE.USER, [Text("精确归档-" + "爱莉希雅" * 200)]),
         LLMPayload(ROLE.ASSISTANT, [Text("完整回应")]),
@@ -108,28 +107,8 @@ async def test_exact_archive_is_content_addressed_and_utf8_pageable(tmp_path: Pa
     )
     assert archive["record"] == record.record
 
-    plugin = SimpleNamespace(
-        service=None,
-        config=SimpleNamespace(
-            settings=SimpleNamespace(workspace_path=str(tmp_path))
-        ),
-    )
-    tool = LifeReadContextGroupTool(plugin)
-    offset = 0
-    chunks: list[str] = []
-    while True:
-        ok, page = await tool.execute(
-            record.group_ref,
-            offset_bytes=offset,
-            max_bytes=256,
-        )
-        assert ok
-        chunks.append(page["content"])
-        assert page["delivered_bytes"] <= 256
-        offset = page["next_offset_bytes"]
-        if page["complete"]:
-            break
-    assert "".join(chunks) == canonical_json(record.record)
+    assert archive["group_sha256"] == record.group_ref.removeprefix("ctxg_")
+    assert archive["utf8_bytes"] == len(canonical_json(record.record).encode("utf-8"))
 
     archive_path = tmp_path / "runtime" / "context_archive" / f"{record.group_ref}.json"
     archive_path.write_text("{}", encoding="utf-8")
@@ -209,7 +188,7 @@ async def test_local_archive_fails_closed_without_explicit_workspace() -> None:
         )
 
 
-def test_context_stewardship_tools_are_registered_and_visible_to_chat() -> None:
+def test_internal_checkpoint_maintenance_is_not_exposed_as_a_chat_tool() -> None:
     config = LifeEngineConfig()
     config.chatter.enabled = True
     components = LifeEnginePlugin(config).get_components()
@@ -217,9 +196,9 @@ def test_context_stewardship_tools_are_registered_and_visible_to_chat() -> None:
     chat_manifest = set(get_tool_manifest("chat"))
 
     assert "LifeAuthorSelfContinuityCheckpointAction" not in component_names
-    assert "LifeReadContextGroupTool" in component_names
+    assert "LifeReadContextGroupTool" not in component_names
     assert "action-author_self_continuity_checkpoint" not in chat_manifest
-    assert "tool-read_context_group" in chat_manifest
+    assert "tool-read_context_group" not in chat_manifest
 
 
 def test_retired_summary_is_still_recognized() -> None:

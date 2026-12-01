@@ -35,8 +35,8 @@ class _Provider:
                     [
                         {
                             "id": "read-native-session",
-                            "name": "tool-nucleus_read_file",
-                            "args": {"path": "source.txt"},
+                            "name": "read",
+                            "args": {"file_path": "source.txt"},
                         },
                     ],
                     None,
@@ -170,7 +170,7 @@ async def test_native_heartbeat_session_recarries_exact_input_and_tool_turns(
     assert any(
         isinstance(part, ToolCall)
         and part.id == "read-native-session"
-        and part.args == {"path": "source.txt"}
+        and part.args == {"file_path": "source.txt"}
         for part in tool_calls
     )
     (tool_result,) = _typed_parts(provider.requests[1], ROLE.TOOL_RESULT)

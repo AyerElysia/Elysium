@@ -14,10 +14,6 @@ from typing import Any
 from src.kernel.logger import get_logger
 
 from ..opportunity.catalog import CapabilityCatalog
-from ..opportunity.native_dispatch import (
-    NativeCapabilityDispatch,
-    NativeCapabilityExecutor,
-)
 from ..opportunity.registry import CapabilityRuntimeRegistry
 from ..opportunity.runtime import OpportunityRuntime
 from ..storage.opportunity_contracts import (
@@ -61,17 +57,7 @@ async def attach_opportunity_runtime(service: Any) -> OpportunityRuntime:
         catalog.discover,
         Path(__file__).resolve().parents[1] / "opportunity" / "capabilities",
     )
-    dispatch = NativeCapabilityDispatch(
-        opportunity_runtime=lambda: service._opportunity_runtime
-    )
-    registry = CapabilityRuntimeRegistry(
-        catalog,
-        dispatch=dispatch,
-        factories={
-            item.capability_id: NativeCapabilityExecutor
-            for item in catalog.list_descriptors()
-        },
-    )
+    registry = CapabilityRuntimeRegistry(catalog)
 
     async def check_actor(actor: str) -> None:
         if not await service._validate_learning_decision_actor(actor):

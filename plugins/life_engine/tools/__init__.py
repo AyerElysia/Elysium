@@ -28,7 +28,6 @@ from .platform_history_sync import (
 from .platform_tools import PLATFORM_TOOLS, PlatformActionTool
 from .rest_tools import REST_TOOLS, LifeEngineRestHeartbeatTool
 from .skill_tools import SKILL_TOOLS, LifeEngineSkillTool
-from .todo_tools import TODO_TOOLS
 from .web_tools import WEB_TOOLS
 
 ALL_TOOLS = [
@@ -47,7 +46,6 @@ __all__ = [
     "LIFE_TRACE_TOOLS",
     "REST_TOOLS",
     "SKILL_TOOLS",
-    "TODO_TOOLS",
     "WEB_TOOLS",
     "FetchLifeMemoryTool",
     "LifeEngineApplyPatchTool",
