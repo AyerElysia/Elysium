@@ -22,6 +22,7 @@
 ## 工具和回滚
 
 - 22:19:57 的自然主意识请求 #1 使用 gemini-4-hydrogen，实际 26 项工具，未包含任何 Worker 派工工具。
+- 22:21:20 的自然心跳请求 #2 使用 deepseek-v4.1-flash，实际 23 项工具，含 `subagent`、`send_message`、`list_agents`，系统消息中包含 `WORKER_GUIDE.md` 的使用指引。这条记录验证的是工具已投递给爱莉。
 - 以 Spark 现行配置通过正式工具序列化器构造请求，普通心跳 23 项，带 Goal 的心跳 24 项。两者都有 `subagent`、`send_message`、`list_agents`。文件 Worker 的提供方请求另验了 read、edit、write、glob、grep 五项，联网档另有 web_search、web_fetch。工作区的 WORKER.md 传给子级，WORKER_GUIDE.md 由潜意识按需打开。
 - 上线前七个相关测试文件合跑 **64 passed**。旧清理和关联回归另测 **71 项**。两组有交集，不宜相加。核查时尚未把人工验收任务当成爱莉主动派工的自然观察。
 - 回退新派工可在插件配置将 `[worker].enabled` 设为 false 并按原 owner 优雅重启；收尾模式负责此前的派工。回退代码前先核实当前在途与回执。旧清理为独立提交 `563c213c`。本次受保护的部署前配置快照和隔离验收日志在 Spark `/tmp/elysia-worker-baseline.eNdpzp/`，其中的本机配置不得归档入 Git。
