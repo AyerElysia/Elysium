@@ -70,16 +70,6 @@
 - [智能不是模型而是系统](./philosophy/智能不是模型而是系统.md)
 - [连续存在，从模型到生命](./philosophy/连续存在，从模型到生命.md)
 
-## 具身体验（Minecraft）
-
-- [自主性原则](./minecraft/minecraft_autonomy_principles.md)
-- [具身设计](./minecraft/minecraft_embodiment_design.md)
-- [快速上手](./minecraft/minecraft_quick_start.md)
-- [商业级具身架构](./architecture/Minecraft具身架构.md) — Agent、完全仿生、OBS 与服务器路线
-- [Minecraft 生产运行手册](./operations/minecraft_production_runbook.md) — 固定环境、部署、就绪、烟雾测试与故障恢复
-- [2026-08-04 商业级审计与生产验收报告](./report/minecraft-commercial-audit-2026-08-02.md)
-- [2026-08-04 生产具身集成验收](./report/minecraft-integration-acceptance-2026-08-04.md) — 二号独立审查、0.2.1 重放/首次启动补强与最终现场门
-
 ## 她的日记
 
 - [diaries/](./diaries/) — 2026-05-03 的六篇日记
@@ -89,3 +79,13 @@
 - [analysis/](./analysis/) — 架构分析、主动性分析、情绪诊断、梦境机制等
 - [plans/](./plans/) — 各阶段技术方案与计划（2026-03 至 2026-06）
 - [archive/](./archive/) — 开发报告、审计记录（不代表当前状态）
+
+### Minecraft 退役资料
+
+以下材料保留退役前的具身架构、部署和验收历史。
+
+- [具身架构](./architecture/Minecraft具身架构.md)
+- [专属意识运行时](./architecture/Minecraft专属意识运行时.md)
+- [当时的生产运行手册](./operations/minecraft_production_runbook.md)
+- [2026-08-04 商业级审计与生产验收报告](./report/minecraft-commercial-audit-2026-08-02.md)
+- [2026-08-04 生产具身集成验收](./report/minecraft-integration-acceptance-2026-08-04.md) — 二号独立审查、0.2.1 重放/首次启动补强与最终现场门

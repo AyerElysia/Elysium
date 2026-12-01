@@ -1,5 +1,7 @@
 # Minecraft 生产运行手册
 
+> Minecraft 插件、专属远控与机器人已退役。以下命令对应当时版本，仅供历史审计。现行部署见 [安全部署脚本](./deployment_scripts.md)。
+
 ## 独立插件启用与配置迁移
 
 Minecraft 现在由 `plugins/minecraft` 独立插件持有，配置为

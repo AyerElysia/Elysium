@@ -128,7 +128,6 @@ main.py
 一个主体
   ├── chat_global      日常对话
   ├── memory_witness   第一人称记忆见证（当前默认退役，不启动循环）
-  ├── minecraft        具身场景
   ├── voice_live       实时语音场景
   └── livestream       直播场景
 ```
@@ -143,9 +142,9 @@ main.py
 
 Presence 状态与 stream owner 在一个 SQLite 事务中提交；同事务写 lifecycle outbox，账本接受事件后才确认。带 lease 的短生命周期实例异常消失后会 suspend 并释放 stream，陈旧 revision 不能覆盖新状态。
 
-Presence 与 World Projection 使用不同权威：前者描述技术存在，后者描述带来源观察。heartbeat、聊天、语音、Minecraft、memory witness 和直播均按实例 prepare，并只在模型、provider 或动作成功接受上下文后 commit；失败请求保持可重试。旧 `WorldState` 只作为迁移源保留。
+Presence 与 World Projection 使用不同权威：前者描述技术存在，后者描述带来源观察。heartbeat、聊天、语音、memory witness 和直播均按实例 prepare，并只在模型、provider 或动作成功接受上下文后 commit；失败请求保持可重试。旧 `WorldState` 只作为迁移源保留。
 
-`memory_witness` 不注入行动工具，只负责见证和记录。当前部署默认不启动该循环：这是操作者退役，不是“主体不想见证”，也不把 oversized occurrence 伪造成已处理。已有 Experience/Witness 历史与 author cursor 留在账本原位；重新启用前必须先有 oversized occurrence 的显式策略，禁止跳游标或截断。详见[记忆见证意识退役](../report/记忆见证意识退役_2026-09-06.md)。语音、直播和 Minecraft 是环境依赖较强的场景能力，成熟度见[意识实例架构](./意识实例架构.md)。
+`memory_witness` 不注入行动工具，只负责见证和记录。当前部署默认不启动该循环：这是操作者退役，不是“主体不想见证”，也不把 oversized occurrence 伪造成已处理。已有 Experience/Witness 历史与 author cursor 留在账本原位；重新启用前必须先有 oversized occurrence 的显式策略，禁止跳游标或截断。详见[记忆见证意识退役](../report/记忆见证意识退役_2026-09-06.md)。语音和直播是环境依赖较强的场景能力，成熟度见[意识实例架构](./意识实例架构.md)。
 
 ---
 
@@ -173,7 +172,7 @@ Life Event（追加式发生历史）
 - 时间、分数、容量、检索频率和共同出现不等于重要性或真实性，也不触发自动删除；
 - 第一人称见证是主观证词，不冒充客观事实。
 
-`MEMORY.md` 是主体活着的当前连续性解释，不是第七套数据库。完整长记忆保存为不可变 Memory Boundary，当前文件只保留可精确取回的 URI 索引。唯一写链是 `nucleus_memory_continuity_review` → Learning decision → Subject Authority；候选由固定范围上的 edits 机械生成，全部分页 exact delivery 后才可独立接受。selected authority 不可用时，Boundary、candidate、unchanged 和 snooze 全部 fail closed。
+`MEMORY.md` 保存当前主体愿意持续带入上下文的文字。爱莉通过 `read` 取得当前权威版本，用 `edit` 或 `write` 按版本提交给 Subject Authority。历史 Memory Boundary 格式、来源和不可变文档版本继续保留。
 
 旧 `memory_edges`、daily decay、Dream relation learning 和第二套 retrieval-plasticity 只保留只读兼容、迁移或诊断，不再产生新权威写入。旧 Memory Router、SSE 广播与 graph/dream/SNN 页面已经删除，旧图只能通过无网络依赖的只读迁移投影检查。
 
@@ -258,14 +257,13 @@ NapCat 适配器已按 `client / events / outgoing / utils` 模块化：
 - 安静连接不会因“多久没业务消息”被误判；
 - 关闭时释放 socket、server 与 heartbeat 任务。
 
-### 多模态与具身
+### 多模态
 
 - `voice_live`：全双工实时语音框架；
 - `livestream`：B站原始事件账本、同一意识导演、TTS、OBS 浏览器舞台、真实播放回执与记忆投射；
 - `tts_voice_plugin`：当前普通消息的本地 TTS Service；本机 live 后端是 GPT-SoVITS v2ProPlus `api_v2`（`legacy_compat`）。IndexTTS2.5 + vLLM-Omni 仍是可配置合同，不是本机正在服务的路径；
-- `plugins/minecraft/`：独立游戏插件，持有会话、游戏配置、身体协议、原生视觉和场景意识；通过通用端口共享 life_engine 的主体、Presence 与事件账本。
 
-这些场景依赖本地模型、GPU、Windows 桥接或平台认证；“代码存在”不等于环境已经完成生产验收。
+这些场景依赖本地模型、GPU 或平台认证；“代码存在”不等于环境已经完成生产验收。
 
 ---
 
@@ -319,7 +317,6 @@ NapCat 适配器已按 `client / events / outgoing / utils` 模块化：
 | `tts_voice_plugin`（GPT-SoVITS） | 当前本地消息 TTS | 本机 live 为 `legacy_compat` / `api_v2` `:9880`；IndexTTS2.5 是可配置合同，不是正在服务的路径 |
 | voice_live | 实验性集成 | 依赖实时模型或本地降级链 |
 | livestream | 生产候选 | 核心闭环与故障注入已自动验收；真实 B站、TTS、OBS 环境仍需上线前验收 |
-| Minecraft | 环境依赖型能力 | 依赖 Windows 桥接、视觉和键鼠环境 |
 | 旧兼容层 | 迁移中 | 不能在未验证调用者前贸然删除 |
 
 ---
@@ -346,7 +343,7 @@ NapCat 适配器已按 `client / events / outgoing / utils` 模块化：
 - DI/Registry 与旧 Manager 的职责仍需逐步统一；
 - 兼容工具、旧配置别名、legacy 索引回退需要退出条件；
 - Witness 已补齐 `(ingest_position, occurrence_id)` 复合分页、固定 frontier 和耐久 reconciliation；下一运行边界是由用户手工启动后确认生产配置、健康日志与真实流量闭环，而不是继续增加平行记忆本体；
-- 使命编排仍需真实模型端到端验收；livestream 已具备契约与模拟闭环，但 voice_live、livestream 与 Minecraft 仍需要各自真实环境验收；
+- 使命编排仍需真实模型端到端验收；livestream 已具备契约与模拟闭环，但 voice_live 与 livestream 仍需要各自真实环境验收；
 - CI 需要恢复自动化的核心逻辑测试，并把本地/GPU/平台集成测试分层。
 
 这份文档的职责不是描绘终点，而是保证下一次演进从同一个真实起点出发。

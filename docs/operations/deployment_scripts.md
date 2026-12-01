@@ -9,7 +9,7 @@
 - Windows：[`deploy.ps1`](../../deploy.ps1)
 - Linux / WSL / Git Bash：[`deploy.sh`](../../deploy.sh)
 
-Python 必须不低于 3.11，依赖和命令统一由 `uv` 管理。MySQL、NapCat、Ayla、Voice Live、直播、Minecraft、独立 Router 和视觉 Embedding 都是显式可选能力，不在基础部署中自动拉起。
+Python 必须不低于 3.11，依赖和命令统一由 `uv` 管理。MySQL、NapCat、Ayla、Voice Live、直播、独立 Router 和视觉 Embedding 都是显式可选能力，不在基础部署中自动拉起。
 
 ## 2. 首次准备
 

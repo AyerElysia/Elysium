@@ -181,7 +181,7 @@ Presence、Consciousness instance、主体文档 head、World Projection、Learn
 - 一条具体 outbox action；
 - 一个索引 job；
 - 一个设备控制 session；
-- 一个 Voice/Live/Minecraft 具身连接；
+- 一个 Voice/Livestream 场景连接；
 - 一个不可并发占有的外部资源。
 
 ### 5.2 撤销

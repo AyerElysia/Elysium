@@ -165,7 +165,7 @@
 - `plugins/life_engine/service/world_projection.py`：世界观察页所需的来源、矛盾并存断言、change cursor、重建和健康。
 - 已加载插件 manifest 与各领域 capability：作为“爱莉当前可用能力”展示目录的数据源；不能原样导出内部工具清单或提供任意执行。
 - `plugins/life_engine/autonomy.py`：自主执行状态页所需的意向 occurrence、lease、结果和错误摘要。
-- `plugins/life_engine/tools/todo_tools.py`：TODO 板只读导出（`content` / `status` / `visibility` / `history`）。无优先级排序，管理层不能写入。
+- `src/app/api/v1/p312_runtime.py`：历史待办只读导出（`content` / `status` / `visibility` / `history`）。
 - `plugins/life_engine/tools/schedule_tools.py`：定时计划页面所需的计划登记与技术状态。
 
 未发现可对应当前前端页面、且没有稳定领域 owner 的 STS2 泛化入口、任意终端／设备通道等不列入阶段三接口目录。以后若产品明确新增页面，再通过独立变更补充，不能以本阶段“预留”为由提前暴露内部接口。
@@ -1044,7 +1044,7 @@ register／terminate 继续由场景生命周期 owner 持有，不提供任意�
 
 | 方法   | 路径                                                       | 用途                           |
 | ---- | -------------------------------------------------------- | ---------------------------- |
-| GET  | `/api/v1/admin/commitments/todos`                        | 列出 TODO 板：id、content、status、visibility |
+| GET  | `/api/v1/admin/commitments/todos`                        | 列出历史待办：id、content、status、visibility |
 | GET  | `/api/v1/admin/commitments/todos/{todo_id}`              | 单条详情 |
 | GET  | `/api/v1/admin/commitments/todos/{todo_id}/events`       | `history` 状态变化 |
 | GET  | `/api/v1/admin/commitments/schedules`                    | 计划、trigger、recurring 和下一运行时间 |
@@ -1053,7 +1053,7 @@ register／terminate 继续由场景生命周期 owner 持有，不提供任意�
 | POST | `/api/v1/admin/commitments/schedules/{record_id}:pause`  | 暂停未来副作用，不改写承诺语义              |
 | POST | `/api/v1/admin/commitments/schedules/{record_id}:resume` | 恢复已暂停计划                      |
 
-外部建议在爱莉亲自接受前不得进入主体权威 TODO。普通用户看不到 private TODO、notes、target 和消息原文；全能管理员可读取这些正式导出字段并留下高敏审计。管理层不提供直接创建、改写、完成或删除主体 TODO 的 CRUD。
+外部建议由爱莉自行决定是否接纳。历史待办仅供有相应权限的管理员查询，读取留下高敏审计。
 
 ### 18.2 自主执行状态
 
