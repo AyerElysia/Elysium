@@ -2659,6 +2659,11 @@ class LifeEngineService(BaseService):
         return personal.plans if personal is not None else None
 
     @property
+    def dsh_workers(self) -> Any | None:
+        personal = getattr(self, "_personal_opportunities", None)
+        return getattr(personal, "workers", None)
+
+    @property
     def session_mailbox(self) -> SessionMailbox | None:
         personal = getattr(self, "_personal_opportunities", None)
         return personal.mailbox if personal is not None else None
@@ -8522,6 +8527,7 @@ class LifeEngineService(BaseService):
 
     def _get_nucleus_tools(self) -> list[type]:
         """Heartbeat resident schemas from HEARTBEAT_TOOL_NAMES."""
+        from ..tools.dsh_worker_tools import WORKER_TOOL_NAMES
         from .tool_manifests import heartbeat_tool_classes
 
         return [
@@ -8529,6 +8535,10 @@ class LifeEngineService(BaseService):
             if (
                 (tool.tool_name not in {"nucleus_plan_pool", "nucleus_goal"} or self._plan_pool is not None)
                 and (tool.tool_name != "nucleus_session_message" or self.session_mailbox is not None)
+                and (
+                    tool.tool_name not in WORKER_TOOL_NAMES
+                    or (self.dsh_workers is not None and self.dsh_workers.cfg.enabled)
+                )
             )
         ]
 
@@ -8540,7 +8550,7 @@ class LifeEngineService(BaseService):
 
         tool = resolve_registry_tool(registry, tool_name)
         canonical = getattr(tool, "tool_name", None)
-        if canonical in {"bash", "web_search", "web_fetch"} and tool_name.strip() != canonical:
+        if canonical in {"bash", "web_search", "web_fetch", "subagent", "send_message", "list_agents"} and tool_name.strip() != canonical:
             return None
         return tool
 

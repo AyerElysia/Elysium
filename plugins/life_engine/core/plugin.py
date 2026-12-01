@@ -77,6 +77,7 @@ class LifeEnginePlugin(BasePlugin):
         from ..monitor.router import MessageTimelineRouter
         from ..opportunity.appointment_tool import LifeEngineAppointmentTool
         from ..tools.care_pool_tools import LifeEngineCarePoolTool
+        from ..tools.dsh_worker_tools import WORKER_TOOLS
         from ..tools.plan_pool_tools import LifeGoalTool, LifePlanPoolTool
         from ..tools.session_mailbox_tools import LifeEngineSessionMessageTool
 
@@ -97,6 +98,7 @@ class LifeEnginePlugin(BasePlugin):
             *PROACTIVE_TOOLS,
             LifeEngineAppointmentTool,
             LifeEngineCarePoolTool,
+            *WORKER_TOOLS,
             LifePlanPoolTool,
             LifeGoalTool,
             LifeEngineSessionMessageTool,

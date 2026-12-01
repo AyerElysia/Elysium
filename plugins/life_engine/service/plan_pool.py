@@ -202,7 +202,7 @@ class PlanPool:
         goal_occurrence_id: str = "", title: str | None = None, content: str | None = None,
         reason: str, next_action: str | None = None, done_when: str | None = None,
         not_before: str | None = None, checkpoint: str | None = None,
-        resume_at: str | None = None, outcome: str | None = None, report: str | None = None,
+        resume_at: str | None = None, worker_run_id: str | None = None, outcome: str | None = None, report: str | None = None,
     ) -> dict[str, Any]:
         """Accept only explicit, versioned decisions from the two authorized windows."""
         if actor != _OWNER or surface not in {"chatter", "heartbeat"}:
@@ -217,14 +217,14 @@ class PlanPool:
         values = {
             "title": title, "content": content, "next_action": next_action, "done_when": done_when,
             "not_before": not_before, "checkpoint": checkpoint, "resume_at": resume_at,
-            "outcome": outcome, "report": report,
+            "outcome": outcome, "report": report, "worker_run_id": worker_run_id,
         }
         allowed = {
             "create": {"title", "content", "next_action", "done_when", "not_before"},
             "update": {"title", "content", "next_action", "done_when", "not_before"},
             "cancel": set(),
             "checkpoint": {"checkpoint", "next_action"},
-            "wait": {"checkpoint", "next_action", "resume_at"},
+            "wait": {"checkpoint", "next_action", "resume_at", "worker_run_id"},
             "finish": {"outcome", "report"},
         }[action]
         supplied = {key: value for key, value in values.items() if value is not None}
@@ -270,6 +270,13 @@ class PlanPool:
                     raise PlanRejected("PlanOperationPayloadChanged")
                 return dict(duplicate.metadata["receipt"])
 
+            if worker_run_id is not None:
+                if resume_at is not None:
+                    raise PlanRejected("PlanWaitRequiresOneCondition")
+                workers = self._service.dsh_workers
+                if workers is None:
+                    raise PlanRejected("PlanWorkerServiceUnavailable")
+                await workers.owned_state(worker_run_id, plan_id)
             index_revision, index = await self._index()
             record = await self._row(plan_id)
             before = record.payload if record is not None else None
@@ -362,6 +369,7 @@ class PlanPool:
         if action == "checkpoint":
             plan.update(supplied)
             return
+        plan.pop("worker_run_id", None)
         if action == "update":
             if not supplied:
                 raise PlanRejected("PlanUpdateFieldsRequired")
@@ -370,10 +378,13 @@ class PlanPool:
                 plan["status"] = "pending"
         elif action == "wait":
             plan["status"] = "waiting"
-            resume_at = supplied.get("resume_at", (now + self._retry).isoformat())
-            if _utc(resume_at) <= now:
-                raise PlanRejected("PlanResumeTimeMustBeFuture")
-            plan["not_before"] = resume_at
+            if "worker_run_id" in supplied:
+                plan["worker_run_id"] = supplied["worker_run_id"]
+            else:
+                resume_at = supplied.get("resume_at", (now + self._retry).isoformat())
+                if _utc(resume_at) <= now:
+                    raise PlanRejected("PlanResumeTimeMustBeFuture")
+                plan["not_before"] = resume_at
             for field in ("checkpoint", "next_action"):
                 if field in supplied:
                     plan[field] = supplied[field]
@@ -501,7 +512,13 @@ class PlanPool:
             if record is None:
                 raise RuntimeError("PlanOpenIndexMismatch")
             plan = record.payload
-            if plan["status"] in {"pending", "waiting"} and _utc(plan["not_before"]) <= now:
+            if plan["status"] not in {"pending", "waiting"}:
+                continue
+            if plan["status"] == "waiting" and plan.get("worker_run_id"):
+                workers = self._service.dsh_workers
+                if workers is not None and await workers.terminal(plan["worker_run_id"], plan_id):
+                    ready.append(record)
+            elif _utc(plan["not_before"]) <= now:
                 ready.append(record)
         return min(
             ready,
@@ -518,6 +535,8 @@ class PlanPool:
             "checkpoint", "source_occurrence_id",
         )
         context = {key: plan[key] for key in fields}
+        if plan.get("worker_run_id"):
+            context["completed_worker_run_id"] = plan["worker_run_id"]
         context.update(goal_occurrence_id=occurrence, open_plan_count=count)
         content = _prompt_json(context)
         if len(content.encode("utf-8")) > _MAX_DUE_BODY_BYTES:

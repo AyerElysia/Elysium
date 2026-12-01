@@ -19,13 +19,16 @@ from src.kernel.llm import ToolRegistry
 def test_heartbeat_pool_matches_allowlist_exactly(enabled: bool) -> None:
     service = LifeEngineService.__new__(LifeEngineService)
     if enabled:
-        service._personal_opportunities = SimpleNamespace(plans=object(), mailbox=object())
+        service._personal_opportunities = SimpleNamespace(
+            plans=object(), mailbox=object(), workers=SimpleNamespace(cfg=SimpleNamespace(enabled=True)),
+        )
     tools = service._get_nucleus_tools()
     names = tuple(
         str(getattr(tool, "tool_name", "") or getattr(tool, "action_name", "") or "")
         for tool in tools
     )
-    optional = {"nucleus_plan_pool", "nucleus_goal", "nucleus_session_message"}
+    optional = {"nucleus_plan_pool", "nucleus_goal", "nucleus_session_message",
+                "subagent", "send_message", "list_agents"}
     expected = tuple(name for name in HEARTBEAT_TOOL_NAMES if enabled or name not in optional)
     assert names == expected
     assert "nucleus_learn" not in names
@@ -55,6 +58,8 @@ def test_heartbeat_pool_matches_allowlist_exactly(enabled: bool) -> None:
     schema_names = [tool.to_schema()["function"]["name"] for tool in tools]
     assert "tool-nucleus_learn" not in schema_names
     assert "action-author_self_continuity_checkpoint" not in schema_names
+    if enabled:
+        assert {"subagent", "send_message", "list_agents"} <= set(schema_names)
     assert "bash" in schema_names
     assert "bash" in LIFE_ENGINE_INTERNAL_MANIFEST
     assert "tool-bash" not in LIFE_ENGINE_INTERNAL_MANIFEST
@@ -62,6 +67,16 @@ def test_heartbeat_pool_matches_allowlist_exactly(enabled: bool) -> None:
     assert "web_search" in schema_names
     assert "web_fetch" in schema_names
     assert "tool-nucleus_reflect_now" not in schema_names
+
+
+def test_draining_disabled_worker_hides_dispatch_tools() -> None:
+    service = LifeEngineService.__new__(LifeEngineService)
+    service._personal_opportunities = SimpleNamespace(
+        plans=object(), mailbox=object(), workers=SimpleNamespace(cfg=SimpleNamespace(enabled=False)),
+    )
+    names = {tool.to_schema()["function"]["name"] for tool in service._get_nucleus_tools()}
+    assert names.isdisjoint({"subagent", "list_agents", "send_message"})
+    assert "tool-nucleus_goal" in names
 
 
 def test_learning_tool_classes_still_exist_outside_heartbeat() -> None:

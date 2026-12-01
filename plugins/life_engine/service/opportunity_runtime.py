@@ -65,6 +65,14 @@ async def attach_opportunity_runtime(service: Any) -> OpportunityRuntime:
 
     ledger = service._get_life_event_store()
     personal = PersonalOpportunities(service)
+    if personal.workers is not None and claim is not None:
+        from ..dsh_worker_host.workspace import ensure_worker_prompts
+
+        await ensure_worker_prompts(service)
+    elif personal.workers is None and getattr(service._cfg(), "worker", None) is not None:
+        from .heartbeat_workers import HeartbeatWorkers
+
+        personal.workers = await HeartbeatWorkers.restore_disabled(service)
     service._personal_opportunities = personal
     if claim is not None:
         get_logger("life_engine").info(

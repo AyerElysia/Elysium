@@ -1088,9 +1088,19 @@ PowerShell：
 .\deploy.ps1 run
 ```
 
+### 潜意识 Worker
+
+部署配置在 `config/plugins/life_engine/config.toml` 的 `[worker]`。`enabled` 控制是否给潜意识挂载派工工具，默认关闭。`dsh_root` 指向已构建的 DSH 源码树，`node_path` 指向可执行的 Node；`task_name` 选择用于 Worker 的模型任务。并发、时限、轮数、token 和材料大小分别使用本节现有配置。涉及私密材料时，按现行部署授权选择 Worker 模型和输入范围。
+
+1. 核对配置指向的 Node、DSH 构建产物及所选模型路由。需要联网时同时检查公开检索与网页读取服务。启动采用当前 Elysium 实例的正常控制入口。具体默认值见[Worker 配置](../../plugins/life_engine/core/config.py)。
+2. 工程模板在 `plugins/life_engine/templates/`。服务启用 Worker 并取得运行所有权后，会给缺失的 `WORKER.md`、`WORKER_GUIDE.md` 放入初始版本。更改已有部署时，在 `data/life_engine_workspace/HEARTBEAT.md` 的“计划和 Session 通信”后合并一次 [Worker 段落](../../plugins/life_engine/templates/HEARTBEAT_WORKER_SECTION.md)，保留原有指导。Spark 这个位置已安装。两个指南均可直接在工作区编辑。
+3. 在普通心跳与计划心跳请求里找 `subagent`、`send_message` 和 `list_agents`，在主意识请求里核对工具边界。心跳系统提示词只增加一小段引导；长指南由潜意识按需读，子级提示词由宿主读工作区 `WORKER.md`。
+4. 用临时工作区的一份测试材料派工，记录 `agent`、`run_id`。查清是否只是受理、是否已有终态、`artifacts.manifest` 和草稿能否实际打开。用 `send_message` 续做时核对同一个 `agent`、新的执行回执和第二份可读结果。有计划时再验 `wait(worker_run_id=…)`、结果送达、潜意识验收与发给主意识的结案报告。
+5. 子级报告失败、中断或超时时，按 `run_id` 核对执行状态和是否有可用草稿，向潜意识保留具体原因。维护前先检查在途委托。计划结果、工作区交付目录和 `data/dsh_workers/` 中的执行记录均可能还有待验收的材料。
+
 ### 11.1.1 Spark 迁移实例（当前现场）
 
-Spark 主机 `spark-f3b0` 的正式目录是 `/home/ayerelysia/Elysia/Elysium`。2026-09-09 晚用户明确要求补充 `elysia-attach` 和手动 `systemctl restart elysium`。截至 2026-09-10 00:10，`ayerelysia` 的 `~/.local/bin/elysia-attach` 已安装，自动识别原有 `elysium` tmux 会话或系统服务专属会话；不会启动、重启或创建第二个本体。`elysium.service` 与安装器已准备并通过临时服务测试，但管理员认证尚未完成，系统级单元仍为 `not-found`，不可宣称已安装。
+Spark 主机 `spark-f3b0` 的正式目录是 `/home/ayerelysia/Elysia/Elysium`。2026-12-01 22:07 核对时，`elysium.service` 已安装，状态为 inactive，Restart=no。当前运行进程由用户 `ayerelysia` 的 `tmux -L elysium` 持有，在 `elysium` 会话中以前台 Python 运行 `main.py`，监听本机 18000 和 8087。进程号和归属会变，操作前用 `tmux -L elysium list-panes -a`、`systemctl show elysium` 和 `ss -ltnp` 重新核对。沿原 tmux 重启时，先让该 pane 中的进程正常退出；确认旧进程退出且端口释放后，再沿原启动命令启动一个前台实例。系统单元只在明确切换归属后接手。`elysia-attach` 用来连接现有控制台。
 
 ```bash
 cd /home/ayerelysia/Elysia/Elysium
@@ -1099,7 +1109,7 @@ elysia-attach heartbeat   # 独立心跳查看，不启动本体
 elysia-attach status      # 系统服务状态与实际控制台 PID
 ```
 
-若当前 shell 尚未加载 `~/.local/bin`，可以重新登录，或直接运行 `/home/ayerelysia/.local/bin/elysia-attach`。系统级入口需操作者在 Spark 终端执行一次（密码只输入当地 sudo 提示，不发送给 agent）：
+若当前 shell 尚未加载 `~/.local/bin`，可以重新登录，或直接运行 `/home/ayerelysia/.local/bin/elysia-attach`。在尚未安装系统级控制入口的新部署上，可在 Spark 终端安装该单元：
 
 ```bash
 sudo bash /home/ayerelysia/Elysia/Elysium/scripts/install_spark_controls.sh

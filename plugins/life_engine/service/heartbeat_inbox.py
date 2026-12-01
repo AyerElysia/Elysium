@@ -12,6 +12,7 @@ from typing import Any
 from ..storage.event_contracts import LifeEventConsumerCursor, LifeEventStorePort
 from ..storage.runtime_contracts import RuntimeStateRecord, RuntimeStateStorePort
 from .event_bus import LifeEvent
+from .heartbeat_workers import is_worker_result
 from .plan_pool import is_plan_event
 from .session_mailbox import is_session_mail
 
@@ -262,7 +263,7 @@ class HeartbeatInbox:
                 raise ValueError("HeartbeatRawLedgerNotOrdered")
             if not advance_cursor and not (
                 0 < position <= cursor.position
-                and (is_plan_event(event) or is_session_mail(event, recipient="heartbeat"))
+                and (is_plan_event(event) or is_worker_result(event) or is_session_mail(event, recipient="heartbeat"))
             ):
                 raise ValueError("HeartbeatPendingInternalEventInvalid")
             if not await self._eligible(event):
@@ -275,7 +276,7 @@ class HeartbeatInbox:
             record = _record(event, raw, reference=False)
             reference = len(record) > _PAGE_BODY_BUDGET
             if reference:
-                if is_plan_event(event) or is_session_mail(event, recipient="heartbeat"):
+                if is_plan_event(event) or is_worker_result(event) or is_session_mail(event, recipient="heartbeat"):
                     raise ValueError("HeartbeatInternalEventExceedsPageBudget")
                 record = _record(event, raw, reference=True)
                 if len(record) > _PAGE_BODY_BUDGET:

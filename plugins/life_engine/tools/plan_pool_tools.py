@@ -114,6 +114,7 @@ class LifeGoalTool(BaseTool):
         resume_at: Annotated[str | None, "wait 的恢复时刻，写带时区偏移的 ISO 8601"] = None,
         outcome: Annotated[GoalOutcome | None, "finish 明确选择完成或失败"] = None,
         report: Annotated[str | None, "finish 发给主意识的内部报告，至多 3000 UTF-8 字节"] = None,
+        worker_run_id: Annotated[str | None, "wait 时可填派工回执中的 run_id，结果返回后继续该计划"] = None,
     ) -> tuple[bool, dict[str, Any]]:
         try:
             pool, actor, surface = _plan_service(self)
@@ -132,6 +133,7 @@ class LifeGoalTool(BaseTool):
                 resume_at=resume_at,
                 outcome=outcome,
                 report=report,
+                **({"worker_run_id": worker_run_id} if worker_run_id else {}),
             )
         except (LookupError, OSError, TypeError, ValueError, RuntimeError) as error:
             return False, {

@@ -112,6 +112,9 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "nucleus_plan_pool",
     "nucleus_goal",
     "nucleus_session_message",
+    "subagent",
+    "send_message",
+    "list_agents",
     "nucleus_rest_heartbeat",
     "bash",
     "read",
@@ -131,7 +134,7 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
 )
 
 LIFE_ENGINE_INTERNAL_MANIFEST: tuple[str, ...] = tuple(
-    name if name in DSH_FILE_TOOL_NAMES or name in {"bash", "web_search", "web_fetch"} else f"tool-{name}"
+    name if name in DSH_FILE_TOOL_NAMES or name in {"bash", "web_search", "web_fetch", "subagent", "send_message", "list_agents"} else f"tool-{name}"
     for name in HEARTBEAT_TOOL_NAMES
 )
 
@@ -155,6 +158,7 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         LifeEngineReadFileTool,
         LifeEngineWriteFileTool,
     )
+    from ..tools.dsh_worker_tools import WORKER_TOOLS
     from ..tools.exec_tools import LifeEngineBashTool
     from ..tools.grep_tools import LifeEngineGrepFileTool
     from ..tools.plan_pool_tools import LifeGoalTool, LifePlanPoolTool
@@ -170,6 +174,7 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         LifeGoalTool,
         LifeEngineSessionMessageTool,
         LifeEngineRestHeartbeatTool,
+        *WORKER_TOOLS,
         LifeEngineBashTool,
         LifeEngineReadFileTool,
         LifeEngineWriteFileTool,

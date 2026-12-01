@@ -12,6 +12,7 @@ from src.kernel.logger import get_logger
 from ..storage.runtime_contracts import RuntimeStateConflict
 from .event_bus import LifeEvent
 from .heartbeat_inbox import HeartbeatRawPage
+from .heartbeat_workers import HeartbeatWorkers, is_worker_result
 from .plan_pool import PlanPool, is_plan_event
 from .session_mailbox import (
     SESSION_MAIL_CHATTER_STREAM_ID,
@@ -33,6 +34,7 @@ class PersonalOpportunityInputChanged(RuntimeError):
 class PersonalOpportunities:
     """Shared scheduler binding; repositories own the meaning of each due fact."""
 
+    workers: HeartbeatWorkers | None = None
     plans: PlanPool | None = None
     mailbox: SessionMailbox | None = None
 
@@ -84,6 +86,8 @@ class PersonalOpportunities:
             self.mailbox = SessionMailbox(self.ledger, self.state, wake=self._wake_session_mail)
         if getattr(config, "plans_enabled", False):
             self.plans = PlanPool(service)
+        if getattr(getattr(service._cfg(), "worker", None), "enabled", False):
+            self.workers = HeartbeatWorkers(service)
         if self.mailbox is not None or self.plans is not None:
             get_logger("life_engine").info(
                 "主动机会扩展已接入: "
@@ -110,6 +114,8 @@ class PersonalOpportunities:
         producers = [self._poll_existing]
         if self.mailbox is not None:
             producers.append(self._poll_session_mail)
+        if self.workers is not None and not self.workers.drained:
+            producers.append(self.workers.poll)
         if self.plans is not None:
             producers.append(self.plans.poll)
         failures = []
@@ -354,6 +360,8 @@ class PersonalOpportunities:
         from ..opportunity.appointments import is_appointment_event
         from .care_pool import is_care_capacity_review
 
+        if self.workers is not None and is_worker_result(event):
+            return not await self._has_seen(event)
         if self.plans is not None and is_plan_event(event):
             return await self.plans.current(event)
         if self.mailbox is not None and is_session_mail(event, recipient="heartbeat"):
@@ -381,6 +389,7 @@ class PersonalOpportunities:
             if (
                 is_appointment_event(event, target="heartbeat")
                 or (self.plans is not None and is_plan_event(event))
+                or (self.workers is not None and is_worker_result(event))
                 or (self.mailbox is not None and is_session_mail(event, recipient="heartbeat"))
                 or self.is_care_emergence(event)
                 or is_care_capacity_review(event)
@@ -459,14 +468,16 @@ class PersonalOpportunities:
     async def pending_heartbeat_before_cursor(self, position: int) -> tuple[LifeEvent, ...]:
         """Recover pending addressed work that the ordinary raw cursor did not consume."""
         pending = list(await self.mailbox.pending("heartbeat", limit=4)) if self.mailbox else []
+        if self.workers is not None:
+            pending.extend(await self.workers.pending())
         if self.plans is not None:
             event = await self.plans.pending_goal()
             if event is not None:
                 pending.append(event)
-        return tuple(
+        return tuple([
             event for event in sorted(pending, key=lambda item: item.sequence)
-            if 0 < event.sequence <= position
-        )
+            if 0 < event.sequence <= position and await self.heartbeat_current(event)
+        ])
 
     async def require_current_heartbeat(self, events: tuple[LifeEvent, ...]) -> None:
         for event in events:

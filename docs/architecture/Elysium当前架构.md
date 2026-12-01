@@ -214,9 +214,20 @@ Life Event（追加式发生历史）
 
 ---
 
-## 8. 已退役的使命编排
+## 8. 潜意识委派 Worker
 
-旧 Mission 的派工、规划、调度和心跳轮询已下线。历史 `agent_result` 仍可从事件账本读回。计划池、Goal 与 Session 信箱继续处理主体计划和结果报告。
+潜意识可以把阅读查证、记忆整理和创作草稿等工作交给独立的 DSH 子 Session。主意识通过现有计划池与内部信箱提出需要或追问。普通心跳和计划心跳在功能开启时拥有 `subagent`、`send_message`、`list_agents`。主意识、场景意识和子级自身都没有派工权限。
+
+| 环节 | 数据、归属与后续动作 |
+| --- | --- |
+| 委派 | 心跳指定简报、材料和完成条件。Elysium 保存发起者、工具调用、子 Session 与这次执行的关联。`agent` 用于继续对话，`run_id` 用于识别一次执行。 |
+| 执行 | 本机宿主运行 DSH 原生子 Session。子级拿到工作区的 `WORKER.md`、简报和显式提供的材料。授权文件位于 `inputs/`，续写可见上轮草稿 `previous/`；本次可写 `drafts/`。`access="web"` 的委派可使用已配置的公开检索与网页读取能力。 |
+| 等待与交付 | 当前计划可调用 `nucleus_goal(action="wait", worker_run_id=…)`。子级终态和产物引用以执行编号归档、交给潜意识。普通委派也能收到结果。受理与补充排队回执只记录工作已登记。 |
+| 验收 | 潜意识读产物清单、报告及草稿，复核依据。通过 `send_message` 可让原子级补做。正式记忆、关系理解及对外履约由爱莉作决定。关联计划最终通过 `nucleus_goal(action="finish", outcome=…, report=…)` 向主意识交代成功或失败。 |
+
+Worker 的报告和草稿标注来源，归档在工作区 `runtime/worker_artifacts/` 的单次执行目录。原始材料、子级的判断和潜意识采纳后的正式内容分别保留来源。回放历史时仍可读取旧 Mission 的 `agent_result` 事件。
+
+安装与核对见[部署与使用](../operations/deployment_and_usage.md#潜意识-worker)。操作示例见[委派指南](../../plugins/life_engine/templates/WORKER_GUIDE.md)。
 
 ---
 

@@ -46,6 +46,22 @@ class LifeEngineConfig(BaseConfig):
             "max_consecutive_tool_stalls_per_heartbeat",
         },
         "model": {"task_name", "chatter_task_name"},
+        "worker": {
+            "enabled",
+            "task_name",
+            "dsh_root",
+            "node_path",
+            "max_active",
+            "timeout_seconds",
+            "poll_interval_seconds",
+            "recent_limit",
+            "max_turns",
+            "max_total_tokens",
+            "max_output_tokens",
+            "max_material_bytes",
+            "max_files",
+            "input_patterns",
+        },
         "memory_index": {
             "enabled",
             "backend_enabled",
@@ -1083,6 +1099,53 @@ class LifeEngineConfig(BaseConfig):
         )
 
 
+    @config_section("worker")
+    class WorkerSection(SectionBase):
+        """Limits and runtime options for native DSH child Sessions."""
+
+        enabled: bool = Field(
+            default=False, description="允许潜意识使用本机 DSH Worker。",
+        )
+        task_name: str = Field(
+            default="utility", description="Worker 单独使用的模型任务名，取首个 OpenAI 兼容路由。",
+        )
+        dsh_root: str = Field(
+            default="Elysia-Harness/dsh", description="已构建的 DSH 根目录，支持项目相对路径。",
+        )
+        node_path: str = Field(
+            default="node", description="Worker 宿主的 Node 可执行文件。",
+        )
+        max_active: int = Field(
+            default=1, ge=1, le=16, description="允许同时执行的 Worker 数。",
+        )
+        timeout_seconds: int = Field(
+            default=600, ge=10, le=86400, description="每个运行的总时限，秒。",
+        )
+        poll_interval_seconds: int = Field(
+            default=5, ge=1, le=300, description="对账间隔，秒。",
+        )
+        recent_limit: int = Field(
+            default=12, ge=1, le=100, description="查询中最近结束的条目数。",
+        )
+        max_turns: int = Field(
+            default=16, ge=1, le=120, description="单次委派的模型轮数上限。",
+        )
+        max_total_tokens: int = Field(
+            default=96000, ge=1000, le=2000000, description="单次委派累计 token 预算。",
+        )
+        max_output_tokens: int = Field(
+            default=4096, ge=128, le=32000, description="每轮最大输出 token。",
+        )
+        max_material_bytes: int = Field(
+            default=1048576, ge=1024, le=16777216, description="每批输入及每次归档的 UTF-8 总字节上限。",
+        )
+        max_files: int = Field(
+            default=64, ge=1, le=256, description="每批授权或交付的文件数量上限。",
+        )
+        input_patterns: list[str] = Field(
+            default=["*.md", "notes/**", "diaries/**", "narrative/**", "dreams/**", "thoughts/**", "received/**", "runtime/worker_artifacts/**"], description="可被显式委派的文本材料，根路径通配只匹配一层。",
+        )
+
     @config_section("bash")
     class BashSection(SectionBase):
         """Local, confined foreground shell settings."""
@@ -1687,6 +1750,7 @@ class LifeEngineConfig(BaseConfig):
     history_retrieval: HistoryRetrievalSection = Field(
         default_factory=HistoryRetrievalSection
     )
+    worker: WorkerSection = Field(default_factory=WorkerSection)
     bash: BashSection = Field(default_factory=BashSection)
     web: WebSection = Field(default_factory=WebSection)
     thresholds: ThresholdsSection = Field(default_factory=ThresholdsSection)

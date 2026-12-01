@@ -22,6 +22,24 @@
     },
     {
       "component_type": "tool",
+      "component_name": "subagent",
+      "dependencies": [],
+      "enabled": true
+    },
+    {
+      "component_type": "tool",
+      "component_name": "send_message",
+      "dependencies": [],
+      "enabled": true
+    },
+    {
+      "component_type": "tool",
+      "component_name": "list_agents",
+      "dependencies": [],
+      "enabled": true
+    },
+    {
+      "component_type": "tool",
       "component_name": "nucleus_session_message",
       "dependencies": [],
       "enabled": true
