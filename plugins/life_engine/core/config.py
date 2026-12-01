@@ -1135,6 +1135,10 @@ class LifeEngineConfig(BaseConfig):
             description="网页提取超时（秒）。",
         )
 
+        search_max_queries: int = Field(
+            default=10, ge=1, le=10, description="单次 web_search 允许提交的最大查询数。",
+        )
+
         default_search_max_results: int = Field(
             default=5,
             ge=1,

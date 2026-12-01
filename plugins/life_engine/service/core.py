@@ -8626,12 +8626,13 @@ class LifeEngineService(BaseService):
 
     @staticmethod
     def _resolve_heartbeat_tool_class(registry: ToolRegistry, tool_name: str) -> Any:
-        """Resolve heartbeat names, keeping the Bash entry on its bare schema name."""
+        """Resolve heartbeat calls and require canonical names for Bash and Web tools."""
 
         from ..tools._utils import resolve_registry_tool
 
         tool = resolve_registry_tool(registry, tool_name)
-        if getattr(tool, "tool_name", None) == "bash" and tool_name.strip() != "bash":
+        canonical = getattr(tool, "tool_name", None)
+        if canonical in {"bash", "web_search", "web_fetch"} and tool_name.strip() != canonical:
             return None
         return tool
 

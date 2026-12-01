@@ -11,7 +11,6 @@ import pytest
 
 from plugins.life_engine.core.chatter import (
     LifeChatter,
-    LifeRecognizeVoiceTool,
     LifeSendFileAction,
     LifeSendImageAction,
     LifeSendTextAction,
@@ -438,43 +437,6 @@ async def test_life_send_voice_action_sends_existing_local_audio(
     assert sent["voice_data"] == "ZmFrZS13YXY="
 
 
-async def test_life_recognize_voice_tool_uses_current_audio(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    voice_message = Message(
-        message_id="voice-1",
-        content="ZmFrZS1hdWRpbw==",
-        processed_plain_text="[语音]",
-        message_type=MessageType.VOICE,
-        sender_id="user-1",
-        sender_name="Ayer",
-        platform="feishu",
-        chat_type="private",
-        stream_id="stream-1",
-    )
-    tool = LifeRecognizeVoiceTool.__new__(LifeRecognizeVoiceTool)
-    tool.chat_stream = SimpleNamespace(
-        context=SimpleNamespace(
-            unread_messages=[voice_message],
-            current_message=voice_message,
-            history_messages=[],
-        )
-    )
-    manager = SimpleNamespace(
-        recognize_voice=AsyncMock(return_value="语音转写：你好"),
-    )
-    monkeypatch.setattr(
-        "src.core.managers.media_manager.get_media_manager",
-        lambda: manager,
-    )
-
-    ok, result = await tool.execute("latest")
-
-    assert ok is True
-    assert result == "语音转写：你好"
-    manager.recognize_voice.assert_awaited_once()
-
-
 async def test_life_send_voice_action_uses_local_tts_service(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -616,7 +578,6 @@ def test_life_media_capabilities_are_registered_for_enabled_chatter() -> None:
         LifeSendFileAction,
         LifeSendImageAction,
         LifeSendVoiceAction,
-        LifeRecognizeVoiceTool,
     }
     assert media_components <= set(enabled_components)
     assert media_components.isdisjoint(disabled_components)
@@ -645,13 +606,13 @@ def test_follow_up_instruction_turns_assistant_tail_into_user_turn() -> None:
     response.add_payload(
         LLMPayload(
             ROLE.ASSISTANT,
-            [Text("需要回复"), ToolCall(id="call-1", name="tool-recognize_voice", args="{}")],
+            [Text("需要回复"), ToolCall(id="call-1", name="read", args='{"file_path":"notes/example.md"}')],
         )
     )
     response.add_payload(
         LLMPayload(
             ROLE.TOOL_RESULT,
-            ToolResult(value="ok", call_id="call-1", name="tool-recognize_voice"),
+            ToolResult(value="ok", call_id="call-1", name="read"),
         )
     )
     response.add_payload(LLMPayload(ROLE.ASSISTANT, Text("__SUSPEND__")))
@@ -767,7 +728,7 @@ def test_life_tool_parallel_policy_only_allows_safe_reads() -> None:
 def test_life_tool_parallel_batches_only_consecutive_safe_calls() -> None:
     calls = [
         SimpleNamespace(name="read", args={}),
-        SimpleNamespace(name="nucleus_web_search", args={}),
+        SimpleNamespace(name="web_search", args={}),
         SimpleNamespace(name="write", args={}),
         SimpleNamespace(name="nucleus_list_files", args={}),
         SimpleNamespace(name="action-life_send_text", args={}),
@@ -779,7 +740,7 @@ def test_life_tool_parallel_batches_only_consecutive_safe_calls() -> None:
     ]
 
     assert batches == [
-        (["read", "nucleus_web_search"], True),
+        (["read", "web_search"], True),
         (["write"], False),
         (["nucleus_list_files"], True),
         (["action-life_send_text"], False),

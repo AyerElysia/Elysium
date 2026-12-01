@@ -19,7 +19,7 @@ from typing import Any
 
 from ..tools.dsh_file_contract import DSH_FILE_TOOL_NAMES
 
-# Use the advertised model names. The DSH file tools and bash use bare names.
+# Use the advertised model names, including bare DSH tool names.
 
 CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
     # 记忆见证意识只读取经历账本，不注入聊天或行动工具。
@@ -37,11 +37,9 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         "action-life_send_voice",
         "action-life_pass_and_wait",
         "tool-conversation_evidence",
-        "tool-recognize_voice",
         "tool-recall_context",
         "tool-nucleus_read_event",
         "tool-nucleus_search_memory",
-        "tool-nucleus_relations",
         "action-send_emoji_meme",
         "tool-platform_action",
         "tool-nucleus_proactive_query",
@@ -49,8 +47,8 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         # 与 chatter._build_primary_tool_guide 静态文案对齐——文案列出的工具必须
         # 在 chat manifest 里，否则模型照文案调用会被过滤成"未知的工具"
         "bash",
-        "tool-nucleus_browser_fetch",
-        "tool-nucleus_web_search",
+        "web_fetch",
+        "web_search",
         "edit",
         "tool-nucleus_apply_patch",
         "glob",
@@ -128,12 +126,12 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "nucleus_search_memory",
     "nucleus_proactive_query",
     "nucleus_skill",
-    "nucleus_web_search",
-    "nucleus_browser_fetch",
+    "web_search",
+    "web_fetch",
 )
 
 LIFE_ENGINE_INTERNAL_MANIFEST: tuple[str, ...] = tuple(
-    name if name in DSH_FILE_TOOL_NAMES or name == "bash" else f"tool-{name}"
+    name if name in DSH_FILE_TOOL_NAMES or name in {"bash", "web_search", "web_fetch"} else f"tool-{name}"
     for name in HEARTBEAT_TOOL_NAMES
 )
 
@@ -163,7 +161,7 @@ def heartbeat_tool_classes() -> list[type[Any]]:
     from ..tools.rest_tools import LifeEngineRestHeartbeatTool
     from ..tools.session_mailbox_tools import LifeEngineSessionMessageTool
     from ..tools.skill_tools import LifeEngineSkillTool
-    from ..tools.web_tools import LifeEngineBrowserFetchTool, LifeEngineWebSearchTool
+    from ..tools.web_tools import LifeEngineWebFetchTool, LifeEngineWebSearchTool
 
     classes: tuple[type[Any], ...] = (
         LifeEngineAppointmentTool,
@@ -186,7 +184,7 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         LifeEngineProactiveQueryTool,
         LifeEngineSkillTool,
         LifeEngineWebSearchTool,
-        LifeEngineBrowserFetchTool,
+        LifeEngineWebFetchTool,
     )
     by_name: dict[str, type[Any]] = {}
     for cls in classes:

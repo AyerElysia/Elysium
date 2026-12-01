@@ -708,7 +708,6 @@ SOUL.md 不可用，life_chatter 拒绝生成回复
 | `action-life_send_file` | 向当前聊天表面发送一个已有本地普通文件 | 文件类型开放；拒绝目录、通配符和不可读路径，通用上限 100 MiB；飞书进一步要求非空且不超过 30 MiB |
 | `action-life_send_image` | 发送已有本地图片 | 接受绝对路径或 `~` 路径；不负责生成图片 |
 | `action-life_send_voice` | 发送已有本地音频文件，或通过本地 `tts_voice_plugin:service:tts` 合成后发送 | 飞书发送使用项目依赖 `imageio-ffmpeg` 转为 Opus；Surface 自动语音场景拒绝重复显式合成 |
-| `tool-recognize_voice` | 识别当前会话里的语音 | 优先音频理解，失败时将入站 Opus 转为 WAV 并回退 ASR；实际效果取决于模型协议兼容性 |
 
 这些能力只进入聊天意识工具清单，由主体在理解上下文后主动选择。不得增加关键词匹配、消息类型触发器或“收到图片/语音就自动调用”的机械规则。
 
@@ -890,7 +889,7 @@ display_name_negative_cache_ttl = 300.0
 
 1. **发送图片**：让主体发送 workspace 内已有图片；确认飞书收到可正常预览的图片，而非路径文本或失败占位。
 2. **发送语音**：准备一段短音频，让主体调用 `life_send_voice`；确认飞书收到可播放的 `audio` 消息，时长正常。
-3. **识别语音**：向机器人发送一段内容明确的新语音，让主体主动调用 `recognize_voice`；确认资源下载成功，回复包含真实语义而不是只显示 `[语音]`。
+3. **入站语音**：向机器人发送一段内容明确的新语音，确认适配器取得音频，并检查实际模型请求里的音频或媒体服务生成的转写。
 4. **接收普通附件**：发送一个内容可核对的非空文件。核对消息只携带 `path`、`sha256`、`storage_key` 等引用，且物化文件的 SHA-256 与原文件一致。
 5. **发送普通附件**：让主体调用 `life_send_file` 发送 workspace 内一个小于 30 MiB 的非空文件；确认飞书收到 `file` 消息且可正常下载，不能只出现本地路径文本。再以空文件和超限文件各验证一次显式拒绝。
 
@@ -1538,7 +1537,7 @@ config/
 - [ ] QQ/NapCat 部署与恢复路径完善
 - [ ] Life Memory、见证、学习、叙事和自主意向的功能测试
 - [ ] MCP 服务配置与权限隔离
-- [ ] DeepSeek 官方联网工具凭据已配置。`[web].deepseek_api_key_env` 默认指向 `DEEPSEEK_WEB_API_KEY`，也可用 `[web].deepseek_api_key_file` 指向运行用户可读的 `0600` 文件。对公开主题试跑 `nucleus_web_search`，再用 `nucleus_browser_fetch` 验证能读到正文。
+- [ ] DeepSeek 官方联网工具凭据已配置。`[web].deepseek_api_key_env` 默认指向 `DEEPSEEK_WEB_API_KEY`，也可用 `[web].deepseek_api_key_file` 指向运行用户可读的 `0600` 文件。对公开主题试跑 `web_search(queries=["公开主题"])`，从返回的来源选一个公开网址，用 `web_fetch(url=...)` 验证正文。单批查询数在 `[web].search_max_queries` 配置。
 - [ ] 原生图片/视频/音频能力矩阵
 - [ ] 屏幕观察的隐私和平台差异
 - [ ] 直播和实时语音场景意识接入

@@ -43,11 +43,10 @@ _READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset({
     "grep",
     "recall_context",
     "nucleus_search_memory",
-    "nucleus_relations",
     "fetch_life_memory",
     "conversation_evidence",
-    "nucleus_web_search",
-    "nucleus_browser_fetch",
+    "web_search",
+    "web_fetch",
     "nucleus_proactive_query",
 })
 

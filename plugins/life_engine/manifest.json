@@ -94,19 +94,13 @@
     },
     {
       "component_type": "tool",
-      "component_name": "nucleus_relations",
+      "component_name": "web_search",
       "dependencies": [],
       "enabled": true
     },
     {
       "component_type": "tool",
-      "component_name": "nucleus_web_search",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "nucleus_browser_fetch",
+      "component_name": "web_fetch",
       "dependencies": [],
       "enabled": true
     },
@@ -161,12 +155,6 @@
     {
       "component_type": "action",
       "component_name": "life_send_voice",
-      "dependencies": [],
-      "enabled": true
-    },
-    {
-      "component_type": "tool",
-      "component_name": "recognize_voice",
       "dependencies": [],
       "enabled": true
     },

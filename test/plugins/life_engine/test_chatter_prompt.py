@@ -172,8 +172,8 @@ async def test_life_chatter_system_prompt_includes_memory_and_chatter_tools_not_
     assert "life_send_text" in prompt
     assert "reason" in prompt
     assert "action-think" not in LifeChatter._build_primary_tool_guide()
-    assert "nucleus_browser_fetch" in LifeChatter._build_primary_tool_guide()
-    assert "nucleus_web_search" in LifeChatter._build_primary_tool_guide()
+    assert "web_fetch" in LifeChatter._build_primary_tool_guide()
+    assert "web_search" in LifeChatter._build_primary_tool_guide()
     assert "nucleus_apply_patch" in LifeChatter._build_primary_tool_guide()
     assert "`bash`" in LifeChatter._build_primary_tool_guide()
     assert "nucleus_bash" not in LifeChatter._build_primary_tool_guide()

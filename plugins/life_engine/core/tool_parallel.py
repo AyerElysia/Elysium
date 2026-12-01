@@ -9,8 +9,7 @@ _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "conversation_evidence",
         "fetch_life_memory",
-        "nucleus_browser_fetch",
-        "tool-nucleus_browser_fetch",
+        "web_fetch",
         "recall_context",
         "grep",
         "tool-grep",
@@ -18,8 +17,7 @@ _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
         "nucleus_proactive_query",
         "read",
         "tool-read",
-        "nucleus_web_search",
-        "tool-nucleus_web_search",
+        "web_search",
     }
 )
 

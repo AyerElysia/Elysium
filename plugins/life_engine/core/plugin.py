@@ -111,7 +111,6 @@ class LifeEnginePlugin(BasePlugin):
             from .chatter import (
                 LifeChatter,
                 LifePassAndWaitAction,
-                LifeRecognizeVoiceTool,
                 LifeSendFileAction,
                 LifeSendImageAction,
                 LifeSendTextAction,
@@ -127,7 +126,6 @@ class LifeEnginePlugin(BasePlugin):
                     LifeSendImageAction,
                     LifeSendVoiceAction,
                     LifePassAndWaitAction,
-                    LifeRecognizeVoiceTool,
                 ]
             )
 

@@ -31,13 +31,6 @@ async def test_daily_decay_compatibility_hook_never_mutates_memory() -> None:
     memory.apply_decay.assert_not_awaited()
 
 
-def test_canonical_relation_tool_is_reachable_from_chat_runtime() -> None:
-    from plugins.life_engine.memory.tools import NucleusRelationsTool
-
-    assert "life_engine_internal" in NucleusRelationsTool.chatter_allow
-    assert "life_chatter" in NucleusRelationsTool.chatter_allow
-
-
 async def test_direct_legacy_decay_entry_point_fails_closed() -> None:
     service = object.__new__(LifeMemoryService)
 
@@ -108,23 +101,18 @@ async def test_second_retrieval_trace_writers_fail_closed(method_name: str) -> N
         await getattr(service, method_name)(object())
 
 
-def test_model_visible_memory_tools_have_one_authoring_and_relation_path() -> None:
+def test_model_visible_memory_tools_expose_memory_search() -> None:
     assert boundary_tools.__all__ == []
-    assert [tool.tool_name for tool in MEMORY_TOOLS] == [
-        "nucleus_search_memory",
-        "nucleus_relations",
-    ]
+    assert [tool.tool_name for tool in MEMORY_TOOLS] == ["nucleus_search_memory"]
 
 
 def test_formal_components_and_manifests_expose_only_canonical_memory_surfaces() -> None:
     components = LifeEnginePlugin(LifeEngineConfig()).get_components()
     component_classes = {str(getattr(item, "__name__", "")) for item in components}
     component_tools = {str(getattr(item, "tool_name", "")) for item in components}
-    resident_tools = {
-        "nucleus_search_memory",
-        "nucleus_relations",
-    }
+    resident_tools = {"nucleus_search_memory"}
     retired_tools = {
+        "nucleus_relations",
         "nucleus_memory_continuity_review",
         "nucleus_memory_stats",
         "nucleus_read_memory_boundary",

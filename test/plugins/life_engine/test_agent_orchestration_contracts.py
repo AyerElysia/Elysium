@@ -594,17 +594,17 @@ class TestConsciousnessManifestContracts:
         assert {
             "tool-recall_context",
             "tool-nucleus_search_memory",
-            "tool-nucleus_relations",
             "action-life_send_file",
             "action-life_send_image",
             "action-life_send_voice",
-            "tool-recognize_voice",
             "tool-platform_action",
             *registered_test_scene_extension.chat_tools,
         } <= manifest
         assert {
             "tool-nucleus_relate_file",
             "tool-nucleus_view_relations",
+            "tool-nucleus_relations",
+            "tool-recognize_voice",
             "tool-nucleus_forget_relation",
             "tool-nucleus_memory_stats",
             "tool-nucleus_save_media",

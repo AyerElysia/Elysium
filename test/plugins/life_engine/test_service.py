@@ -1381,39 +1381,6 @@ async def test_enqueue_direct_message_rejects_when_disabled(tmp_path: Path) -> N
         await service.enqueue_direct_message("帮我记一下")
 
 
-async def test_web_search_accepts_empty_time_range_as_unset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """旧调用传入 time_range='' 时应保持原搜索词。"""
-    from plugins.life_engine.tools.web_tools import LifeEngineWebSearchTool
-
-    captured: dict[str, object] = {}
-
-    async def _fake_deepseek_post(
-        plugin: object,
-        endpoint: str,
-        payload: dict[str, object],
-        timeout_seconds: int,
-    ) -> dict[str, object]:
-        captured["endpoint"] = endpoint
-        captured["payload"] = payload
-        return {"results": []}
-
-    monkeypatch.setattr(
-        "plugins.life_engine.tools.web_tools._deepseek_post_json",
-        _fake_deepseek_post,
-    )
-
-    tool = LifeEngineWebSearchTool(plugin=SimpleNamespace(config=LifeEngineConfig()))
-    ok, result = await tool.execute(query="测试", time_range="")
-
-    assert ok is True
-    assert result["action"] == "web_search"
-    assert captured["endpoint"] == "/v1/tools/search"
-    assert captured["payload"]["query"] == "测试"
-    assert "time_range" not in captured["payload"]
-
-
 async def test_heartbeat_success_consumes_raw_input_without_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

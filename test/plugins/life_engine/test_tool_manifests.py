@@ -28,8 +28,8 @@ _CHAT_GUIDE_TOOLS = {
     "write",
     "tool-nucleus_apply_patch",
     "glob",
-    "tool-nucleus_web_search",  # 联网搜索公开网页
-    "tool-nucleus_browser_fetch",  # 打开 URL 提取正文
+    "web_search",  # 联网搜索公开网页
+    "web_fetch",  # 打开 URL 提取正文
     "action-life_send_text",  # 发送文字给用户
     "action-life_pass_and_wait",  # 结束本轮
     "tool-nucleus_proactive_query",
@@ -49,7 +49,7 @@ def test_chat_manifest_keeps_registered_web_tools() -> None:
     from plugins.life_engine.tools.web_tools import WEB_TOOLS
 
     chat = set(get_tool_manifest("chat"))
-    missing = {f"tool-{cls.tool_name}" for cls in WEB_TOOLS} - chat
+    missing = {cls.to_schema()["function"]["name"] for cls in WEB_TOOLS} - chat
     assert not missing, f"chat manifest 丢掉了已注册的 Web 工具: {sorted(missing)}"
 
 
@@ -78,7 +78,7 @@ def test_manifest_kind_declared(kind: str) -> None:
     manifest = get_tool_manifest(kind)
     assert isinstance(manifest, list)
     assert all(
-        name in DSH_FILE_TOOL_NAMES or name == "bash"
+        name in DSH_FILE_TOOL_NAMES or name in {"bash", "web_search", "web_fetch"}
         or name.startswith(("tool-", "action-"))
         for name in manifest
     )
@@ -116,6 +116,7 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
         "nucleus_bash", "nucleus_todo", "nucleus_save_media",
         "nucleus_read_memory_boundary", "nucleus_memory_continuity_review", "read_context_group",
         "nucleus_opportunity_query", "nucleus_opportunity_command", "nucleus_capability_call",
+        "nucleus_relations", "recognize_voice", "nucleus_browser_fetch", "nucleus_web_search",
         *LEGACY_FILE_TOOL_NAMES,
     }
     for kind in ("chat", "livestream", "voice_live", "memory_witness"):
@@ -140,7 +141,7 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
     }
     assert "life_send_to" in names
     assert retired.isdisjoint(names)
-    assert {"bash", "nucleus_appointment", "glob", "recognize_voice"} <= names
+    assert {"bash", "nucleus_appointment", "glob", "web_fetch", "web_search"} <= names
 
 
 def test_stream_bound_wake_and_followup_are_not_registered() -> None:
@@ -153,8 +154,8 @@ def test_stream_bound_wake_and_followup_are_not_registered() -> None:
     assert "nucleus_tell_dfc" not in component_names
     assert "schedule_followup_message" not in component_names
     assert "nucleus_manage_autonomy_intent" not in component_names
-    assert "nucleus_browser_fetch" in component_names
-    assert "nucleus_web_search" in component_names
+    assert "web_fetch" in component_names
+    assert "web_search" in component_names
 
 
 @pytest.mark.parametrize(

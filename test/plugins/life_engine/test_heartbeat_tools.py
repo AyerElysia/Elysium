@@ -32,8 +32,8 @@ def test_heartbeat_pool_matches_allowlist_exactly(enabled: bool) -> None:
     assert "nucleus_write_narrative" not in names
     assert "author_self_continuity_checkpoint" not in names
     assert "read_context_group" not in names
-    assert "nucleus_web_search" in names
-    assert "nucleus_browser_fetch" in names
+    assert "web_search" in names
+    assert "web_fetch" in names
     banned = {
         "nucleus_reflect_now",
         "nucleus_review_subject_document",
@@ -59,8 +59,8 @@ def test_heartbeat_pool_matches_allowlist_exactly(enabled: bool) -> None:
     assert "bash" in LIFE_ENGINE_INTERNAL_MANIFEST
     assert "tool-bash" not in LIFE_ENGINE_INTERNAL_MANIFEST
     assert "tool-read_context_group" not in schema_names
-    assert "tool-nucleus_web_search" in schema_names
-    assert "tool-nucleus_browser_fetch" in schema_names
+    assert "web_search" in schema_names
+    assert "web_fetch" in schema_names
     assert "tool-nucleus_reflect_now" not in schema_names
 
 
@@ -73,7 +73,8 @@ def test_learning_tool_classes_still_exist_outside_heartbeat() -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["tool-nucleus_bash", "tool-nucleus_learn", "tool-nucleus_write_narrative", "tool-nucleus_todo"],
+    ["tool-nucleus_bash", "tool-nucleus_learn", "tool-nucleus_write_narrative", "tool-nucleus_todo",
+     "tool-nucleus_web_search", "nucleus_browser_fetch", "tool-web_fetch"],
 )
 async def test_unknown_heartbeat_tool_fails_closed(name: str) -> None:
     service = LifeEngineService.__new__(LifeEngineService)
