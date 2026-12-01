@@ -506,7 +506,7 @@ async def test_failed_heartbeat_round_keeps_exact_unconsumed_inputs(
     )
 
     with pytest.raises(RuntimeError, match="fixture ordinary heartbeat model failed"):
-        await service._run_heartbeat_round(collect_background_missions=False)
+        await service._run_heartbeat_round()
 
     author.assert_awaited_once()
     assert author.await_args.kwargs.get("authoring_attempt_timeout_seconds") is None
@@ -676,7 +676,7 @@ async def test_heartbeat_window_recovery_retries_exact_sealed_page_once(
         heartbeat_service, "create_llm_request", lambda **_kwargs: GuardAndReceiptRequest(),
     )
 
-    reply, committed = await service._run_heartbeat_round(collect_background_missions=False)
+    reply, committed = await service._run_heartbeat_round()
 
     assert attempts == ["window_rejected", "exact_delivery"]
     assert len(compactor.requests) == 1

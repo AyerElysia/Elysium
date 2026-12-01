@@ -861,44 +861,6 @@ class EventBuilder:
         )
         return event
 
-    def build_agent_result_event(
-        self,
-        agent_type: str,
-        result_text: str,
-        *,
-        success: bool = True,
-        rounds: int = 0,
-        duration_ms: int = 0,
-        heartbeat_run_id: str | None = None,
-        call_id: str | None = None,
-        parent_event_id: str | None = None,
-        causation_id: str | None = None,
-    ) -> LifeEngineEvent:
-        """构建后台智能体执行结果事件。"""
-        status = "成功" if success else "失败"
-        seq = self._next_sequence()
-        event_id = f"agent_result_{uuid4().hex}"
-        occurrence_id = f"life-agent-result:{event_id}"
-        return LifeEngineEvent(
-            event_id=event_id,
-            event_type=EventType.AGENT_RESULT,
-            timestamp=_now_iso(),
-            sequence=seq,
-            source=INTERNAL_PLATFORM,
-            source_detail=f"后台智能体 | {agent_type} | {status} | {rounds}轮 | {duration_ms}ms",
-            content=_shorten_text(result_text, max_length=500),
-            content_type="agent_result",
-            heartbeat_run_id=heartbeat_run_id,
-            call_id=call_id,
-            parent_event_id=parent_event_id,
-            causation_id=causation_id,
-            tool_name=f"agent:{agent_type}",
-            tool_success=success,
-            occurrence_id=occurrence_id,
-            content_ref=f"life-event-occurrence:{occurrence_id}",
-            raw_content=str(result_text or ""),
-        )
-
     def build_direct_message_event(
         self,
         message: str,

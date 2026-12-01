@@ -159,9 +159,7 @@ async def test_native_heartbeat_session_recarries_exact_input_and_tool_turns(
     )
 
     await _append_inbound(service, "native-inbound-a", "第一条事件，保留换行。\r\n")
-    first_text, first = await service._run_heartbeat_round(
-        collect_background_missions=False
-    )
+    first_text, first = await service._run_heartbeat_round()
     assert first is not None and first.committed
     assert first.content
     assert first_text == "第一拍已经读完。"
@@ -180,9 +178,7 @@ async def test_native_heartbeat_session_recarries_exact_input_and_tool_turns(
     assert "独立工具的真实文件正文。" in tool_result.value["content"]
 
     await _append_inbound(service, "native-inbound-b", "第二条新事件。")
-    second_text, second = await service._run_heartbeat_round(
-        collect_background_missions=False
-    )
+    second_text, second = await service._run_heartbeat_round()
     assert second is not None and second.committed
     assert second.content and second.delivery_id != first.delivery_id
     assert second_text == "第二拍看到新记录。"
@@ -204,9 +200,7 @@ async def test_native_heartbeat_session_recarries_exact_input_and_tool_turns(
         for part in _typed_parts(second_input, ROLE.ASSISTANT)
     )
 
-    quiet_text, quiet = await service._run_heartbeat_round(
-        collect_background_missions=False
-    )
+    quiet_text, quiet = await service._run_heartbeat_round()
     assert quiet is not None and quiet.committed and not quiet.content
     assert quiet_text == "安静拍的想法。"
     assert len(provider.requests) == 4

@@ -24,7 +24,7 @@ from plugins.life_engine.service.chat_events import (
     build_chat_message_event,
     build_chat_provider_notice_event,
 )
-from plugins.life_engine.service.event_builder import EventBuilder, EventType
+from plugins.life_engine.service.event_builder import EventBuilder, EventType, LifeEngineEvent
 from plugins.life_engine.service.event_handler import (
     LifeEngineMessageCollectorHandler,
     LifeEventCollectionFailed,
@@ -660,33 +660,31 @@ async def test_local_sparse_positions_are_not_invented_history_gaps(
         await store.read_since(1)
 
 
-async def test_completion_retry_reuses_original_event_after_checkpoint_failure(
-    lab: InteractionLab,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    builder = lab.service._event_builder
-    first = builder.build_agent_result_event("simulation", "complete evidence")
-    first.occurrence_id = "simulation:completed-agent"
-    first.content_ref = "life-event-occurrence:simulation:completed-agent"
-    save = lab.service._save_runtime_context
-
-    async def fail(**_kwargs: Any) -> None:
-        raise OSError("injected completion checkpoint failure")
-
-    monkeypatch.setattr(lab.service, "_save_runtime_context", fail)
-    with pytest.raises(OSError, match="completion checkpoint"):
-        await lab.service._queue_completed_background_events([first])
-    before = await lab.store.read_since(0)
-    monkeypatch.setattr(lab.service, "_save_runtime_context", save)
-    retry = builder.build_agent_result_event("simulation", "complete evidence")
-    retry.occurrence_id, retry.content_ref = first.occurrence_id, first.content_ref
-    await lab.service._queue_completed_background_events([retry])
-    assert await lab.store.read_since(0) == before
-    assert len(lab.service._pending_events) == 1
-    changed = builder.build_agent_result_event("simulation", "changed evidence")
-    changed.occurrence_id, changed.content_ref = first.occurrence_id, first.content_ref
-    with pytest.raises(RuntimeError):
-        await lab.service._queue_completed_background_events([changed])
+async def test_historical_mission_result_remains_readable(lab: InteractionLab) -> None:
+    occurrence_id = "life-mission-result:previous-run"
+    legacy = LifeEngineEvent(
+        event_id="agent_result_previous",
+        occurrence_id=occurrence_id,
+        content_ref=f"life-event-occurrence:{occurrence_id}",
+        event_type=EventType.AGENT_RESULT,
+        timestamp="2026-11-30T08:00:00+08:00",
+        sequence=1,
+        source="life_engine",
+        source_detail="historical result",
+        content="complete evidence",
+        content_type="agent_result",
+        raw_content="complete evidence",
+        tool_name="agent:mission",
+        tool_success=True,
+    )
+    await lab.store.append(life_event_from_legacy(legacy))
+    stored = await lab.store.get_by_occurrence_id(occurrence_id)
+    assert stored is not None
+    recovered = legacy_event_from_life_event(stored)
+    assert recovered is not None
+    assert recovered.event_type == EventType.AGENT_RESULT
+    assert recovered.raw_content == legacy.raw_content
+    assert recovered.tool_name == legacy.tool_name
 
 
 async def test_independent_tool_occurrences_survive_reset_source_counter(

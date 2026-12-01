@@ -372,7 +372,7 @@ async def test_heartbeat_mail_acknowledged_before_tool_followup(
         )
         monkeypatch.setattr(service, "_execute_heartbeat_tool_call", execute_tool)
 
-        _, page = await service._run_heartbeat_round(collect_background_missions=False)
+        _, page = await service._run_heartbeat_round()
 
         assert page.committed is not followup_overflow
         assert page.acknowledged_mail_ids == {mail.occurrence_id}

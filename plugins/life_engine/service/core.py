@@ -228,7 +228,6 @@ from .event_bus import (
     LifeEventChannel,
     LifeEventPriority,
     RawEventStore,
-    legacy_event_from_life_event,
     life_event_from_legacy,
 )
 from .subconscious_ingest import (
@@ -7185,97 +7184,6 @@ class LifeEngineService(BaseService):
         await self._queue_pending_event(event, persist=heartbeat_run_id is None)
         return event
 
-    async def _queue_completed_background_events(
-        self,
-        events: list[LifeEngineEvent],
-    ) -> None:
-        """Resume a completion after append succeeded but checkpoint failed.
-
-        The agent/mission identity denotes an already completed occurrence.
-        A collector retry's generated id, counter and time are not new evidence;
-        all remaining source fields must match the original exactly.
-        """
-
-        from ..storage.event_contracts import LifeEventOccurrenceConflict
-
-        store = self._get_event_bus().store
-        fresh: list[LifeEngineEvent] = []
-        workset: list[LifeEngineEvent] = []
-        for candidate in events:
-            stored = await store.get_by_occurrence_id(
-                str(candidate.occurrence_id or "")
-            )
-            if stored is None:
-                fresh.append(candidate)
-                workset.append(candidate)
-                continue
-            proposed = life_event_from_legacy(candidate)
-            normalize = dict(
-                event_id="", timestamp="", sequence=0, source_sequence=0, recorded_at=""
-            )
-            if replace(stored, **normalize) != replace(proposed, **normalize):
-                raise LifeEventOccurrenceConflict(str(candidate.occurrence_id))
-            recovered = legacy_event_from_life_event(stored)
-            if recovered is None:
-                raise LifeEventOccurrenceConflict(str(candidate.occurrence_id))
-            workset.append(replace(recovered, sequence=candidate.sequence))
-        if len(fresh) == len(events):
-            await self._queue_pending_events(events)
-        else:
-            await self._publish_raw_events(fresh)
-            await self._enqueue_pending_events(workset)
-
-    async def _collect_background_mission_results(self) -> None:
-        """收集已完成的后台使命结果，注入为事件。"""
-        try:
-            from ..agents.contracts import MissionStatus
-            from ..agents.mission_tool import get_all_missions
-        except ImportError:
-            return
-
-        missions = get_all_missions()
-        if not missions:
-            return
-
-        events: list[LifeEngineEvent] = []
-        collected_ids: list[str] = []
-        for mission_id, mission in missions.items():
-            # 只收集已完成的后台使命
-            if mission.sync:
-                continue
-            if mission.status not in (
-                MissionStatus.SUCCEEDED,
-                MissionStatus.PARTIAL,
-                MissionStatus.FAILED,
-                MissionStatus.CANCELLED,
-                MissionStatus.TIMEOUT,
-            ):
-                continue
-            # 检查是否已经被收集过
-            if getattr(mission, "_collected", False):
-                continue
-
-            event = self._event_builder.build_agent_result_event(
-                agent_type="mission",
-                result_text=mission.summary_text(),
-                success=mission.status == MissionStatus.SUCCEEDED,
-                rounds=mission.progress[0],
-                duration_ms=int(mission.elapsed_seconds * 1000),
-            )
-            occurrence_id = f"life-mission-result:{mission_id}"
-            event.occurrence_id = occurrence_id
-            event.content_ref = f"life-event-occurrence:{occurrence_id}"
-            events.append(event)
-            collected_ids.append(str(mission_id))
-
-        if not events:
-            return
-        await self._queue_completed_background_events(events)
-        for mission_id in collected_ids:
-            mission = missions.get(mission_id)
-            if mission is not None:
-                mission._collected = True  # type: ignore[attr-defined]
-
     async def drain_pending_events(self) -> list[LifeEngineEvent]:
         """清空并返回当前待处理事件。"""
         async with self._get_lock():
@@ -10825,11 +10733,7 @@ class LifeEngineService(BaseService):
                 shutdown_errors,
             )
 
-    async def _run_heartbeat_round(
-        self,
-        *,
-        collect_background_missions: bool,
-    ) -> tuple[str, HeartbeatRawPage | None]:
+    async def _run_heartbeat_round(self) -> tuple[str, HeartbeatRawPage | None]:
         """Run one serialized heartbeat transaction."""
         async with self._heartbeat_run_lock:
             self._state.heartbeat_count += 1
@@ -10884,9 +10788,6 @@ class LifeEngineService(BaseService):
                     return "", None
 
             try:
-                if collect_background_missions:
-                    await self._collect_background_mission_results()
-
                 prepared = await self._prepare_heartbeat_context()
                 if not prepared.content and prepared.has_more and heartbeat_claim is None:
                     # Scan-only work did not reach the next input yet.
@@ -11319,9 +11220,7 @@ class LifeEngineService(BaseService):
                 injected_content = ""
                 prepared_round: HeartbeatRawPage | None = None
                 try:
-                    model_reply, prepared_round = await self._run_heartbeat_round(
-                        collect_background_missions=True,
-                    )
+                    model_reply, prepared_round = await self._run_heartbeat_round()
                     injected_content = prepared_round.content if prepared_round else ""
                     transient_model_failures = 0
                     raw_pending = self._opportunity_runtime is not None and (
@@ -11448,9 +11347,7 @@ class LifeEngineService(BaseService):
         logger.info("life_engine 手动触发心跳")
 
         try:
-            model_reply, prepared = await self._run_heartbeat_round(
-                collect_background_missions=False,
-            )
+            model_reply, prepared = await self._run_heartbeat_round()
 
             logger.info(
                 f"life_engine 手动心跳完成 #{self._state.heartbeat_count}: "

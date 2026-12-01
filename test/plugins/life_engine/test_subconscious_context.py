@@ -91,21 +91,13 @@ def test_builder_uses_one_sequence_per_event_and_links_tool_result() -> None:
         True,
         call_event=call_event,
     )
-    agent_event = builder.build_agent_result_event(
-        "research",
-        "done",
-        heartbeat_run_id="heartbeat-1",
-        causation_id=result_event.event_id,
-    )
-
     assert [
         message_event.sequence,
         heartbeat_event.sequence,
         call_event.sequence,
         result_event.sequence,
-        agent_event.sequence,
-    ] == [1, 2, 3, 4, 5]
-    assert current == 5
+    ] == [1, 2, 3, 4]
+    assert current == 4
     assert message_event.event_id == "msg_1"
     assert result_event.call_id == "call-1"
     assert result_event.parent_event_id == call_event.event_id

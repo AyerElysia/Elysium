@@ -2,8 +2,6 @@
 
 from types import SimpleNamespace
 
-from plugins.life_engine.agents.contracts import TaskKind
-from plugins.life_engine.agents.worker import Worker
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.service.tool_manifests import (
     get_tool_manifest,
@@ -26,7 +24,7 @@ def _workspace_tool_classes():
     }
 
 
-def test_each_file_tool_has_one_public_schema_and_worker_keeps_read_only_boundary():
+def test_each_file_tool_has_one_public_schema():
     tools = _workspace_tool_classes()
     required = {
         "read": {"file_path"},
@@ -42,14 +40,6 @@ def test_each_file_tool_has_one_public_schema_and_worker_keeps_read_only_boundar
         assert function["name"] == name
         assert set(function["parameters"]["required"]) == fields
         assert function["parameters"]["additionalProperties"] is False
-
-    worker = Worker.__new__(Worker)
-    worker.task = SimpleNamespace(kind=TaskKind.RESEARCH)
-    assert {cls.tool_name for cls in worker._filter_tools(list(tools.values()))} == {
-        "read",
-        "glob",
-        "grep",
-    }
 
 
 def test_completed_legacy_calls_get_a_current_names_projection_without_rewriting_history():

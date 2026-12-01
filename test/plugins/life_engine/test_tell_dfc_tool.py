@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from plugins.life_engine.agents.registry import _UNIVERSAL_DISALLOW
-from plugins.life_engine.agents.worker import _FORBIDDEN_TOOL_NAMES
 from plugins.life_engine.core.chatter import _RETIRED_PROACTIVE_ACTIONS
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.core.plugin import LifeEnginePlugin
@@ -31,6 +29,4 @@ def test_tell_dfc_is_not_registered_for_runtime_use() -> None:
 def test_tell_dfc_name_has_no_placeholder_slot() -> None:
     assert "nucleus_tell_dfc" not in _RETIRED_PROACTIVE_ACTIONS
     assert "tool-nucleus_tell_dfc" not in _RETIRED_PROACTIVE_ACTIONS
-    assert "nucleus_tell_dfc" not in _UNIVERSAL_DISALLOW
-    assert "nucleus_tell_dfc" not in _FORBIDDEN_TOOL_NAMES
     assert "nucleus_tell_dfc" not in HEARTBEAT_TOOL_NAMES

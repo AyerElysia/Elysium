@@ -221,6 +221,7 @@ def test_config_toml_loads_and_drops_retired_tool_sections(tmp_path: Path) -> No
         "[media_observer]\nenabled = true\ntask_name = 'vision'\n"
         "fallback_task_name = 'agent'\nmax_image_bytes = 4096\n"
         "[screen]\nenabled = true\nsave_latest = true\n"
+        "[orchestration]\nenabled = true\nplanner_task_name = 'agent'\n"
         "[multimodal]\nenabled = true\nnative_image = false\n"
         "[learning]\nllm_timeout_seconds = 777.0\n"
         "[opportunity]\nenabled = true\n"
@@ -233,6 +234,7 @@ def test_config_toml_loads_and_drops_retired_tool_sections(tmp_path: Path) -> No
     assert "narrative" not in loaded.model_dump()
     assert "media_observer" not in loaded.model_dump()
     assert "screen" not in loaded.model_dump()
+    assert "orchestration" not in loaded.model_dump()
     assert loaded.multimodal.enabled is True
     assert loaded.multimodal.native_image is False
     assert loaded.learning.llm_timeout_seconds == 777.0
@@ -243,6 +245,7 @@ def test_config_toml_loads_and_drops_retired_tool_sections(tmp_path: Path) -> No
     assert "narrative" not in migrated
     assert "media_observer" not in migrated
     assert "screen" not in migrated
+    assert "orchestration" not in migrated
     migrated_bytes = config_path.read_bytes()
     assert LifeEngineConfig.load(config_path, auto_update=True) == loaded
     assert config_path.read_bytes() == migrated_bytes

@@ -1396,17 +1396,13 @@ async def test_heartbeat_success_consumes_raw_input_without_replay(
 
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    first_reply, first = await service._run_heartbeat_round(
-        collect_background_missions=False,
-    )
+    first_reply, first = await service._run_heartbeat_round()
     assert first_reply == "已处理"
     assert first.committed and first.selected_event_ids == [event.occurrence_id]
     assert await _heartbeat_raw_position(service) == first.through_position
     assert first.through_position >= event.sequence
 
-    second_reply, second = await service._run_heartbeat_round(
-        collect_background_missions=False,
-    )
+    second_reply, second = await service._run_heartbeat_round()
 
     assert second_reply == "已处理"
     assert "只应该被心跳看到一次" in contexts[0]
@@ -1433,7 +1429,7 @@ async def test_heartbeat_commits_raw_input_and_reply_without_world_projection(
 
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    reply, prepared = await service._run_heartbeat_round(collect_background_missions=False)
+    reply, prepared = await service._run_heartbeat_round()
 
     assert reply == "已处理"
     assert prepared.committed and prepared.selected_event_ids == [event.occurrence_id]
@@ -1465,10 +1461,10 @@ async def test_heartbeat_failure_preserves_raw_input_for_retry(
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
     with pytest.raises(RuntimeError, match="model unavailable"):
-        await service._run_heartbeat_round(collect_background_missions=False)
+        await service._run_heartbeat_round()
     assert await _heartbeat_raw_position(service) == before
 
-    reply, prepared = await service._run_heartbeat_round(collect_background_missions=False)
+    reply, prepared = await service._run_heartbeat_round()
 
     assert reply == "重试成功"
     assert contexts[0] == contexts[1]
@@ -1574,7 +1570,7 @@ async def test_heartbeat_without_exact_raw_receipt_keeps_input_pending(
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
     with pytest.raises(PerceptionDeliveryUnverified, match="exact raw event delivery proof"):
-        await service._run_heartbeat_round(collect_background_missions=False)
+        await service._run_heartbeat_round()
 
     assert await _heartbeat_raw_position(service) == before
     page = await service._heartbeat_inbox().prepare()
@@ -1599,7 +1595,7 @@ async def test_heartbeat_compression_unresolved_does_not_consume_raw_input(
 
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    reply, prepared = await service._run_heartbeat_round(collect_background_missions=False)
+    reply, prepared = await service._run_heartbeat_round()
 
     assert reply == "还没检查点"
     assert prepared.selected_event_ids == [event.occurrence_id]
@@ -1627,13 +1623,13 @@ async def test_heartbeat_arrival_during_model_is_deferred_to_next_round(
 
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
 
-    _, first = await service._run_heartbeat_round(collect_background_missions=False)
+    _, first = await service._run_heartbeat_round()
 
     assert arriving_content not in contexts[0]
     assert first.committed and first.selected_event_ids == [initial.occurrence_id]
     assert await _heartbeat_raw_position(service) < arriving[0].sequence
 
-    _, second = await service._run_heartbeat_round(collect_background_missions=False)
+    _, second = await service._run_heartbeat_round()
 
     assert arriving_content in contexts[1]
     assert second.committed and second.selected_event_ids == [arriving[0].occurrence_id]
@@ -1669,7 +1665,7 @@ async def test_automatic_and_manual_heartbeats_are_serialized(
     monkeypatch.setattr(service, "_run_heartbeat_model", _fake_model)
 
     automatic_result, manual_result = await asyncio.gather(
-        service._run_heartbeat_round(collect_background_missions=True),
+        service._run_heartbeat_round(),
         service.trigger_heartbeat_manually(),
     )
 
@@ -1731,7 +1727,7 @@ async def test_heartbeat_raw_checkpoint_survives_restart(
         return _heartbeat_result("已确认", wake_context)
 
     monkeypatch.setattr(service, "_run_heartbeat_model", model)
-    _, first = await service._run_heartbeat_round(collect_background_missions=False)
+    _, first = await service._run_heartbeat_round()
     assert first.committed
     committed_position = await _heartbeat_raw_position(service)
     assert committed_position == first.through_position

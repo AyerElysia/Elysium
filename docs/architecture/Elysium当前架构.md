@@ -214,26 +214,9 @@ Life Event（追加式发生历史）
 
 ---
 
-## 8. 使命编排与子代理
+## 8. 已退役的使命编排
 
-`agents/` 提供 Orchestrator–Workers 使命系统：
-
-- Mission 契约；
-- LLM 自动规划或手工任务 DAG；
-- 依赖、并发、预算、超时、重试和取消；
-- 后台任务完成后将结果回注 Life Event；
-- JSONL trace 用于审计运行过程。
-
-主体可使用：
-
-- `life_dispatch_mission`
-- `life_mission_status`
-- `life_mission_cancel`
-
-子代理负责重活和搜集证据，不拥有主体的最终判断权，也不能用结果覆盖主体记忆。由主体显式发起的
-planner/worker 模型轮会以发起意识实例和当前 stream 为 actor/source 归因，完整保存每轮
-provider reasoning、assistant message、工具参数与真实结果，再把最终 AgentResult 作为完成证据回注。
-系统 Prompt、外部工具材料和未被主体采用的候选仍保持各自来源，不能因为经过子代理就冒充人格监督。
+旧 Mission 的派工、规划、调度和心跳轮询已下线。历史 `agent_result` 仍可从事件账本读回。计划池、Goal 与 Session 信箱继续处理主体计划和结果报告。
 
 ---
 

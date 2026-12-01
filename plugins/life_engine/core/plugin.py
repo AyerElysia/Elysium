@@ -5,7 +5,6 @@ from __future__ import annotations
 from src.app.plugin_system.base import BasePlugin, register_plugin
 from src.kernel.logger import get_logger
 
-from ..agents.mission_tool import MISSION_TOOLS
 from ..learning.tools import LEARNING_TOOLS
 from ..memory.tools import MEMORY_TOOLS
 from ..proactive.tools import PROACTIVE_TOOLS
@@ -101,7 +100,6 @@ class LifeEnginePlugin(BasePlugin):
             LifePlanPoolTool,
             LifeGoalTool,
             LifeEngineSessionMessageTool,
-            *MISSION_TOOLS,
         ]
 
         # 启用 LifeChatter 时注册对话器及其专用 Action / Tool

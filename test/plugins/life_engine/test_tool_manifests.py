@@ -12,7 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from plugins.life_engine.service.tool_manifests import get_tool_manifest
+from plugins.life_engine.service.tool_manifests import (
+    CONSCIOUSNESS_TOOL_MANIFESTS,
+    get_tool_manifest,
+)
 from plugins.life_engine.tools import ALL_TOOLS
 from plugins.life_engine.tools.dsh_file_contract import (
     DSH_FILE_TOOL_NAMES,
@@ -158,23 +161,6 @@ def test_stream_bound_wake_and_followup_are_not_registered() -> None:
     assert "web_search" in component_names
 
 
-@pytest.mark.parametrize(
-    ("kind", "exposed"),
-    [("code", True), ("custom", True), ("research", False),
-     ("verify", False), ("synthesize", False)],
-)
-def test_worker_bash_respects_read_only_task_kind(kind: str, exposed: bool) -> None:
-    from types import SimpleNamespace
-
-    from plugins.life_engine.agents.contracts import TaskKind
-    from plugins.life_engine.agents.worker import Worker
-    from plugins.life_engine.tools.exec_tools import LifeEngineBashTool
-
-    worker = Worker.__new__(Worker)
-    worker.task = SimpleNamespace(kind=TaskKind(kind))
-    assert bool(worker._filter_tools([LifeEngineBashTool])) is exposed
-
-
 def test_grep_sort_enum_has_no_empty_value() -> None:
     """Gemini rejects function declarations whose enum starts with ""."""
     from plugins.life_engine.tools.grep_tools import LifeEngineGrepFileTool
@@ -184,3 +170,69 @@ def test_grep_sort_enum_has_no_empty_value() -> None:
     enum = fields["filters"]["properties"]["sort"]["enum"]
     assert "" not in enum
     assert enum[0] == "auto"
+
+
+class TestConsciousnessManifestContracts:
+    def test_memory_witness_has_no_injected_tools(self) -> None:
+        assert CONSCIOUSNESS_TOOL_MANIFESTS["memory_witness"] == []
+
+    def test_chat_manifest_contains_deep_memory_and_platform_capabilities(
+        self, registered_test_scene_extension,
+    ) -> None:
+        manifest = set(get_tool_manifest("chat"))
+        assert {
+            "tool-recall_context",
+            "tool-nucleus_search_memory",
+            "action-life_send_file",
+            "action-life_send_image",
+            "action-life_send_voice",
+            "tool-platform_action",
+            *registered_test_scene_extension.chat_tools,
+        } <= manifest
+        assert {
+            "tool-nucleus_relate_file",
+            "tool-nucleus_view_relations",
+            "tool-nucleus_relations",
+            "tool-recognize_voice",
+            "tool-nucleus_forget_relation",
+            "tool-nucleus_memory_stats",
+            "tool-nucleus_save_media",
+            "action-record_inner_monologue",
+            "action-report_state",
+            "tool-inner_query",
+        }.isdisjoint(manifest)
+
+    def test_chat_manifest_sends_directly_without_legacy_think_action(self) -> None:
+        manifest = set(get_tool_manifest("chat"))
+
+        assert "action-life_send_text" in manifest
+        assert "action-think" not in manifest
+        assert "tool-conversation_evidence" in manifest
+        assert "tool-fetch_chat_history" not in manifest
+
+    @pytest.mark.parametrize("kind", ["chat", "livestream", "voice_live"])
+    def test_conversation_evidence_replaces_unbounded_history_tool(self, kind: str) -> None:
+        manifest = set(get_tool_manifest(kind))
+        assert "tool-conversation_evidence" in manifest
+        assert "tool-fetch_chat_history" not in manifest
+
+    @pytest.mark.parametrize("kind", ["chat", "independent_test_scene", "livestream"])
+    def test_visible_expression_manifests_retire_standalone_think_action(
+        self,
+        kind: str,
+        registered_test_scene_extension,
+    ) -> None:
+        assert "action-life_send_text" in get_tool_manifest(kind)
+        assert "action-think" not in get_tool_manifest(kind)
+
+    @pytest.mark.parametrize("kind", ["voice_live", "livestream"])
+    def test_live_scenes_are_explicit_and_can_report_state(self, kind: str) -> None:
+        assert kind in CONSCIOUSNESS_TOOL_MANIFESTS
+        manifest = set(get_tool_manifest(kind))
+        assert "action-report_state" in manifest
+        assert "tool-inner_query" in manifest
+
+    def test_unknown_kind_must_declare_manifest(self) -> None:
+        assert "future_scene" not in CONSCIOUSNESS_TOOL_MANIFESTS
+        with pytest.raises(KeyError, match="not declared"):
+            get_tool_manifest("future_scene")
