@@ -42,6 +42,7 @@ class LifeEngineConfig(BaseConfig):
             "sleep_time",
             "wake_time",
             "workspace_path",
+            "file_skill_root",
             "max_rounds_per_heartbeat",
             "max_consecutive_tool_stalls_per_heartbeat",
         },
@@ -277,6 +278,22 @@ class LifeEngineConfig(BaseConfig):
             default=_DEFAULT_WORKSPACE,
             description="中枢文件系统操作的工作空间路径。中枢只能在此目录下进行文件操作。",
         )
+
+        file_skill_root: str = Field(
+            default="skills/learning",
+            description="主体文件技能的根目录，相对于当前受管工作区。",
+        )
+
+        @field_validator("file_skill_root")
+        @classmethod
+        def _validate_file_skill_root(cls, value: str) -> str:
+            if (
+                not value or value != value.strip() or "\\" in value or ":" in value
+                or any(part in {"", ".", ".."} for part in value.split("/"))
+                or any(ord(char) < 32 for char in value)
+            ):
+                raise ValueError("file_skill_root must be a normalized workspace-relative directory")
+            return value
 
         max_rounds_per_heartbeat: int = Field(
             default=5,

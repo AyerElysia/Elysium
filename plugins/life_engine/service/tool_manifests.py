@@ -4,8 +4,8 @@ Each consciousness type declares which tools it needs. When an instance is
 created, only the tools in its manifest are injected into the LLM request.
 
 Design principles:
-- Manifests are advisory: she can access additional capabilities via the skill
-  system's progressive disclosure (boundary reminder pattern).
+- Loading skill instructions does not grant additional tools. Execution stays
+  within the active instance's manifest.
 - Tools NOT in the manifest are simply not injected as LLM tool schemas,
   saving context budget on every turn.
 - Adding a new consciousness type declares its manifest through the scene extension registry.
@@ -47,6 +47,7 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         # 与 chatter._build_primary_tool_guide 静态文案对齐——文案列出的工具必须
         # 在 chat manifest 里，否则模型照文案调用会被过滤成"未知的工具"
         "bash",
+        "skill",
         "web_fetch",
         "web_search",
         "edit",
@@ -129,12 +130,18 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "nucleus_search_memory",
     "nucleus_proactive_query",
     "nucleus_skill",
+    "skill",
     "web_search",
     "web_fetch",
 )
 
+# Unlike legacy component tools these names are advertised and resolved verbatim.
+HEARTBEAT_EXACT_TOOL_NAMES = frozenset({
+    "bash", "skill", "web_search", "web_fetch", "subagent", "send_message", "list_agents",
+})
+
 LIFE_ENGINE_INTERNAL_MANIFEST: tuple[str, ...] = tuple(
-    name if name in DSH_FILE_TOOL_NAMES or name in {"bash", "web_search", "web_fetch", "subagent", "send_message", "list_agents"} else f"tool-{name}"
+    name if name in DSH_FILE_TOOL_NAMES or name in HEARTBEAT_EXACT_TOOL_NAMES else f"tool-{name}"
     for name in HEARTBEAT_TOOL_NAMES
 )
 
@@ -160,6 +167,7 @@ def heartbeat_tool_classes() -> list[type[Any]]:
     )
     from ..tools.dsh_worker_tools import WORKER_TOOLS
     from ..tools.exec_tools import LifeEngineBashTool
+    from ..tools.file_skill import FileSkillTool
     from ..tools.grep_tools import LifeEngineGrepFileTool
     from ..tools.plan_pool_tools import LifeGoalTool, LifePlanPoolTool
     from ..tools.rest_tools import LifeEngineRestHeartbeatTool
@@ -188,6 +196,7 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         LifeEngineSearchMemoryTool,
         LifeEngineProactiveQueryTool,
         LifeEngineSkillTool,
+        FileSkillTool,
         LifeEngineWebSearchTool,
         LifeEngineWebFetchTool,
     )

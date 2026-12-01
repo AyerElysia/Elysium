@@ -169,9 +169,8 @@ plugins/live_danmaku/**/*.py[cod]
 plugins/commands_plugin/**/__pycache__/
 plugins/commands_plugin/**/*.py[cod]
 !plugins/proactive_message_plugin/
-!plugins/skill_manager/
 
-# Runtime/local skills are discovered by plugins/skill_manager.
+# Local skill files are runtime data.
 skill/*
 
 # 视觉嵌入服务的独立 venv 与运行日志（模型在 /root/models，不在仓库内）

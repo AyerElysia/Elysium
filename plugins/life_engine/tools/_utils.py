@@ -48,6 +48,8 @@ def resolve_registry_tool(registry: Any, name: str) -> Any | None:
             break
     _add(bare)
     if bare.startswith("nucleus_"):
+        # Preserve the named component when its short alias is a different tool.
+        _add(f"tool-{bare}")
         _add(bare[len("nucleus_") :])
     for value in list(candidates):
         if value in {"tool", "action"}:

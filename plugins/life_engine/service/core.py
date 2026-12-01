@@ -8544,13 +8544,14 @@ class LifeEngineService(BaseService):
 
     @staticmethod
     def _resolve_heartbeat_tool_class(registry: ToolRegistry, tool_name: str) -> Any:
-        """Resolve heartbeat calls and require canonical names for Bash and Web tools."""
+        """Resolve registered calls while preserving each tool's naming contract."""
 
         from ..tools._utils import resolve_registry_tool
+        from .tool_manifests import HEARTBEAT_EXACT_TOOL_NAMES
 
         tool = resolve_registry_tool(registry, tool_name)
         canonical = getattr(tool, "tool_name", None)
-        if canonical in {"bash", "web_search", "web_fetch", "subagent", "send_message", "list_agents"} and tool_name.strip() != canonical:
+        if canonical in HEARTBEAT_EXACT_TOOL_NAMES and tool_name.strip() != canonical:
             return None
         return tool
 

@@ -308,7 +308,6 @@ Elysium/
 │   ├── memory/              # 经历、认识论、版本、检索与活体关联
 │   └── tools/               # 主体可调用能力
 ├── plugins/minecraft/       # 独立游戏插件：身体、会话、场景意识与事件适配
-├── plugins/skill_manager/   # 技能目录与渐进式披露
 ├── src/kernel/              # LLM、并发、数据库、调度与事件基座
 ├── src/core/                # 插件组件管理
 ├── src/app/                 # 应用运行时与接口层

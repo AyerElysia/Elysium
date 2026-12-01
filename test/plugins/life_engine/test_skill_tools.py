@@ -9,7 +9,6 @@ from typing import Any, cast
 from plugins.life_engine.core.config import LifeEngineConfig
 from plugins.life_engine.learning.skill_store import SkillStore
 from plugins.life_engine.tools.skill_tools import LifeEngineSkillTool
-from plugins.skill_manager.config import SkillManagerConfig
 
 
 def _make_tool(tmp_path: Path) -> tuple[LifeEngineSkillTool, SkillStore]:
@@ -94,9 +93,3 @@ async def test_manage_skill_validate_reports_frontmatter_errors(
     assert ok is False
     assert "description" in str(payload)
     assert store.get_skill_by_name("bad-skill") is None
-
-
-def test_skill_manager_default_paths_include_life_workspace_skills() -> None:
-    config = SkillManagerConfig()
-
-    assert "data/life_engine_workspace/skills" in config.manager.paths

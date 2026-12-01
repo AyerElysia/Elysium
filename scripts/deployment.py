@@ -73,9 +73,6 @@ PLUGIN_CONFIGS: Mapping[str, str] = {
     "config/plugins/napcat_adapter/config.toml": (
         '[plugin]\nenabled = false\n\n[bot]\nqq_id = ""\nqq_nickname = ""\n'
     ),
-    "config/plugins/skill_manager/config.toml": (
-        "[plugin]\nenabled = false\n\n[manager]\nallow_script_execution = false\n"
-    ),
     "config/plugins/tts_voice_plugin/config.toml": ("[plugin]\nenable = false\n"),
     "config/plugins/Voice-Live/config.toml": "[plugin]\nenabled = false\n",
     "config/plugins/werewolf_game/config.toml": ("[plugin]\nenabled = false\n"),

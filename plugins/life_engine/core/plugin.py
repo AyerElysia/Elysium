@@ -78,6 +78,7 @@ class LifeEnginePlugin(BasePlugin):
         from ..opportunity.appointment_tool import LifeEngineAppointmentTool
         from ..tools.care_pool_tools import LifeEngineCarePoolTool
         from ..tools.dsh_worker_tools import WORKER_TOOLS
+        from ..tools.file_skill import FileSkillTool
         from ..tools.plan_pool_tools import LifeGoalTool, LifePlanPoolTool
         from ..tools.session_mailbox_tools import LifeEngineSessionMessageTool
 
@@ -93,6 +94,7 @@ class LifeEnginePlugin(BasePlugin):
             *GREP_TOOLS,
             *WEB_TOOLS,
             *SKILL_TOOLS,
+            FileSkillTool,
             *EVENT_GREP_TOOLS,
             *LEARNING_TOOLS,
             *PROACTIVE_TOOLS,

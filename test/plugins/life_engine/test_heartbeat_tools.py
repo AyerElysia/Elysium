@@ -63,6 +63,9 @@ def test_heartbeat_pool_matches_allowlist_exactly(enabled: bool) -> None:
     assert "bash" in schema_names
     assert "bash" in LIFE_ENGINE_INTERNAL_MANIFEST
     assert "tool-bash" not in LIFE_ENGINE_INTERNAL_MANIFEST
+    assert schema_names.count("skill") == 1
+    assert "skill" in LIFE_ENGINE_INTERNAL_MANIFEST
+    assert "tool-nucleus_skill" in schema_names
     assert "tool-read_context_group" not in schema_names
     assert "web_search" in schema_names
     assert "web_fetch" in schema_names
@@ -89,7 +92,7 @@ def test_learning_tool_classes_still_exist_outside_heartbeat() -> None:
 @pytest.mark.parametrize(
     "name",
     ["tool-nucleus_bash", "tool-nucleus_learn", "tool-nucleus_write_narrative", "tool-nucleus_todo",
-     "tool-nucleus_web_search", "nucleus_browser_fetch", "tool-web_fetch"],
+     "tool-nucleus_web_search", "nucleus_browser_fetch", "tool-web_fetch", "tool-skill"],
 )
 async def test_unknown_heartbeat_tool_fails_closed(name: str) -> None:
     service = LifeEngineService.__new__(LifeEngineService)
@@ -123,6 +126,13 @@ def test_heartbeat_tool_prefix_resolves_resident_schema() -> None:
     )
     assert prefixed is not None
     assert bare is prefixed
+
+    # The new file loader and the existing procedural-memory manager coexist.
+    load_skill = service._resolve_heartbeat_tool_class(registry, "skill")
+    manage_skill = service._resolve_heartbeat_tool_class(registry, "nucleus_skill")
+    assert load_skill is registry.get("skill")
+    assert manage_skill is registry.get("tool-nucleus_skill")
+    assert load_skill is not manage_skill
     bash = service._resolve_heartbeat_tool_class(registry, "bash")
     assert bash is not None
     assert bash.to_schema()["function"]["name"] == "bash"

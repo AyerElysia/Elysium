@@ -1665,7 +1665,7 @@ class LifeChatter(BaseChatter):
         """按意识实例类型的工具清单过滤可用工具。
 
         只保留清单内的工具，减少每轮 LLM 请求中的 tool schema 开销。
-        清单是建议性的：她仍可通过 skill 系统使用清单外的能力。
+        加载 skill 说明不会改变当前实例获准调用的工具。
         """
         from ..service.tool_manifests import get_tool_manifest
 
@@ -3033,7 +3033,8 @@ class LifeChatter(BaseChatter):
             )
             if getattr(service, feature, None) is not None
         ]
-        tools_text = "\n\n".join(part for part in (tools_text, *feature_guides) if part)
+        skill_hint = await asyncio.to_thread(self._load_workspace_markdown, service, "SKILL_AUTHORING_HINT.md")
+        tools_text = "\n\n".join(part for part in (tools_text, *feature_guides, skill_hint) if part)
 
         return LifeChatterContextAssembler.build_prefix_prompt(
             soul_text=soul_text,

@@ -1156,6 +1156,8 @@ def test_chat_manifest_filters_legacy_think_from_model_request() -> None:
 
 def test_chat_manifest_filters_real_tool_registry() -> None:
     from plugins.life_engine.core.compat_tools import LifeInnerQueryTool, LifeReportStateAction
+    from plugins.life_engine.tools.file_skill import FileSkillTool
+    from plugins.life_engine.tools.skill_tools import LifeEngineSkillTool
 
     class ThinkTool:
         name = "action-think"
@@ -1169,9 +1171,14 @@ def test_chat_manifest_filters_real_tool_registry() -> None:
     registry.register(LifeReportStateAction)
     registry.register(LifeInnerQueryTool)
     registry.register(LifeEngineBashTool)
+    registry.register(FileSkillTool)
+    registry.register(LifeEngineSkillTool)
     tool_payload = LLMPayload(
         ROLE.TOOL,
-        [ThinkTool, SendTextTool, LifeReportStateAction, LifeInnerQueryTool, LifeEngineBashTool],
+        [
+            ThinkTool, SendTextTool, LifeReportStateAction, LifeInnerQueryTool,
+            LifeEngineBashTool, FileSkillTool, LifeEngineSkillTool,
+        ],
     )
     request = SimpleNamespace(payloads=[tool_payload])
     chatter = LifeChatter.__new__(LifeChatter)
@@ -1180,8 +1187,8 @@ def test_chat_manifest_filters_real_tool_registry() -> None:
     filtered = chatter._filter_usables_by_manifest(registry, request)
 
     assert isinstance(filtered, ToolRegistry)
-    assert filtered.get_all_names() == ["action-life_send_text", "bash"]
-    assert tool_payload.content == [SendTextTool, LifeEngineBashTool]
+    assert filtered.get_all_names() == ["action-life_send_text", "bash", "skill"]
+    assert tool_payload.content == [SendTextTool, LifeEngineBashTool, FileSkillTool]
 
 
 def test_rolling_context_projection_drops_retired_think_pair() -> None:

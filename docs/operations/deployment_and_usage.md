@@ -1088,6 +1088,14 @@ PowerShell：
 .\deploy.ps1 run
 ```
 
+### 文件技能与编写指南
+
+主意识和潜意识使用同一个按名读取工具 `skill`。已有文件工具 `write`、`read`、`edit` 负责新建和修订。工作区相对根由 `[settings].file_skill_root` 决定，默认 `skills/learning`。一个正式技能对应该根下的一份受管文件 `<name>/SKILL.md`。文件头含名称和一句用途，正文由爱莉执笔。旧程序性技能仍可在心跳通过 `tool-nucleus_skill` 维护。
+
+在项目根运行 `uv run --no-sync python -m scripts.install_skill_authoring`。指定其他配置可加 `--config <配置路径>`。已有工作区应具备 `HEARTBEAT.md`。安装器放入缺失的可编辑指南 `SKILL_AUTHORING.md` 和简短入口 `SKILL_AUTHORING_HINT.md`，并把入口一次性并入心跳提示。主意识从独立入口文件读取，引导内容均来自 Markdown。安装器保留已有文件的自定义内容；以后若调整技能根，同步更新工作区指南中的示例。完整示例仅在打开指南时进入模型上下文。
+
+部署后核对两个模型请求各有一次裸名 `skill`，系统提示各有一次教程入口。主意识和心跳都可加载自己有权访问的正式技能。超出工具返回预算时使用返回的固定版本引用续读。工作区的正式内容可由 `glob`、`grep` 查找；单份技能目录后缀属于后续阶段。
+
 ### 潜意识 Worker
 
 部署配置在 `config/plugins/life_engine/config.toml` 的 `[worker]`。`enabled` 控制是否给潜意识挂载派工工具，默认关闭。`dsh_root` 指向已构建的 DSH 源码树，`node_path` 指向可执行的 Node；`task_name` 选择用于 Worker 的模型任务。并发、时限、轮数、token 和材料大小分别使用本节现有配置。涉及私密材料时，按现行部署授权选择 Worker 模型和输入范围。

@@ -80,8 +80,9 @@ def test_manifest_kind_declared(kind: str) -> None:
     """已声明的意识类型必须能取到清单（未声明的 kind 抛 KeyError 是设计）。"""
     manifest = get_tool_manifest(kind)
     assert isinstance(manifest, list)
+    assert ("skill" in manifest) == (kind == "chat")
     assert all(
-        name in DSH_FILE_TOOL_NAMES or name in {"bash", "web_search", "web_fetch"}
+        name in DSH_FILE_TOOL_NAMES or name in {"bash", "skill", "web_search", "web_fetch"}
         or name.startswith(("tool-", "action-"))
         for name in manifest
     )
@@ -133,7 +134,7 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
     manifest = json.loads(Path("plugins/life_engine/manifest.json").read_text(encoding="utf-8"))
     components = {item["component_name"] for item in manifest["include"]}
     assert retired.isdisjoint(components)
-    assert "bash" in components
+    assert {"bash", "skill"} <= components
 
     plugin = LifeEnginePlugin.__new__(LifeEnginePlugin)
     plugin.config = LifeEngineConfig()
@@ -144,7 +145,7 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
     }
     assert "life_send_to" in names
     assert retired.isdisjoint(names)
-    assert {"bash", "nucleus_appointment", "glob", "web_fetch", "web_search"} <= names
+    assert {"bash", "skill", "nucleus_appointment", "glob", "web_fetch", "web_search"} <= names
 
 
 def test_stream_bound_wake_and_followup_are_not_registered() -> None:
