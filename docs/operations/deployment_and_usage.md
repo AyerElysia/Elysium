@@ -1088,15 +1088,17 @@ PowerShell：
 .\deploy.ps1 run
 ```
 
-### 主意识文生图
+### 主意识生图与定向发送
 
-主意识可调用 `generate_image`，提供 `prompt`，可选尺寸 `1024x1024`、`1536x1024`、`1024x1536`，以及画质 `low`、`medium`、`high`。默认生成一张 1024×1024、中等画质的图片。成功回执给出本地绝对路径、实际像素尺寸和媒体类型。发送到当前聊天时，使用 `action-life_send_image` 并把回执中的 `path` 原样传入。
+`generate_image` 必填 `prompt`。可选尺寸为 `1024x1024`、`1536x1024`、`1024x1536`，可选画质为 `low`、`medium`、`high`。默认请求一张 1024×1024、中等画质的图。工具返回本地绝对路径和实际尺寸。
 
-部署配置在 `config/plugins/life_engine/config.toml` 的 `[image_generation]`。使用 `enabled` 控制挂载，`model` 指向 `config/models.toml` 里的模型别名，`timeout_seconds` 控制单次请求时限。Spark 将 `a6-image-sunburst` 指向现有 A6 网关配置中的 `gpt-image-2.6-sunburst`，复用既有凭据。接口发送一个 `/images/generations` 请求，使用模型返回的图片字节，且 HTTP 失败时不自动重试。成图保存在工作区的 `runtime/generated_images/`，单张上限与聊天发图一致。运维核对时查看工具回执中的路径和实际尺寸，正式发图仍以平台投递回执为准。
+- 文字生成走 `/images/generations`。提供 `image_refs: [1]` 可用触发本轮的同一条消息中的第一张普通图片。要继续修改已有成图，将该工具返回的路径放进 `reference_paths`。参考图支持 PNG、JPEG、WebP，合计最多 4 张，单张最多 10 MiB、总计最多 20 MiB。带参考图请求 `/images/edits`。
+- 生成完发往指定会话时，填写从同一条可达记录取得的 `audience_ref` 和 `surface_ref`。生成前检查目标，投递时再次确认。回执内 `delivery.status` 为 `delivered` 时有真实平台消息 ID 和持久回执。发送失败或未知时文件仍然可用。省略目标时只保存，可以继续用 `action-life_send_image` 发到当前聊天。
+- 配置位于 `config/plugins/life_engine/config.toml` 的 `[image_generation]`。Spark 的 `a6-image-sunburst` 复用现有 A6 网关，模型为 `gpt-image-2.6-sunburst`。上游返回图片 URL 时，仅从 `download_hosts` 明确配置的 HTTPS 主机下载，下载不用 API 凭据。文件保存在工作区 `runtime/generated_images/`。
 
-Spark 现场验收于 2026-12-02 完成。第一次请求返回的内容无法解析为图片。一次独立的低画质方图请求返回了 PNG，实际尺寸为 1254×1254，已通过工具的校验和本地保存。重启后的请求查看器显示主意识 18:39:33 的请求包含一项 `generate_image`，心跳 18:41:01 的请求没有挂载它。实际对外送达应查看平台回执。
+2026-12-02 现场记录中，爱莉于 23:16:33 成功生成两帧论文示意图，随后 3 条飞书文字消息确认送达。生成来自主意识内部信箱，当时的定向动作仅能发送文字，故没有该 PNG 的投递记录。定向发图沿用现有消息投递链和平台回执。A6 单参考图编辑已用无私人内容的测试图实测，返回 PNG 并保存在工作区。多参考图及定向发图由定向测试检验，实际外发以平台回执为准。23:35:37 重启后的主意识请求 #2 已包含参考图和定向目标的参数，23:35:57 心跳请求没有挂载该工具。
 
-工具命名、回报成图路径和尺寸参考 [dsh-image-gen](https://github.com/shanliuling/dsh-image-gen) 和 [Cture Image](https://github.com/Cikian/dsh-cture-image)。请求字段依据 [Images API](https://developers.openai.com/api/reference/resources/images/methods/generate)。
+工具命名和参考图输入参考 [dsh-image-gen](https://github.com/shanliuling/dsh-image-gen) 和 [Cture Image](https://github.com/Cikian/dsh-cture-image)。[Images 编辑接口](https://developers.openai.com/api/reference/resources/images/methods/edit)。
 
 ### 文件技能与编写指南
 

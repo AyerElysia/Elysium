@@ -1,19 +1,22 @@
-"""Deliver prepared outreach text to an exact registered destination."""
+"""Deliver prepared outreach to an exact registered destination."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from dataclasses import dataclass
+from pathlib import Path
 
 from sqlalchemy import select
 
-from src.core.models.message import Message
+from src.core.models.message import Message, MessageType
 from src.core.models.sql_alchemy import ChatStreams, PersonInfo
 from src.core.transport.message_receive.converter import _is_internal_target_id
 from src.core.transport.message_send import get_message_sender
 from src.kernel.db import get_db_session
 
+from ..storage.workspace_file_io import read_exact_bytes, run_workspace_file_io
 from .contracts import (
     InitiativeOutreachCommand,
     InitiativeOutreachOutcome,
@@ -21,6 +24,8 @@ from .contracts import (
     ReachableSurface,
 )
 from .reachability import ReachabilityRow, project_reachable_surfaces
+
+MAX_DIRECT_IMAGE_BYTES = 20 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,11 +121,19 @@ async def resolve_direct_recipient(
     return DirectRecipient(surface=surface, target_id=target_id)
 
 
-async def send_direct_text(
+def _read_image_payload(workspace: Path, path: str, sha256: str) -> str:
+    data = read_exact_bytes(workspace, path, expected_hash=sha256, max_bytes=MAX_DIRECT_IMAGE_BYTES)
+    if not data:
+        raise ValueError("generated image is empty")
+    return base64.b64encode(data).decode("ascii")
+
+
+async def send_direct_message(
     command: InitiativeOutreachCommand,
     recipient: DirectRecipient,
     *,
     action_id: str,
+    workspace: Path | None = None,
 ) -> DirectDeliveryResult:
     """Use normal transport and classify the receipt without guessing delivery."""
     direct = command.direct_delivery
@@ -137,10 +150,24 @@ async def send_direct_text(
             "target_user_id": recipient.target_id,
             "target_user_name": surface.display_name,
         }
+    content = direct.content
+    message_type = MessageType.TEXT
+    if direct.image_path:
+        if workspace is None:
+            return DirectDeliveryResult("failed")
+        try:
+            content = await run_workspace_file_io(
+                _read_image_payload, workspace, direct.image_path, direct.image_sha256,
+            )
+        except (OSError, RuntimeError, ValueError):
+            return DirectDeliveryResult("failed")
+        message_type = MessageType.IMAGE
+
     message = Message(
         message_id="initiative_direct_" + hashlib.sha256(action_id.encode()).hexdigest(),
-        content=direct.content,
+        content=content,
         processed_plain_text=direct.content,
+        message_type=message_type,
         platform=surface.platform,
         chat_type=surface.chat_type,
         stream_id=surface.stream_id,

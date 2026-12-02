@@ -1126,7 +1126,10 @@ class LifeEngineConfig(BaseConfig):
             description="config/models.toml 中的图像模型别名。",
         )
         timeout_seconds: float = Field(
-            default=180.0, gt=0, le=600, description="单次生成请求总时限，单位秒。",
+            default=180.0, gt=0, le=600, description="单次生图或下载请求的时限，单位秒。",
+        )
+        download_hosts: list[str] = Field(
+            default_factory=list, description="图像网关返回 URL 时，允许下载的 HTTPS 主机精确名称。",
         )
 
     @config_section("worker")

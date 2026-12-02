@@ -4490,7 +4490,11 @@ class LifeChatter(BaseChatter):
 
     @staticmethod
     def _is_direct_outreach(call: Any) -> bool:
-        return str(getattr(call, "name", "")).removeprefix("action-") == "life_send_to"
+        name = str(getattr(call, "name", ""))
+        if name == "generate_image":
+            args = getattr(call, "args", None)
+            return isinstance(args, dict) and bool(args.get("audience_ref") and args.get("surface_ref"))
+        return name.removeprefix("action-") == "life_send_to"
 
     @classmethod
     def _is_outbound_action(cls, call: Any) -> bool:
@@ -6412,7 +6416,12 @@ class LifeChatter(BaseChatter):
                         delivery_unknown_action = True
                         delivery_unknown_action_id = action_id
                         rt.must_reply = False
-                    if success and self._is_outbound_action(executed_call):
+                    if success and self._is_outbound_action(executed_call) and (
+                        executed_name != "generate_image" or (
+                            technical_outcome == "delivered"
+                            and delivery_proof_status == "durable"
+                        )
+                    ):
                         reply_entry = self._visible_text_reply_cache_entry(
                             executed_call,
                             stream_id,

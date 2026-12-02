@@ -102,6 +102,85 @@ def test_schema_only_exposes_image_request_fields():
     schema = GenerateImageTool.to_schema()["function"]
     params = schema["parameters"]
     assert schema["name"] == "generate_image"
-    assert set(params["properties"]) == {"prompt", "size", "quality"}
+    assert set(params["properties"]) == {
+        "prompt", "size", "quality", "image_refs", "reference_paths", "audience_ref", "surface_ref",
+    }
     assert params["required"] == ["prompt"]
     assert set(params["properties"]["size"]["enum"]) == {"1024x1024", "1536x1024", "1024x1536"}
+
+
+@pytest.mark.asyncio
+async def test_generated_reference_posts_multipart_and_saves_url_result(
+    generate_tool, image_bytes, tmp_path, monkeypatch,
+):
+    source_dir = tmp_path / "runtime" / "generated_images"
+    source_dir.mkdir(parents=True)
+    source = source_dir / ("a" * 32 + ".png")
+    source.write_bytes(image_bytes)
+
+    def edit(request):
+        assert request.url.path == "/v1/images/edits"
+        assert 'name="image"; filename=' in request.content.decode("latin-1")
+        assert b'gpt-image-2.6-sunburst' in request.content
+        assert image_bytes in request.content
+        return httpx.Response(200, json={"data": [{"url": "https://assets.example.test/out.png"}]})
+
+    def download(request):
+        assert request.url.host == "assets.example.test"
+        assert "authorization" not in request.headers
+        return httpx.Response(200, content=image_bytes)
+
+    install_transport(monkeypatch, edit)
+    class DownloadClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            kwargs.setdefault("transport", httpx.MockTransport(download))
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(image_generation.httpx, "AsyncClient", DownloadClient)
+    generate_tool.plugin.config.image_generation.download_hosts = ["assets.example.test"]
+    ok, result = await generate_tool.execute("edit", reference_paths=[str(source)])
+    assert ok and Path(result["path"]).read_bytes() == image_bytes
+    assert result["delivery"] == {"status": "not_requested"}
+
+
+@pytest.mark.asyncio
+async def test_unsafe_download_url_does_not_issue_get(generate_tool, monkeypatch):
+    url = "https://assets.example.test@unapproved.example.test/out.png"
+    install_transport(monkeypatch, lambda _: httpx.Response(200, json={"data": [{"url": url}]}))
+    generate_tool.plugin.config.image_generation.download_hosts = ["assets.example.test"]
+    assert await generate_tool.execute("image") == (False, {"error": "ImageDownloadHostNotAllowed"})
+
+
+@pytest.mark.asyncio
+async def test_direct_destination_validates_before_generation_and_failure_keeps_image(
+    generate_tool, image_bytes, tmp_path, monkeypatch,
+):
+    calls = []
+    payload = {"data": [{"b64_json": base64.b64encode(image_bytes).decode("ascii")}]}
+
+    def handle(request):
+        calls.append("generate")
+        return httpx.Response(200, json=payload)
+
+    async def prepare(tool, *, audience_ref, surface_ref):
+        calls.append("prepare")
+        assert tool is generate_tool and surface_ref == "surface:example"
+        if audience_ref == "account:invalid":
+            raise image_generation.ImageDeliveryUnavailable("ImageDeliveryDestinationUnavailable")
+        return "verified"
+
+    async def send(destination, *, path):
+        calls.append("send")
+        assert destination == "verified" and path.read_bytes() == image_bytes
+        return {"status": "unknown"}
+
+    install_transport(monkeypatch, handle)
+    monkeypatch.setattr(image_generation, "prepare_image_delivery", prepare)
+    monkeypatch.setattr(image_generation, "send_generated_image", send)
+    assert await generate_tool.execute("image", audience_ref="account:invalid", surface_ref="surface:example") == (
+        False, {"error": "ImageDeliveryDestinationUnavailable"},
+    )
+    assert calls == ["prepare"] and not (tmp_path / "runtime").exists()
+    ok, result = await generate_tool.execute("image", audience_ref="account:example", surface_ref="surface:example")
+    assert ok and result["delivery"] == {"status": "unknown"}
+    assert calls == ["prepare", "prepare", "generate", "send"]

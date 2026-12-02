@@ -1765,8 +1765,11 @@ class LifeEngineService(BaseService):
         origin_stream_id: str = "",
         origin_turn_key: str = "",
         origin_conscious_activity_id: str = "",
+        image_path: str = "",
+        image_sha256: str = "",
+        prepared_recipient_sha256: str = "",
     ) -> dict[str, Any]:
-        """Authorize and send prepared text without creating another model turn."""
+        """Authorize and send a prepared message without another model turn."""
         from ..initiative.direct_delivery import resolve_direct_recipient
         from ..initiative.reachability import resolve_reachable_surface
 
@@ -1782,6 +1785,8 @@ class LifeEngineService(BaseService):
             surface_ref=command.surface_ref,
             stream_id=surface.stream_id,
         )
+        if prepared_recipient_sha256 and prepared_recipient_sha256 != recipient.recipient_sha256:
+            raise InitiativeSurfaceUnavailable("outreach recipient binding changed")
         command = replace(
             command,
             direct_delivery=InitiativeDirectDelivery(
@@ -1793,6 +1798,8 @@ class LifeEngineService(BaseService):
                 origin_stream_id=origin_stream_id,
                 origin_turn_key=origin_turn_key,
                 origin_conscious_activity_id=origin_conscious_activity_id,
+                image_path=image_path,
+                image_sha256=image_sha256,
             ),
         )
         receipt = await self.proactive_authority.begin_outreach(command)
@@ -1817,7 +1824,7 @@ class LifeEngineService(BaseService):
         except Exception as exc:  # noqa: BLE001 - the durable decision is already committed
             result["delivery_error_type"] = type(exc).__name__
             logger.warning(
-                "主动文本投递状态暂未确认，等待持久账本核对: "
+                "主动消息投递状态暂未确认，等待持久账本核对: "
                 f"error_type={type(exc).__name__}"
             )
         return result
@@ -1832,7 +1839,7 @@ class LifeEngineService(BaseService):
         from ..initiative.direct_delivery import (
             DirectDeliveryResult,
             resolve_direct_recipient,
-            send_direct_text,
+            send_direct_message,
         )
 
         direct = command.direct_delivery
@@ -1858,7 +1865,8 @@ class LifeEngineService(BaseService):
             )
         if not delivery.expression_resolved:
             action_digest = hashlib.sha256(occurrence_id.encode()).hexdigest()
-            action_id = f"initiative:direct-text:{action_digest}"
+            delivery_type = "image" if direct.image_path else "text"
+            action_id = f"initiative:direct-{delivery_type}:{action_digest}"
             claim = await self.claim_initiative_outreach_expressions(
                 (occurrence_id,), action_id=action_id,
             )
@@ -1879,8 +1887,9 @@ class LifeEngineService(BaseService):
                         if result is not None:
                             result["delivery_error_type"] = type(exc).__name__
                     else:
-                        send = await send_direct_text(
+                        send = await send_direct_message(
                             command, recipient, action_id=action_id,
+                            workspace=self.workspace_directory if direct.image_path else None,
                         )
                     await self.resolve_initiative_outreach_expressions(
                         (occurrence_id,),

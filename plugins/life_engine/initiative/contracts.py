@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -40,6 +41,7 @@ INITIATIVE_SEED_ACTIONS = frozenset(
 INITIATIVE_MAX_STATEMENT_BYTES = 1024 * 1024
 INITIATIVE_MAX_ENTITY_REFS = 64
 INITIATIVE_MAX_REENCOUNTER_MINUTES = 365 * 24 * 60
+GENERATED_IMAGE_PATH = re.compile(r"runtime/generated_images/[0-9a-f]{32}\.(png|jpg|webp)")
 
 
 class InitiativeConflict(RuntimeError):
@@ -256,7 +258,7 @@ class InitiativeReencounterReceipt:
 
 @dataclass(frozen=True, slots=True)
 class InitiativeDirectDelivery:
-    """Text approved for one exact registered platform destination."""
+    """Text or a saved image prepared for one registered platform destination."""
 
     content: str
     stream_id: str
@@ -266,6 +268,8 @@ class InitiativeDirectDelivery:
     origin_stream_id: str = ""
     origin_turn_key: str = ""
     origin_conscious_activity_id: str = ""
+    image_path: str = ""
+    image_sha256: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str) or not self.content.strip():
@@ -280,6 +284,14 @@ class InitiativeDirectDelivery:
             char not in "0123456789abcdef" for char in self.recipient_sha256
         ):
             raise ValueError("outreach recipient digest is invalid")
+        if self.image_path or self.image_sha256:
+            if not (
+                isinstance(self.image_path, str)
+                and GENERATED_IMAGE_PATH.fullmatch(self.image_path)
+                and isinstance(self.image_sha256, str)
+                and re.fullmatch(r"[0-9a-f]{64}", self.image_sha256)
+            ):
+                raise ValueError("outreach generated image reference is invalid")
         for key in (
             "origin_tool_call_id",
             "origin_stream_id",
@@ -297,6 +309,8 @@ class InitiativeDirectDelivery:
             "platform": self.platform,
             "recipient_sha256": self.recipient_sha256,
         }
+        if self.image_path:
+            material.update(image_path=self.image_path, image_sha256=self.image_sha256)
         for key in (
             "origin_tool_call_id",
             "origin_stream_id",

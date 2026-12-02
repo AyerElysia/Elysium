@@ -495,6 +495,185 @@ async def test_outreach_send_delivers_to_explicit_surface_once(
         await owned.close()
 
 
+@pytest.mark.parametrize("platform_ack", ["delivered", "unknown"])
+async def test_generated_image_uses_durable_outreach_without_duplicate_send(
+    tmp_path: Path, monkeypatch, platform_ack: str,
+) -> None:
+    import base64
+    import io
+
+    from PIL import Image
+
+    from plugins.life_engine.initiative import direct_delivery
+    from plugins.life_engine.service import registry
+    from plugins.life_engine.tools import image_delivery
+    from plugins.life_engine.tools.image_generation import GenerateImageTool
+    from src.core.models.message import MessageType
+
+    destination, = reachability.project_reachable_surfaces([
+        reachability.ReachabilityRow(
+            stream_id="image-feishu-private", platform="feishu", chat_type="private",
+            person_id="image-account", canonical_person_key="image-person",
+        ),
+    ])
+    monkeypatch.setattr(reachability, "load_reachable_surfaces", AsyncMock(return_value=[destination]))
+    recipient = direct_delivery.DirectRecipient(surface=destination, target_id="registered-image-account")
+    resolve = AsyncMock(return_value=recipient)
+    monkeypatch.setattr(direct_delivery, "resolve_direct_recipient", resolve)
+    monkeypatch.setattr(image_delivery, "resolve_direct_recipient", resolve)
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(buffer, format="PNG")
+    data = buffer.getvalue()
+    artifact = tmp_path / "runtime" / "generated_images" / ("a" * 32 + ".png")
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(data)
+
+    owned = await open_local_proactive_runtime(
+        workspace_path=tmp_path, config=_config(), validate_active_actor=_active_actor,
+    )
+    try:
+        service = LifeEngineService.__new__(LifeEngineService)
+        service.plugin = SimpleNamespace(config=LifeEngineConfig(settings={"workspace_path": str(tmp_path)}))
+        service._proactive_authority = owned.authority
+        service._proactive_claim_owner = "boot:image-outreach-fixture"
+        origin = "main-internal-inbox"
+        service._consciousness_registry = SimpleNamespace(
+            get_for_stream=lambda stream_id: (
+                SimpleNamespace(instance_id="chat_global", is_active=True) if stream_id == origin else None
+            ),
+        )
+        monkeypatch.setattr(registry, "get_life_engine_service", lambda: service)
+        tool = GenerateImageTool(plugin=service.plugin)
+        tool._bind_runtime_context(
+            stream_id=origin, tool_call_id="image-call",
+            message=Message(
+                message_id="internal-request", stream_id=origin,
+                time=datetime.fromisoformat("2026-12-02T15:10:00+00:00"),
+                extra={
+                    "life_turn_scope": {
+                        "stream_id": origin, "consciousness_instance_id": "chat_global",
+                        "turn_key": "image-turn",
+                        "conscious_activity_ids": {"image-call": "image-activity"},
+                    },
+                },
+            ),
+        )
+        with pytest.raises(image_delivery.ImageDeliveryUnavailable):
+            await image_delivery.prepare_image_delivery(
+                tool, audience_ref="person:other", surface_ref=destination.surface_ref,
+            )
+        resolve.assert_not_awaited()
+        prepared = await image_delivery.prepare_image_delivery(
+            tool, audience_ref=destination.audience_ref, surface_ref=destination.surface_ref,
+        )
+
+        async def deliver(message: Message) -> bool:
+            assert message.message_type == MessageType.IMAGE
+            assert base64.b64decode(message.content) == data
+            assert message.stream_id == destination.stream_id
+            assert message.platform == "feishu"
+            assert message.extra["target_user_id"] == recipient.target_id
+            assert message.extra["origin_stream_id"] == origin
+            assert message.extra["conscious_activity_id"] == "image-activity"
+            record, = await owned.authority.pending_expression_outreach()
+            assert record.command.direct_delivery.image_path == artifact.relative_to(tmp_path).as_posix()
+            assert record.command.direct_delivery.image_sha256 == hashlib.sha256(data).hexdigest()
+            assert record.status == "processing"
+            message.extra["delivery_status"] = platform_ack
+            if platform_ack == "unknown":
+                return False
+            proof = await owned.authority.record_outreach_delivery_proof(
+                outreach_occurrence_id=record.command.occurrence_id,
+                action_id=message.extra["initiative_outreach_action_id"],
+                delivery_receipt={
+                    "schema_version": 1, "receipt_kind": "adapter_ack",
+                    "message_id": message.message_id, "platform": "feishu",
+                    "adapter_signature": "test:adapter:feishu", "provider_receipt": {"status": "ok"},
+                },
+                occurred_at=datetime.now().astimezone().isoformat(),
+            )
+            message.extra.update(
+                delivery_proof_status="durable",
+                delivery_receipt_sha256=proof.delivery_receipt_sha256,
+                delivery_message_id=proof.delivery_message_id,
+            )
+            return True
+
+        send = AsyncMock(side_effect=deliver)
+        monkeypatch.setattr(direct_delivery, "get_message_sender", lambda: SimpleNamespace(send_message=send))
+
+        resolve.return_value = direct_delivery.DirectRecipient(surface=destination, target_id="changed-account")
+        assert await image_delivery.send_generated_image(prepared, path=artifact) == {
+            "status": "failed", "error": "ImageDeliveryDestinationChanged",
+        }
+        send.assert_not_awaited()
+        resolve.return_value = recipient
+        result = await image_delivery.send_generated_image(prepared, path=artifact)
+        assert result["status"] == platform_ack
+        assert result == await image_delivery.send_generated_image(prepared, path=artifact)
+        if platform_ack == "delivered":
+            assert len(result["receipt_sha256"]) == 64
+            assert result["message_id"]
+        send.assert_awaited_once()
+    finally:
+        await owned.close()
+
+
+@pytest.mark.parametrize(
+    ("delivery", "technical", "proof"),
+    [
+        ({"status": "not_requested"}, "", ""),
+        ({"status": "delivered", "message_id": "platform-id", "receipt_sha256": "a" * 64},
+         "delivered", "durable"),
+        ({"status": "unknown"}, "delivery_unknown", ""),
+    ],
+)
+def test_generated_image_result_retains_structured_delivery_metadata(delivery, technical, proof):
+    from plugins.life_engine.tools.image_delivery import ImageGenerationResult
+
+    raw = {"path": "/generated.png", "delivery": delivery}
+    result = ImageGenerationResult(raw)
+    assert json.loads(json.dumps(result)) == raw
+    assert result.technical_outcome == technical
+    assert result.delivery_proof_status == proof
+
+
+async def test_generated_image_outreach_obeys_stale_opportunity_check(chatter_driver):  # noqa: F811
+    driver = chatter_driver
+    driver.service.personal_opportunity_current.return_value = False
+    call = ToolCall("directed-image", "generate_image", {
+        "prompt": "sample", "audience_ref": "person:review-fixture", "surface_ref": "surface:alternate",
+    })
+    await driver.drive(call)
+    assert call.id not in driver.executions
+
+
+async def test_unknown_generated_image_delivery_blocks_more_sends(chatter_driver):  # noqa: F811
+    driver = chatter_driver
+    destination = {"audience_ref": "person:review-fixture", "surface_ref": "surface:alternate"}
+    first = ToolCall("directed-image", "generate_image", {"prompt": "sample", **destination})
+    second = ToolCall("second-image", "generate_image", {"prompt": "other sample", **destination})
+    driver.outputs[first.id] = ToolCallExecutionResult(True, True, technical_outcome="delivery_unknown")
+
+    await driver.drive(first, second)
+
+    assert driver.executions == [first.id]
+    assert not driver.runtime.sent_visible_reply
+
+
+def test_generated_image_is_outbound_only_with_explicit_pair():
+    source = {"prompt": "sample"}
+    assert not LifeChatter._is_outbound_action(ToolCall("plain", "generate_image", source))
+    assert not LifeChatter._is_outbound_action(ToolCall(
+        "half", "generate_image", {**source, "audience_ref": "person:sample"},
+    ))
+    assert LifeChatter._is_outbound_action(ToolCall(
+        "directed", "generate_image",
+        {**source, "audience_ref": "person:sample", "surface_ref": "surface:sample"},
+    ))
+
+
 async def test_revisit_can_lookup_then_send_to_an_explicit_surface_before_wait(monkeypatch, chatter_driver):  # noqa: F811
     driver = chatter_driver
     driver.unread.extra["personal_opportunity_kind"] = "revisit"
