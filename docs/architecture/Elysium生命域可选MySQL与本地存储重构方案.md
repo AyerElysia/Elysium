@@ -1197,7 +1197,9 @@ Chroma：从 active backend 重建的向量投影
 
 只有 claim store 明确返回 `SingletonWriterClaimLost` 或 `SingletonWriterClaimConflict` 时，runtime 才上抛结构化 `ManagedSingletonWriterClaimLost`。该异常提供 generation、namespace、state key、owner instance、lease epoch 与原始异常类型，但不暴露 fencing token。领域消费者据此只 quiesce 对应 projector/maintenance writer；不得解析异常字符串、自动 acquire、rebase、takeover 或覆盖当前 head。
 
-runtime 同时提供精确的本地失效操作 `invalidate_managed_singleton_writer(claim)`：
+同一 runtime 按 `(namespace, state_key)` 串行领取、续租及归还。不同键可并行操作。持有方可以用原凭证归还同一代已经续期的租约。后台任务取得锁后重新核对代数和凭证，再使用当前租期。已开始归还的租约保留归还意图，即使调用被取消或数据库回执丢失，下一次轮询或同键领取也先用原凭证完成归还。
+
+服务通过 `await detach_lost_singleton_writer(claim)` 在同一把锁内核对和移除失效登记。
 
 - 只接受异常携带的当前完整 claim 快照；
 - 旧 `lease_until` 快照、旧 epoch 或不同 token 不能移除已续租的新 claim；

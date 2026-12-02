@@ -19,6 +19,7 @@ from plugins.life_engine.storage.contracts import (
     ManagedSingletonWriterClaimLost,
     StorageBackendRuntime,
     StorageRuntimeClosed,
+    StorageRuntimeError,
 )
 from plugins.life_engine.storage.event_adapters import SQLLifeEventStore
 from plugins.life_engine.storage.event_contracts import LifeEventConsumerConflict
@@ -44,6 +45,7 @@ from plugins.life_engine.storage.runtime_contracts import (
 )
 from plugins.life_engine.storage.runtime_factory import open_runtime_state_store
 from plugins.life_engine.storage.writer_claims import (
+    SingletonWriterClaim,
     SingletonWriterClaimConflict,
     SingletonWriterClaimLost,
 )
@@ -665,6 +667,187 @@ async def test_managed_claim_renewal_reports_exact_positive_loss(
         assert release_calls == 0
 
     assert release_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_waiter", [False, True], ids=["normal", "cancelled-waiter"])
+async def test_snapshot_release_waits_for_inflight_renewal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_waiter: bool,
+) -> None:
+    """A completed renewal must not strand the snapshot writer's original handle."""
+    async with _local_store(tmp_path) as (runtime, _store):
+        claim = await runtime.acquire_singleton_writer(
+            namespace="life_chatter.rolling_context",
+            state_key="chat_global",
+            owner_instance_id="writer-a",
+            lease_seconds=30,
+        )
+        claims = runtime._singleton_writer_claims
+        assert claims is not None
+        db_renew, db_release = claims.renew, claims.release
+        renewal_started, finish_renewal = asyncio.Event(), asyncio.Event()
+        release_started = asyncio.Event()
+        db_operations: list[str] = []
+
+        async def renew(
+            handle: SingletonWriterClaim, *, lease_seconds: int,
+        ) -> SingletonWriterClaim:
+            renewal_started.set()
+            await finish_renewal.wait()
+            renewed = await db_renew(handle, lease_seconds=lease_seconds)
+            db_operations.append("renewed")
+            return renewed
+
+        async def release(handle: SingletonWriterClaim) -> bool:
+            db_operations.append("releasing")
+            return await db_release(handle)
+
+        async def finish_snapshot() -> bool:
+            release_started.set()
+            return await runtime.release_singleton_writer(claim)
+
+        monkeypatch.setattr(claims, "renew", renew)
+        monkeypatch.setattr(claims, "release", release)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            group.create_task(runtime._renew_managed_singleton_writers())
+            await renewal_started.wait()
+            release_task = group.create_task(finish_snapshot())
+            await release_started.wait()
+            if cancel_waiter:
+                release_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await release_task
+            finish_renewal.set()
+
+        if cancel_waiter:
+            # The snapshot owner has exited. Only the scheduled sweep remains.
+            await runtime._renew_managed_singleton_writers()
+        else:
+            assert release_task.result() is True
+        assert db_operations == ["renewed", "releasing"]
+        assert (await claims.health_snapshot())["live_claim_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reacquire", [False, True], ids=["released", "replaced"])
+async def test_queued_renewal_skips_retired_epoch_without_blocking_other_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reacquire: bool,
+) -> None:
+    async with _local_store(tmp_path) as (runtime, _store):
+        async def acquire(key: str) -> SingletonWriterClaim:
+            return await runtime.acquire_singleton_writer(
+                namespace="life_chatter.rolling_context",
+                state_key=key,
+                owner_instance_id="writer-a",
+                lease_seconds=30,
+            )
+
+        original = await acquire("chat_global")
+        independent = await acquire("other")
+        claims = runtime._singleton_writer_claims
+        assert claims is not None
+        db_renew, db_release = claims.renew, claims.release
+        release_started, finish_release = asyncio.Event(), asyncio.Event()
+        independent_renewal = asyncio.Event()
+        renewed_handles: list[SingletonWriterClaim] = []
+
+        async def release(handle: SingletonWriterClaim) -> bool:
+            released = await db_release(handle)
+            if handle == original and not release_started.is_set():
+                release_started.set()
+                await finish_release.wait()
+            return released
+
+        async def renew(
+            handle: SingletonWriterClaim, *, lease_seconds: int,
+        ) -> SingletonWriterClaim:
+            renewed_handles.append(handle)
+            if handle.state_key == independent.state_key:
+                independent_renewal.set()
+            return await db_renew(handle, lease_seconds=lease_seconds)
+
+        monkeypatch.setattr(claims, "release", release)
+        monkeypatch.setattr(claims, "renew", renew)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            release_task = group.create_task(runtime.release_singleton_writer(original))
+            await release_started.wait()
+            # Queue reacquisition before the sweep for the retiring lease epoch.
+            replacement = group.create_task(acquire("chat_global")) if reacquire else None
+            group.create_task(runtime._renew_managed_singleton_writers())
+            # The independent key can reach the DB with the release still in flight.
+            # Its entry also proves the sweep has already taken its claim snapshot.
+            await independent_renewal.wait()
+            finish_release.set()
+
+        assert release_task.result() is True
+        assert renewed_handles == [independent]
+        if replacement is not None:
+            new_claim = replacement.result()
+            assert new_claim.lease_epoch > original.lease_epoch
+            assert await runtime.release_singleton_writer(original) is False
+            with pytest.raises(StorageRuntimeError, match="not managed locally"):
+                await runtime.renew_singleton_writer(original, lease_seconds=30)
+            assert renewed_handles == [independent]
+            assert await runtime.release_singleton_writer(new_claim) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True], ids=["before-commit", "after-commit"])
+@pytest.mark.parametrize("recover_via", ["sweep", "acquire"])
+async def test_uncertain_release_is_retried_without_reviving_finished_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    committed: bool,
+    recover_via: str,
+) -> None:
+    async with _local_store(tmp_path) as (runtime, _store):
+        async def acquire() -> SingletonWriterClaim:
+            return await runtime.acquire_singleton_writer(
+                namespace="life_chatter.rolling_context",
+                state_key="chat_global",
+                owner_instance_id="writer-a",
+                lease_seconds=30,
+            )
+
+        old = await acquire()
+        claims = runtime._singleton_writer_claims
+        assert claims is not None
+        db_release = claims.release
+        release_attempts: list[SingletonWriterClaim] = []
+
+        async def release(handle: SingletonWriterClaim) -> bool:
+            release_attempts.append(handle)
+            if len(release_attempts) == 1:
+                if committed:
+                    assert await db_release(handle)
+                raise OperationalError("release", {}, OSError("lost DB connection"))
+            return await db_release(handle)
+
+        async def unexpected_renew(
+            handle: SingletonWriterClaim, *, lease_seconds: int,
+        ) -> None:
+            pytest.fail("the business owner already gave up this lease")
+
+        monkeypatch.setattr(claims, "renew", unexpected_renew)
+        monkeypatch.setattr(claims, "release", release)
+        with pytest.raises(OperationalError):
+            await runtime.release_singleton_writer(old)
+        with pytest.raises(StorageRuntimeError, match="not managed locally"):
+            await runtime.renew_singleton_writer(old, lease_seconds=30)
+
+        if recover_via == "sweep":
+            await runtime._renew_managed_singleton_writers()
+            assert release_attempts == [old, old]
+            assert (await claims.health_snapshot())["live_claim_count"] == 0
+        new = await acquire()
+        assert release_attempts == [old, old]
+        assert new.lease_epoch > old.lease_epoch
+        assert await runtime.release_singleton_writer(old) is False
+        assert await runtime.release_singleton_writer(new) is True
 
 
 @pytest.mark.asyncio

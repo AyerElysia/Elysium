@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -102,6 +103,12 @@ class StorageBackendRuntime:
     _managed_singleton_claims: dict[
         tuple[str, str], tuple[SingletonWriterClaim, int]
     ] = field(default_factory=dict, repr=False)
+    _singleton_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = field(
+        default_factory=WeakValueDictionary, init=False, repr=False, compare=False
+    )
+    _pending_singleton_releases: set[tuple[str, str]] = field(
+        default_factory=set, init=False, repr=False, compare=False
+    )
     _closed: bool = False
 
     @classmethod
@@ -211,6 +218,15 @@ class StorageBackendRuntime:
             return
         await self._singleton_writer_claims.clear_runtime_state_write(session)
 
+    def _singleton_lock(self, key: tuple[str, str]) -> asyncio.Lock:
+        """Serialize one key's store I/O and local registry changes on this loop."""
+
+        lock = self._singleton_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._singleton_locks[key] = lock
+        return lock
+
     async def acquire_singleton_writer(
         self,
         *,
@@ -227,19 +243,41 @@ class StorageBackendRuntime:
             raise StorageRuntimeDisabled(
                 "storage runtime has no singleton writer claim registry"
             )
-        key = (str(namespace), str(state_key))
-        if key in self._managed_singleton_claims:
-            raise StorageRuntimeError(
-                f"singleton writer is already managed locally: {key[0]}:{key[1]}"
+        key = (str(namespace).strip(), str(state_key).strip())
+        async with self._singleton_lock(key):
+            if key in self._pending_singleton_releases:
+                previous, _ = self._managed_singleton_claims[key]
+                await self._release_singleton_locked(previous)
+            if key in self._managed_singleton_claims:
+                raise StorageRuntimeError(
+                    f"singleton writer is already managed locally: {key[0]}:{key[1]}"
+                )
+            claim = await self._singleton_writer_claims.acquire(
+                namespace=namespace,
+                state_key=state_key,
+                owner_instance_id=owner_instance_id,
+                lease_seconds=lease_seconds,
             )
-        claim = await self._singleton_writer_claims.acquire(
-            namespace=namespace,
-            state_key=state_key,
-            owner_instance_id=owner_instance_id,
-            lease_seconds=lease_seconds,
+            self._managed_singleton_claims[key] = (claim, int(lease_seconds))
+            return claim
+
+    def _manages_fence(self, claim: SingletonWriterClaim) -> bool:
+        managed = self._managed_singleton_claims.get((claim.namespace, claim.state_key))
+        return managed is not None and managed[0].same_fence_as(claim)
+
+    async def _renew_singleton_locked(
+        self, claim: SingletonWriterClaim, lease_seconds: int
+    ) -> SingletonWriterClaim:
+        """Renew a checked fence while the caller owns the key's lifecycle lock."""
+
+        assert self._singleton_writer_claims is not None
+        renewed = await self._singleton_writer_claims.renew(
+            claim, lease_seconds=lease_seconds
         )
-        self._managed_singleton_claims[key] = (claim, int(lease_seconds))
-        return claim
+        self._managed_singleton_claims[(claim.namespace, claim.state_key)] = (
+            renewed, lease_seconds
+        )
+        return renewed
 
     async def renew_singleton_writer(
         self,
@@ -256,24 +294,12 @@ class StorageBackendRuntime:
                 "storage runtime has no singleton writer claim registry"
             )
         key = (claim.namespace, claim.state_key)
-        managed = self._managed_singleton_claims.get(key)
-        if managed is None:
-            raise StorageRuntimeError(
-                f"singleton writer is not managed locally: {key[0]}:{key[1]}"
-            )
-        # 不做 managed[0] != claim 的对象身份检查：后台续期循环
-        # (_renew_managed_singleton_writers) 每次 renew 都会把注册表对象替换
-        # 为新 lease_until 的副本（frozen dataclass，字段比较不相等），持有方
-        # 持有的旧引用（owner/epoch/fencing token 相同）再 renew 会误判为
-        # "not managed locally"，随后 re-acquire 又撞 "already managed
-        # locally"。renew 的真实安全性由底层 writer_claims.renew 的 fencing
-        # 校验（owner + lease_epoch + token + lease_until）保证。
-        renewed = await self._singleton_writer_claims.renew(
-            claim,
-            lease_seconds=lease_seconds,
-        )
-        self._managed_singleton_claims[key] = (renewed, int(lease_seconds))
-        return renewed
+        async with self._singleton_lock(key):
+            if key in self._pending_singleton_releases or not self._manages_fence(claim):
+                raise StorageRuntimeError(
+                    f"singleton writer is not managed locally: {key[0]}:{key[1]}"
+                )
+            return await self._renew_singleton_locked(claim, int(lease_seconds))
 
     def invalidate_managed_singleton_writer(
         self,
@@ -290,8 +316,15 @@ class StorageBackendRuntime:
         managed = self._managed_singleton_claims.get(key)
         if managed is None or managed[0] != claim:
             return False
-        self._managed_singleton_claims.pop(key, None)
+        self._managed_singleton_claims.pop(key)
+        self._pending_singleton_releases.discard(key)
         return True
+
+    async def detach_lost_singleton_writer(self, claim: SingletonWriterClaim) -> bool:
+        """Detach a rejected snapshot only if it still describes the managed lease."""
+
+        async with self._singleton_lock((claim.namespace, claim.state_key)):
+            return self.invalidate_managed_singleton_writer(claim)
 
     async def release_singleton_writer(
         self,
@@ -302,11 +335,25 @@ class StorageBackendRuntime:
         if self._singleton_writer_claims is None:
             return False
         key = (claim.namespace, claim.state_key)
-        managed = self._managed_singleton_claims.get(key)
-        if managed is None or managed[0] != claim:
+        if not self._manages_fence(claim):
             return False
+        # The caller may be cancelled while queued behind a renewal. Publish
+        # its intent before the first await so the next sweep still finishes it.
+        self._pending_singleton_releases.add(key)
+        async with self._singleton_lock(key):
+            if not self._manages_fence(claim):
+                return False
+            return await self._release_singleton_locked(claim)
+
+    async def _release_singleton_locked(self, claim: SingletonWriterClaim) -> bool:
+        """Keep the intent to release if the database reply is lost or cancelled."""
+
+        assert self._singleton_writer_claims is not None
+        key = (claim.namespace, claim.state_key)
         released = await self._singleton_writer_claims.release(claim)
-        self._managed_singleton_claims.pop(key, None)
+        # False also settles this intent: the database no longer has this fence.
+        self._managed_singleton_claims.pop(key)
+        self._pending_singleton_releases.discard(key)
         return released
 
     async def _renew_managed_singleton_writers(self) -> None:
@@ -321,27 +368,24 @@ class StorageBackendRuntime:
         async def renew_one(
             key: tuple[str, str],
             claim: SingletonWriterClaim,
-            lease_seconds: int,
         ) -> None:
-            try:
-                renewed = await self._singleton_writer_claims.renew(
-                    claim,
-                    lease_seconds=lease_seconds,
-                )
-            except (SingletonWriterClaimLost, SingletonWriterClaimConflict) as exc:
-                raise ManagedSingletonWriterClaimLost(claim, exc) from exc
-            self._managed_singleton_claims[key] = (renewed, lease_seconds)
+            async with self._singleton_lock(key):
+                if not self._manages_fence(claim):
+                    # A normal release or a later acquisition finished since enumeration.
+                    return
+                current, lease_seconds = self._managed_singleton_claims[key]
+                if key in self._pending_singleton_releases:
+                    await self._release_singleton_locked(current)
+                    return
+                try:
+                    await self._renew_singleton_locked(current, lease_seconds)
+                except (SingletonWriterClaimLost, SingletonWriterClaimConflict) as exc:
+                    raise ManagedSingletonWriterClaimLost(current, exc) from exc
 
-        # These claims guard independent technical domains.  Renewing them
-        # serially lets one SQLite transaction (or its busy timeout) consume
-        # the whole lease interval and falsely expire the remaining claims.
-        # Keep the failures individually attributable while allowing the
-        # backend to schedule each short transaction concurrently.
+        # Independent domains can still renew in parallel.
         renewals = [
-            renew_one(key, claim, lease_seconds)
-            for key, (claim, lease_seconds) in tuple(
-                self._managed_singleton_claims.items()
-            )
+            renew_one(key, claim)
+            for key, (claim, _) in tuple(self._managed_singleton_claims.items())
         ]
         failures = await asyncio.gather(*renewals, return_exceptions=True)
         for failure in failures:
@@ -353,13 +397,11 @@ class StorageBackendRuntime:
             self._managed_singleton_claims.clear()
             return
         errors: list[BaseException] = []
-        for key, (claim, _) in tuple(self._managed_singleton_claims.items()):
+        for claim, _ in tuple(self._managed_singleton_claims.values()):
             try:
-                await self._singleton_writer_claims.release(claim)
+                await self.release_singleton_writer(claim)
             except BaseException as exc:  # noqa: BLE001 - aggregate exact cleanup
                 errors.append(exc)
-            else:
-                self._managed_singleton_claims.pop(key, None)
         if errors:
             raise BaseExceptionGroup(
                 "singleton writer claim release failed",

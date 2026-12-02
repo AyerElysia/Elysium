@@ -561,9 +561,11 @@ python scripts/migrate_life_attention_threads.py \
 当 Learning、runtime context 或其他 singleton projector 在续租窗口遇到 MySQL 异常时，先区分以下两类信号：
 
 1. `OperationalError`、连接超时、连接池失败或传输中断：所有权**未知**，不是确证失租。不得调用全局 `invalidate_writer()`，不得 release、acquire、takeover、reload 或 rebase；保留当前 claim，在配置的有界退避内重试。每次业务写仍由同事务 exact-claim 校验和数据库 trigger 裁决，不能绕过 fencing。
-2. `ManagedSingletonWriterClaimLost`：数据库已明确拒绝 exact claim。日志可记录 generation、namespace、state key、owner、epoch 和 failure type，但禁止输出 token。消费者只停止该 scope 的 projector/maintenance，使用异常中的 `claim` 调用 `invalidate_managed_singleton_writer()`，并把健康状态标记为 fail-closed；其他 singleton scope 与 generation authority 不受影响。
+2. `ManagedSingletonWriterClaimLost`：数据库已明确拒绝 exact claim。日志可记录 generation、namespace、state key、owner、epoch 和 failure type，但禁止输出 token。消费者用异常携带的快照调用 `detach_lost_singleton_writer()`。若当前仍登记该快照，只隔离相应写入域，并记录域健康状态。若该快照已归还、更换或再次成功续期，则结束这次旧通知的处理。整库写入权由独立的 generation 校验决定。
 
 取消必须立即传播，不能转成重试。若基础 generation/epoch 的 authority 校验明确失败，则仍按整套 runtime fail closed 处理，这与单个 managed claim 的作用域失效不同。
+
+主意识按配置 `storage.authority_lease_seconds` 领取快照写入权，提交后即归还。每个键的领取、续租和归还在同一把进程内锁下执行，数据库仍逐笔核对凭证。后台排队时记录代数，执行时重新匹配。已归还的那一代会被跳过，续租更新的截止时间不影响原持有方归还。如果归还期间取消任务或丢失数据库回执，下一次轮询或同键领取会优先重试该代的归还。
 
 排障顺序：
 

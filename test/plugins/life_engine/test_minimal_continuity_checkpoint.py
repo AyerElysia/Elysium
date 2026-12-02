@@ -255,7 +255,10 @@ async def test_selected_stale_revision_is_not_adopted_to_overwrite_another_head(
 async def test_selected_lease_rejection_cannot_report_checkpoint_installed(tmp_path):
     store, service, chatter, response, command, _ = await _selected_setup(tmp_path)
 
-    async def reject_claim(**_kwargs):
+    service.storage_writer_lease_seconds = 180
+
+    async def reject_claim(**kwargs):
+        assert kwargs["lease_seconds"] == service.storage_writer_lease_seconds
         raise RuntimeError("synthetic writer lease conflict")
 
     service.storage_runtime = SimpleNamespace(acquire_singleton_writer=reject_claim)

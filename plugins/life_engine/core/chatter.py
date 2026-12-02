@@ -2577,7 +2577,7 @@ class LifeChatter(BaseChatter):
                         getattr(service, "_storage_writer_instance_id", "life_chatter")
                         or "life_chatter"
                     ),
-                    lease_seconds=30,
+                    lease_seconds=service.storage_writer_lease_seconds,
                 )
             try:
                 latest = await selected_store.get_state(
@@ -2657,8 +2657,11 @@ class LifeChatter(BaseChatter):
                 if claim is not None and runtime is not None:
                     try:
                         await runtime.release_singleton_writer(claim)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001 - preserve the snapshot outcome
+                        logger.warning(
+                            "滚动上下文快照租约归还未确认: "
+                            f"epoch={claim.lease_epoch} error_type={type(exc).__name__}"
+                        )
             return
 
         try:

@@ -1452,6 +1452,12 @@ class LifeEngineService(BaseService):
         return self._storage_runtime
 
     @property
+    def storage_writer_lease_seconds(self) -> int:
+        """Configured lease duration for domain writers renewed by this service."""
+
+        return self._storage_factory_settings.authority_lease_seconds
+
+    @property
     def proactive_authority(self) -> ProactiveAuthority:
         """Return the one live proactive authority or fail closed."""
 
@@ -2914,53 +2920,31 @@ class LifeEngineService(BaseService):
     async def _handle_managed_singleton_loss(self, exc: Any) -> bool:
         """Detach only the exact confirmed-lost singleton domain."""
 
+        from ..storage.learning_contracts import (
+            LEARNING_WRITER_CLAIM_NAMESPACE,
+            LEARNING_WRITER_CLAIM_STATE_KEY,
+        )
         from ..storage.opportunity_contracts import (
             OPPORTUNITY_SCHEDULER_CLAIM_NAMESPACE,
             OPPORTUNITY_SCHEDULER_CLAIM_STATE_KEY,
         )
 
-        if (str(exc.namespace), str(exc.state_key)) == (
-            OPPORTUNITY_SCHEDULER_CLAIM_NAMESPACE, OPPORTUNITY_SCHEDULER_CLAIM_STATE_KEY,
-        ):
-            opportunity = getattr(self, "_opportunity_runtime", None)
-            if opportunity is not None:
-                opportunity.quiesce_scheduler()
-            if self._storage_runtime is not None:
-                self._storage_runtime.invalidate_managed_singleton_writer(exc.claim)
-            self._opportunity_health = {"status": "degraded", "scheduler_owner": False,
-                                        "error_type": str(exc.failure_type)}
-            return True
+        runtime = self._storage_runtime
+        if runtime is None or not await runtime.detach_lost_singleton_writer(exc.claim):
+            # A release, replacement, or later renewal already retired this
+            # snapshot. The delayed rejection cannot quiesce the current owner.
+            return False
 
-        from ..storage.learning_contracts import (
+        key = (exc.namespace, exc.state_key)
+        learning_key = (
             LEARNING_WRITER_CLAIM_NAMESPACE,
             LEARNING_WRITER_CLAIM_STATE_KEY,
         )
-
-        runtime = self._storage_runtime
-        if runtime is None:
-            return False
-        claim = exc.claim
-        # invalidate 只清本地管理表；DB 租约行仍是自己的且可能未过期，
-        # 会阻塞后续 re-acquire（AlreadyClaimed）。先按正常路径 release
-        # （DB 释放 + 本地弹出），release 失败再退回 invalidate。
-        release = getattr(runtime, "release_singleton_writer", None)
-        released = False
-        if callable(release):
-            try:
-                released = bool(await release(claim))
-            except Exception as release_exc:  # noqa: BLE001 - best effort
-                logger.warning(
-                    "managed singleton loss: DB release failed before "
-                    f"local invalidation: {type(release_exc).__name__}"
-                )
-        removed = bool(runtime.invalidate_managed_singleton_writer(claim))
-        if released:
-            removed = True
-        key = (str(exc.namespace), str(exc.state_key))
-        domain_status = "degraded" if key == (
-            LEARNING_WRITER_CLAIM_NAMESPACE,
-            LEARNING_WRITER_CLAIM_STATE_KEY,
-        ) else "failed"
+        scheduler_key = (
+            OPPORTUNITY_SCHEDULER_CLAIM_NAMESPACE,
+            OPPORTUNITY_SCHEDULER_CLAIM_STATE_KEY,
+        )
+        domain_status = "degraded" if key in (learning_key, scheduler_key) else "failed"
         self._lost_singleton_health[key] = {
             "status": domain_status,
             "namespace": key[0],
@@ -2969,28 +2953,17 @@ class LifeEngineService(BaseService):
             "owner_instance_id": str(exc.owner_instance_id),
             "lease_epoch": int(exc.lease_epoch),
             "error_type": str(exc.failure_type),
-            "local_claim_invalidated": bool(removed),
+            "local_claim_invalidated": True,
         }
-        if not removed:
-            try:
-                await self._quiesce_learning_projector(
-                    reason="managed singleton loss did not match the local snapshot",
-                    error_type=str(exc.failure_type),
-                )
-            except Exception as quiesce_error:  # noqa: BLE001 - keep the claim failure
-                logger.warning(
-                    "learning projector quiesce failed after snapshot mismatch: %s",
-                    type(quiesce_error).__name__,
-                )
-            self._cache_storage_renewal_state(
-                status="failed",
-                reason="managed singleton loss did not match the local snapshot",
-            )
-            return False
-        if key == (
-            LEARNING_WRITER_CLAIM_NAMESPACE,
-            LEARNING_WRITER_CLAIM_STATE_KEY,
-        ):
+        if key == scheduler_key:
+            if self._opportunity_runtime is not None:
+                self._opportunity_runtime.quiesce_scheduler()
+            self._opportunity_health = {
+                "status": "degraded",
+                "scheduler_owner": False,
+                "error_type": exc.failure_type,
+            }
+        elif key == learning_key:
             await self._quiesce_learning_projector(
                 reason="learning singleton writer lease was lost",
                 error_type=str(exc.failure_type),
@@ -3035,27 +3008,15 @@ class LifeEngineService(BaseService):
         )  # noqa: G201 - project Logger has no exception()
 
     def _exit_for_lost_storage_authority(self, reason: str) -> None:
-        """权威丢失后退出进程，交给外层守护重拉并重新激活。
-
-        本地模式下入口级实例锁已排除同机第二个主写者，重启重新激活是安全
-        的恢复路径；带着过期租约继续运行只会让每条写入路径反复抛
-        StaleAuthorityToken（2026-08-26 事故形态）。
-        """
+        """Exit with status 30 when the process can no longer guarantee safe writes."""
 
         logger.error(
-            "life_engine storage authority was lost "
-            f"({reason}); exiting for supervised restart"
+            f"life_engine storage authority unavailable ({reason}); exiting with status 30"
         )
         os._exit(30)
 
     async def _renew_storage_authority_loop(self) -> None:
-        """守护包装：续租循环任何非正常关闭的退出都视为权威丢失。
-
-        内层循环存在多条静默 return 路径（stop_event、runtime 置空、
-        fail-closed）；2026-08-26 事故中任务被取消后无日志、无自愈，
-        进程带着过期租约持续运行。这里确保只要服务仍在运行，就以受监管
-        重启收场，而不是静默变成僵尸写者。
-        """
+        """Stop the writer if its authority renewal task exits outside shutdown."""
 
         try:
             await self._run_storage_authority_renewal()
@@ -3112,13 +3073,10 @@ class LifeEngineService(BaseService):
                 )
                 raise
             except ManagedSingletonWriterClaimLost as exc:
-                if not await self._handle_managed_singleton_loss(exc):
-                    await self._fail_storage_authority(
-                        RuntimeError("ManagedSingletonLossSnapshotMismatch")
-                    )
-                    return
                 transient_failures = 0
                 next_delay = interval
+                if not await self._handle_managed_singleton_loss(exc):
+                    continue
                 self._storage_renewal_health = {
                     "status": "degraded",
                     "last_success_at": self._storage_renewal_health.get(

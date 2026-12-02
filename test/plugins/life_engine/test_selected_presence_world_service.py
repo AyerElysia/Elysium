@@ -199,7 +199,7 @@ class _FakeRuntime:
     def invalidate_writer(self) -> None:
         self.invalidated = True
 
-    def invalidate_managed_singleton_writer(self, claim: Any) -> bool:
+    async def detach_lost_singleton_writer(self, claim: Any) -> bool:
         self.invalidated_claims.append(claim)
         return True
 
@@ -816,8 +816,7 @@ async def test_storage_authority_loop_invalidates_writer_on_renew_failure(
         authority_lease_seconds=3,
         authority_renew_interval_seconds=1,
     )
-    # 权威确定丢失后进程必须退出交给守护重启（os._exit(30)）；测试用记录器
-    # 替换真实退出，只验证写者失效与退出请求都发生。
+    # Capture the fail-closed exit without ending pytest.
     exit_reasons: list[str] = []
     monkeypatch.setattr(
         service,
@@ -1014,82 +1013,95 @@ async def test_learning_claim_loss_quiesces_only_projector_and_keeps_events(
     assert learning_health["event_append_available"] is True
 
 
-async def test_learning_claim_loss_snapshot_mismatch_quiesces_worker_too(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """removed=False (snapshot mismatch) must quiesce the learning worker as
-    well as failing closed, so worker and renewal loop die together (F1-A)."""
-
+async def test_current_scheduler_claim_loss_quiesces_only_opportunity(tmp_path: Path) -> None:
     service = _selected_service(tmp_path, BackendKind.MYSQL)
     runtime = _FakeRuntime(BackendKind.MYSQL)
-    # fail-closed 后循环退出会请求守护重启（os._exit(30)）；测试替换真实退出。
-    exit_reasons: list[str] = []
-    monkeypatch.setattr(
-        service,
-        "_exit_for_lost_storage_authority",
-        lambda reason: exit_reasons.append(str(reason)),
-    )
-
-    def _refuse_invalidation(claim: Any) -> bool:
-        runtime.invalidated_claims.append(claim)
-        return False  # snapshot mismatch: the local claim cannot be removed
-
-    runtime.invalidate_managed_singleton_writer = _refuse_invalidation  # type: ignore[method-assign]
     service._storage_runtime = runtime
-    service._stop_event = asyncio.Event()
-    service._storage_factory_settings = replace(
-        service._storage_factory_settings,
-        authority_lease_seconds=3,
-        authority_renew_interval_seconds=0,
-    )
+    quiesced: list[bool] = []
+    service._opportunity_runtime = SimpleNamespace(quiesce_scheduler=lambda: quiesced.append(True))
+    learning_claim = object()
+    service._learning_writer_claim = learning_claim
     claim = SingletonWriterClaim(
         generation_id="generation-a",
-        namespace="life_engine.learning",
-        state_key="selected_persistence",
+        namespace="life_engine.opportunity",
+        state_key="scheduler",
         owner_instance_id="writer-a",
         lease_epoch=7,
         lease_until="2026-08-11T00:00:00+00:00",
         fencing_token="opaque",
     )
-    loss = ManagedSingletonWriterClaimLost(
-        claim,
-        SingletonWriterClaimLost("expired"),
-    )
-    runtime.renew_error = loss
-
-    class _OwnedScheduler:
-        projector_owner = True
-
-        def __init__(self) -> None:
-            self.quiesced = False
-
-        def quiesce_projector(self, **_kwargs: Any) -> None:
-            self.quiesced = True
-
-    owned_scheduler = _OwnedScheduler()
-    event_store = _FakeLearningStore()
-    service._learning_writer_claim = claim
-    service._learning_event_store = event_store
-    service._learning_stores = SimpleNamespace(store=event_store)
-    service._learning_scheduler = owned_scheduler
-
-    await asyncio.wait_for(service._renew_storage_authority_loop(), timeout=10)
-
-    assert runtime.invalidated is True
+    loss = ManagedSingletonWriterClaimLost(claim, SingletonWriterClaimLost("taken over"))
+    assert await service._handle_managed_singleton_loss(loss)
     assert runtime.invalidated_claims == [claim]
-    assert owned_scheduler.quiesced is True
-    assert service._learning_writer_claim is None
-    assert service._learning_stores is None
-    assert service._learning_scheduler.projector_owner is False
-    assert not hasattr(service._learning_scheduler, "store")
-    health = service.health()["storage_runtime"]
-    assert health["status"] == "failed"
-    assert exit_reasons == ["renewal loop exited"]
-    learning_health = health["learning"]
-    assert learning_health["status"] == "degraded"
-    assert learning_health["projector_owner"] is False
-    assert learning_health["event_append_available"] is True
+    assert not runtime.invalidated
+    assert quiesced == [True]
+    assert not service._opportunity_health["scheduler_owner"]
+    assert service._learning_writer_claim is learning_claim
+
+
+@pytest.mark.parametrize(
+    ("namespace", "state_key"),
+    [
+        ("life_chatter.rolling_context", "chat_global"),
+        ("life_engine.learning", "selected_persistence"),
+        ("life_engine.opportunity", "scheduler"),
+    ],
+)
+async def test_late_singleton_loss_after_release_or_replacement_is_obsolete(
+    tmp_path: Path,
+    namespace: str,
+    state_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _selected_service(tmp_path, BackendKind.MYSQL)
+    runtime = _FakeRuntime(BackendKind.MYSQL)
+    service._storage_runtime = runtime
+    service._stop_event = asyncio.Event()
+    service._storage_factory_settings = replace(
+        service._storage_factory_settings,
+        authority_renew_interval_seconds=0,
+    )
+    claim = SingletonWriterClaim(
+        generation_id="generation-a",
+        namespace=namespace,
+        state_key=state_key,
+        owner_instance_id="writer-a",
+        lease_epoch=7,
+        lease_until="2026-08-11T00:00:00+00:00",
+        fencing_token="opaque",
+    )
+    loss = ManagedSingletonWriterClaimLost(claim, SingletonWriterClaimLost("released"))
+    # A new owner/renewal, or the absence of the previously released epoch,
+    # is reported by the storage runtime's atomic compare-and-detach.
+
+    async def detach_obsolete(snapshot: Any) -> bool:
+        runtime.invalidated_claims.append(snapshot)
+        return False
+
+    scheduler = SimpleNamespace(quiesce_scheduler=lambda: pytest.fail("quiesced scheduler"))
+    learning_claim = replace(claim, lease_epoch=8)
+    service._opportunity_runtime = scheduler
+    service._learning_writer_claim = learning_claim
+    initial_health = dict(service._storage_renewal_health)
+
+    async def renew(*, lease_seconds: int) -> None:
+        runtime.renew_calls.append(lease_seconds)
+        if len(runtime.renew_calls) == 1:
+            raise loss
+        # Check exactly the state established by handling the previous failure.
+        assert service._storage_renewal_health == initial_health
+        service._stop_event.set()
+
+    monkeypatch.setattr(runtime, "renew_authority", renew)
+    monkeypatch.setattr(runtime, "detach_lost_singleton_writer", detach_obsolete)
+    monkeypatch.setattr(service, "_exit_for_lost_storage_authority", pytest.fail)
+    await asyncio.wait_for(service._renew_storage_authority_loop(), timeout=5)
+
+    assert runtime.invalidated_claims == [claim]
+    assert not runtime.invalidated
+    assert service._learning_writer_claim is learning_claim
+    assert service._opportunity_runtime is scheduler
+    assert not service._lost_singleton_health
 
 
 async def test_selected_service_close_releases_runtime_after_flush_failure(

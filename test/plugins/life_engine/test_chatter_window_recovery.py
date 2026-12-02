@@ -143,7 +143,6 @@ async def test_initial_window_rejection_rebuilds_pending_input_at_most_once(
     monkeypatch.setattr(chatter, "_build_chat_system_prompt", AsyncMock(return_value=_PREFIX))
     monkeypatch.setattr(chatter, "_build_dynamic_context_text", AsyncMock(return_value=(_SUFFIX, 0)))
     monkeypatch.setattr(chatter, "_verify_checkpoint_archives", AsyncMock())
-    monkeypatch.setattr(chatter, "_collect_completed_background_agent_results", AsyncMock())
     monkeypatch.setattr(chatter, "_save_rolling_context_snapshot", save)
     monkeypatch.setattr(
         "src.kernel.concurrency.get_watchdog",

@@ -62,6 +62,18 @@ class SingletonWriterClaim:
     lease_until: str
     fencing_token: str = field(repr=False)
 
+    def same_fence_as(self, other: SingletonWriterClaim) -> bool:
+        """Two snapshots of one live ownership epoch can have different deadlines."""
+
+        return (
+            self.generation_id == other.generation_id
+            and self.namespace == other.namespace
+            and self.state_key == other.state_key
+            and self.owner_instance_id == other.owner_instance_id
+            and self.lease_epoch == other.lease_epoch
+            and self.fencing_token == other.fencing_token
+        )
+
 
 @runtime_checkable
 class SingletonWriterClaimPort(Protocol):
