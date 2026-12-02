@@ -1,0 +1,107 @@
+"""Images API generation produces one validated, sendable local artifact."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from PIL import Image
+
+from plugins.life_engine.core.config import LifeEngineConfig
+from plugins.life_engine.tools import image_generation
+from plugins.life_engine.tools.image_generation import GenerateImageTool
+
+
+@pytest.fixture
+def image_bytes() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (16, 32), "blue").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def generate_tool(tmp_path, monkeypatch):
+    config = LifeEngineConfig.model_validate({
+        "settings": {"workspace_path": str(tmp_path)},
+        "image_generation": {"enabled": True},
+    })
+    tool = GenerateImageTool(plugin=SimpleNamespace(config=config))
+    monkeypatch.setattr(image_generation, "get_model_set_by_name", lambda alias: [{
+        "api_key": "test-only",
+        "base_url": "https://images.example.test/v1",
+        "model_identifier": "gpt-image-2.6-sunburst",
+        "api_provider": "test-a6",
+        "client_type": "openai",
+    }] if alias == "a6-image-sunburst" else [])
+    return tool
+
+
+def install_transport(monkeypatch, handler):
+    def http_client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(image_generation, "DefaultAsyncHttpxClient", http_client)
+
+
+@pytest.mark.asyncio
+async def test_real_image_http_contract_and_atomic_file(generate_tool, image_bytes, tmp_path, monkeypatch):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        assert request.url.path == "/v1/images/generations"
+        assert request.headers["authorization"] == "Bearer test-only"
+        assert json.loads(request.content) == {
+            "model": "gpt-image-2.6-sunburst", "prompt": "蓝色方块", "n": 1,
+            "size": "1024x1536", "quality": "low",
+        }
+        payload = {"data": [{"b64_json": base64.b64encode(image_bytes).decode("ascii")}]}
+        return httpx.Response(200, json=payload)
+
+    install_transport(monkeypatch, handle)
+    success, result = await generate_tool.execute("蓝色方块", size="1024x1536", quality="low")
+    assert success and len(calls) == 1
+    path = Path(result["path"])
+    assert path.parent == tmp_path / "runtime" / "generated_images"
+    assert path.read_bytes() == image_bytes
+    assert (result["width"], result["height"], result["mime_type"]) == (16, 32, "image/png")
+
+
+@pytest.mark.asyncio
+async def test_rejection_has_no_automatic_retry_or_sensitive_body(generate_tool, tmp_path, monkeypatch):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(503, json={"error": {"message": "private upstream response"}})
+
+    install_transport(monkeypatch, handle)
+    assert await generate_tool.execute("shape") == (
+        False, {"error": "ImageProviderRejected", "http_status": 503},
+    )
+    assert len(calls) == 1 and not (tmp_path / "runtime").exists()
+
+
+@pytest.mark.parametrize("encoded", ["invalid@base64", "bm90IGFuIGltYWdl"])
+@pytest.mark.asyncio
+async def test_corrupt_response_does_not_publish(generate_tool, tmp_path, monkeypatch, encoded):
+    install_transport(
+        monkeypatch, lambda _: httpx.Response(200, json={"data": [{"b64_json": encoded}]}),
+    )
+    success, result = await generate_tool.execute("shape")
+    assert not success and result["error"] in {"InvalidImagePayload", "InvalidImageBytes"}
+    assert not (tmp_path / "runtime").exists()
+
+
+def test_schema_only_exposes_image_request_fields():
+    schema = GenerateImageTool.to_schema()["function"]
+    params = schema["parameters"]
+    assert schema["name"] == "generate_image"
+    assert set(params["properties"]) == {"prompt", "size", "quality"}
+    assert params["required"] == ["prompt"]
+    assert set(params["properties"]["size"]["enum"]) == {"1024x1024", "1536x1024", "1024x1536"}

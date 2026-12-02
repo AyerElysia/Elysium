@@ -130,6 +130,10 @@ class LifeEnginePlugin(BasePlugin):
                     LifePassAndWaitAction,
                 ]
             )
+            if self.config.image_generation.enabled:
+                from ..tools.image_generation import GenerateImageTool
+
+                components.append(GenerateImageTool)
 
         return components
 

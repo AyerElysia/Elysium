@@ -1116,6 +1116,19 @@ class LifeEngineConfig(BaseConfig):
         )
 
 
+    @config_section("image_generation")
+    class ImageGenerationSection(SectionBase):
+        """Dedicated model route for the main conversation's image tool."""
+
+        enabled: bool = Field(default=False, description="为主意识启用文生图工具。")
+        model: str = Field(
+            default="a6-image-sunburst", min_length=1,
+            description="config/models.toml 中的图像模型别名。",
+        )
+        timeout_seconds: float = Field(
+            default=180.0, gt=0, le=600, description="单次生成请求总时限，单位秒。",
+        )
+
     @config_section("worker")
     class WorkerSection(SectionBase):
         """Limits and runtime options for native DSH child Sessions."""
@@ -1768,6 +1781,7 @@ class LifeEngineConfig(BaseConfig):
         default_factory=HistoryRetrievalSection
     )
     worker: WorkerSection = Field(default_factory=WorkerSection)
+    image_generation: ImageGenerationSection = Field(default_factory=ImageGenerationSection)
     bash: BashSection = Field(default_factory=BashSection)
     web: WebSection = Field(default_factory=WebSection)
     thresholds: ThresholdsSection = Field(default_factory=ThresholdsSection)

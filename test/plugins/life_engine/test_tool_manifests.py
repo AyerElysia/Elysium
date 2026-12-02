@@ -15,6 +15,7 @@ import pytest
 from plugins.life_engine.service.tool_manifests import (
     CONSCIOUSNESS_TOOL_MANIFESTS,
     get_tool_manifest,
+    heartbeat_tool_classes,
 )
 from plugins.life_engine.tools import ALL_TOOLS
 from plugins.life_engine.tools.dsh_file_contract import (
@@ -81,8 +82,10 @@ def test_manifest_kind_declared(kind: str) -> None:
     manifest = get_tool_manifest(kind)
     assert isinstance(manifest, list)
     assert ("skill" in manifest) == (kind == "chat")
+    assert ("generate_image" in manifest) == (kind == "chat")
     assert all(
-        name in DSH_FILE_TOOL_NAMES or name in {"bash", "skill", "web_search", "web_fetch"}
+        name in DSH_FILE_TOOL_NAMES
+        or name in {"bash", "generate_image", "skill", "web_search", "web_fetch"}
         or name.startswith(("tool-", "action-"))
         for name in manifest
     )
@@ -109,7 +112,6 @@ def test_consciousness_manifests_restrict_direct_delivery_to_main_chat(kind: str
 def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> None:
     from plugins.life_engine.core.config import LifeEngineConfig
     from plugins.life_engine.core.plugin import LifeEnginePlugin
-    from plugins.life_engine.service.tool_manifests import heartbeat_tool_classes
 
     retired = {
         "nucleus_download", "life_run_agent", "nucleus_schedule",
@@ -146,6 +148,32 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
     assert "life_send_to" in names
     assert retired.isdisjoint(names)
     assert {"bash", "skill", "nucleus_appointment", "glob", "web_fetch", "web_search"} <= names
+
+
+@pytest.mark.parametrize(
+    ("chatter_enabled", "image_enabled", "registered"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_image_tool_registration_respects_chatter_and_opt_in(
+    chatter_enabled: bool, image_enabled: bool, registered: bool,
+) -> None:
+    from plugins.life_engine.core.config import LifeEngineConfig
+    from plugins.life_engine.core.plugin import LifeEnginePlugin
+    from plugins.life_engine.tools.image_generation import GenerateImageTool
+
+    plugin = LifeEnginePlugin.__new__(LifeEnginePlugin)
+    plugin.config = LifeEngineConfig()
+    plugin.config.chatter.enabled = chatter_enabled
+    plugin.config.image_generation.enabled = image_enabled
+
+    assert (GenerateImageTool in plugin.get_components()) is registered
+    assert GenerateImageTool not in heartbeat_tool_classes()
+    assert GenerateImageTool.to_schema()["function"]["name"] == "generate_image"
+    manifest = json.loads(Path("plugins/life_engine/manifest.json").read_text(encoding="utf-8"))
+    assert any(
+        row["component_type"] == "tool" and row["component_name"] == "generate_image"
+        for row in manifest["include"]
+    )
 
 
 def test_stream_bound_wake_and_followup_are_not_registered() -> None:

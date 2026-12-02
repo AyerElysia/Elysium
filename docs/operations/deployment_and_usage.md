@@ -1088,6 +1088,16 @@ PowerShell：
 .\deploy.ps1 run
 ```
 
+### 主意识文生图
+
+主意识可调用 `generate_image`，提供 `prompt`，可选尺寸 `1024x1024`、`1536x1024`、`1024x1536`，以及画质 `low`、`medium`、`high`。默认生成一张 1024×1024、中等画质的图片。成功回执给出本地绝对路径、实际像素尺寸和媒体类型。发送到当前聊天时，使用 `action-life_send_image` 并把回执中的 `path` 原样传入。
+
+部署配置在 `config/plugins/life_engine/config.toml` 的 `[image_generation]`。使用 `enabled` 控制挂载，`model` 指向 `config/models.toml` 里的模型别名，`timeout_seconds` 控制单次请求时限。Spark 将 `a6-image-sunburst` 指向现有 A6 网关配置中的 `gpt-image-2.6-sunburst`，复用既有凭据。接口发送一个 `/images/generations` 请求，使用模型返回的图片字节，且 HTTP 失败时不自动重试。成图保存在工作区的 `runtime/generated_images/`，单张上限与聊天发图一致。运维核对时查看工具回执中的路径和实际尺寸，正式发图仍以平台投递回执为准。
+
+Spark 现场验收于 2026-12-02 完成。第一次请求返回的内容无法解析为图片。一次独立的低画质方图请求返回了 PNG，实际尺寸为 1254×1254，已通过工具的校验和本地保存。重启后的请求查看器显示主意识 18:39:33 的请求包含一项 `generate_image`，心跳 18:41:01 的请求没有挂载它。实际对外送达应查看平台回执。
+
+工具命名、回报成图路径和尺寸参考 [dsh-image-gen](https://github.com/shanliuling/dsh-image-gen) 和 [Cture Image](https://github.com/Cikian/dsh-cture-image)。请求字段依据 [Images API](https://developers.openai.com/api/reference/resources/images/methods/generate)。
+
 ### 文件技能与编写指南
 
 主意识和潜意识使用同一个按名读取工具 `skill`。已有文件工具 `write`、`read`、`edit` 负责新建和修订。工作区相对根由 `[settings].file_skill_root` 决定，默认 `skills/learning`。一个正式技能对应该根下的一份受管文件 `<name>/SKILL.md`。文件头含名称和一句用途，正文由爱莉执笔。旧程序性技能仍可在心跳通过 `tool-nucleus_skill` 维护。
