@@ -15,6 +15,7 @@ from typing import Any, TextIO
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
 
 RECEIPT_BODY_MAX_CHARS = 2048
 HEARTBEAT_PANEL_SINKS = frozenset({"stdout", "file", "both"})
@@ -117,7 +118,7 @@ def _ensure_heartbeat_panel_console(path: Path) -> Console | None:
 
 def _print_heartbeat_panel_file(
     path: Path,
-    body: str,
+    body: Text,
     *,
     title: str,
     border_style: str,
@@ -344,15 +345,16 @@ def print_activity_panel(
 
     global _file_warned
     resolved_sink = resolve_heartbeat_panel_sink(sink)
+    content = Text(body)  # Model text and tool data are literal, including Rich tags.
     if resolved_sink in {"stdout", "both"}:
         print_panel = getattr(logger, "print_panel", None)
         if callable(print_panel):
-            print_panel(body, title=title, border_style=border_style)
+            print_panel(content, title=title, border_style=border_style)
     if resolved_sink in {"file", "both"}:
         target = resolve_heartbeat_panel_path(path)
         wrote = _print_heartbeat_panel_file(
             target,
-            body,
+            content,
             title=title,
             border_style=border_style,
         )

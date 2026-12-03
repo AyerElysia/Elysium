@@ -5915,8 +5915,7 @@ class LifeChatter(BaseChatter):
                 continue
 
             # ── TOOL_EXEC ────────────────────────────────
-            # 新设计：默认继续 loop（FOLLOW_UP），只有显式 pass 才退出。
-            # action / tool 不再区分，统一执行。
+            # 执行并记录整批回执，再决定续轮还是等待。
             if rt.phase == _Phase.TOOL_EXEC:
                 llm_response = rt.response
 
@@ -6078,6 +6077,11 @@ class LifeChatter(BaseChatter):
                         await self._save_rolling_context_snapshot(llm_response)
                         return Wait()
 
+                    if rt.sent_visible_reply and not rt.must_reply and not revisit_occurrence:
+                        self._transition(rt, _Phase.WAIT_USER, "reply sent without further tools")
+                        await self._save_rolling_context_snapshot(llm_response)
+                        return Wait()
+
                     rt.follow_up_rounds += 1
                     rt.consecutive_no_tool_rounds += 1
                     no_tool_limit_reached = (
@@ -6169,6 +6173,8 @@ class LifeChatter(BaseChatter):
 
                 should_wait = False
                 suppressed_recent_reply = False
+                had_visible_reply = rt.sent_visible_reply and not rt.must_reply
+                work_result_available = False
                 seen_sigs: set[str] = set()
                 pending_parallel_calls: list[Any] = []
                 trigger_msg = rt.unreads[-1] if rt.unreads else None
@@ -6242,7 +6248,11 @@ class LifeChatter(BaseChatter):
                     nonlocal terminal_initiative_outcome
                     nonlocal qq_delivery_issue, qq_delivery_stream_id
                     nonlocal qq_review_query_succeeded
-                    _, success = execution_result
+                    nonlocal work_result_available
+                    is_outbound = self._is_outbound_action(executed_call)
+                    appended, success = execution_result
+                    if appended and not is_outbound:
+                        work_result_available = True
                     technical_outcome = str(
                         getattr(execution_result, "technical_outcome", "") or ""
                     )
@@ -6414,12 +6424,12 @@ class LifeChatter(BaseChatter):
                                 )
                             )
                         )
-                        and self._is_outbound_action(executed_call)
+                        and is_outbound
                     ):
                         delivery_unknown_action = True
                         delivery_unknown_action_id = action_id
                         rt.must_reply = False
-                    if success and self._is_outbound_action(executed_call) and (
+                    if success and is_outbound and (
                         executed_name != "generate_image" or (
                             technical_outcome == "delivered"
                             and delivery_proof_status == "durable"
@@ -7121,9 +7131,10 @@ class LifeChatter(BaseChatter):
                     await self._save_rolling_context_snapshot(llm_response)
                     return Success("revisit decision continued")
 
-                # 用户已经看到回复或本轮命中了最近回复锚点后，对外表达已经闭合。
-                # 继续 follow-up 会再次询问模型，容易对同一事件生成二次回复。
-                if rt.sent_visible_reply or suppressed_recent_reply:
+                # 一条已送达的消息不消费同轮其他工具的结果。纯发言或仅
+                # 命中去重后可以收束，因为没有新的工具工作需要模型处理。
+                reply_sent = rt.sent_visible_reply and not rt.must_reply
+                if (reply_sent or suppressed_recent_reply) and not work_result_available:
                     if suppressed_recent_reply and not rt.sent_visible_reply:
                         await complete_active_initiative_outreach(
                             "suppressed_duplicate",
@@ -7158,6 +7169,13 @@ class LifeChatter(BaseChatter):
                     await self._save_rolling_context_snapshot(llm_response)
                     return Wait()
 
+                if work_result_available and reply_sent and not had_visible_reply:
+                    self._append_follow_up_user_instruction(
+                        llm_response,
+                        "（前面的消息已发送。请根据本轮工具结果决定下一步。"
+                        "如还有工作，继续调用所需工具；需要交付时，请发送产物或新的结果。"
+                        "如果已经做完，可以结束本轮。）",
+                    )
                 # 补 ASSISTANT 占位：TOOL_RESULT 尾部必须接 ASSISTANT 才能接下一轮 USER/请求。
                 if self._has_tool_result_tail(llm_response):
                     llm_response.add_payload(

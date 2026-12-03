@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
+
+from rich.console import Console
 
 from plugins.life_engine.service.activity_panel import (
     RECEIPT_BODY_MAX_CHARS,
@@ -15,6 +19,7 @@ from plugins.life_engine.service.activity_panel import (
 )
 from plugins.life_engine.service.core import LifeEngineService
 from src.kernel.llm import ToolCall, ToolResult
+from src.kernel.logger.logger import Logger
 
 
 def test_decision_panel_keeps_thought_monologue_and_hides_reason() -> None:
@@ -303,6 +308,42 @@ def test_heartbeat_both_sink_writes_file_and_stdout(
         assert "主动休息" in target.read_text(encoding="utf-8")
     finally:
         close_heartbeat_panel_file()
+
+
+def test_activity_panel_renders_literal_model_text_on_both_sinks(tmp_path: Path) -> None:
+    output = StringIO()
+    logger = Logger(
+        name="test_activity_panel",
+        console=Console(file=output, width=100, force_terminal=True),
+    )
+    target = tmp_path / "heartbeat.console"
+    thought = "留下 [/Arg] 和 :rocket:"
+    monologue = "留下 [bold]原样[/bold]"
+    argument = "内容 [dim]保持[/dim]"
+    body = format_decision_panel(
+        thought=thought,
+        monologue=monologue,
+        call_list=[ToolCall(id="call:1", name="read", args={"file_path": argument})],
+    )
+
+    try:
+        print_activity_panel(
+            logger,
+            body,
+            title="测试面板",
+            border_style="magenta",
+            sink="both",
+            path=target,
+        )
+    finally:
+        close_heartbeat_panel_file()
+
+    for rendered in (output.getvalue(), target.read_text(encoding="utf-8")):
+        assert "测试面板" in rendered
+        assert "\x1b[35m" in rendered
+        assert thought in rendered
+        assert monologue in rendered
+        assert f"file_path: {argument}" in rendered
 
 
 def test_heartbeat_panel_file_rotates_when_too_large(

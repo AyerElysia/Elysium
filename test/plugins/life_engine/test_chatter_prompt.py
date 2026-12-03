@@ -2311,6 +2311,198 @@ async def test_life_chatter_visible_reply_ends_turn(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
+    ("end_turn_with", "first_read_succeeded", "generate_image", "fresh_unread"),
+    [
+        ("no_tools", True, True, False),
+        ("pass", False, False, False),
+        ("send_text", True, True, False),
+        ("no_tools", True, True, True),
+        ("failed_send", True, True, True),
+    ],
+)
+async def test_visible_progress_does_not_skip_tool_receipts(
+    monkeypatch, end_turn_with, first_read_succeeded, generate_image, fresh_unread,
+) -> None:
+    """A progress reply can coexist with further tool work before the final decision."""
+    LifeChatter.reset_global_runtime()
+    first_calls = [
+        ToolCall("invalid-pass", "action-life_pass_and_wait", {
+            "reason": "Check the image later",
+            "revisit_monologue": "I want to see how this turns out",
+        }),
+        ToolCall("send-progress", "action-life_send_text", {"content": "I am drawing it"}),
+        ToolCall("read-first", "read", {"file_path": "portrait.md", "limit": 0}),
+    ]
+    if generate_image:
+        first_calls.append(
+            ToolCall("make-image", "generate_image", {"prompt": "A warm window in winter"}),
+        )
+    second_calls = [
+        ToolCall("read-last", "read", {"file_path": "portrait.md", "offset": 76, "limit": 20}),
+    ]
+    final_send = ToolCall(
+        "send-final", "action-life_send_text", {"content": "The image is ready"},
+    )
+    final_calls = {
+        "no_tools": [],
+        "pass": [ToolCall("final-pass", "action-life_pass_and_wait", {"reason": "Done"})],
+        "send_text": [final_send],
+        "failed_send": [
+            ToolCall(
+                "failed-send", "action-life_send_text", {"content": "I can send it now"},
+            ),
+        ],
+    }[end_turn_with]
+    receipts_for_model = []
+    batches = [second_calls, final_calls]
+    if fresh_unread:
+        batches.append([final_send])
+    next_batches = iter(batches)
+    new_message = Message(
+        message_id="new-unread",
+        content="Can you send it now?",
+        processed_plain_text="Can you send it now?",
+        sender_role="other",
+        platform="feishu",
+        stream_id="stream-a",
+    )
+
+    class FakeResponse:
+        def __init__(self) -> None:
+            self.call_list = first_calls
+            self.message = ""
+            self.payloads = [
+                LLMPayload(ROLE.USER, Text("Is the portrait ready?")),
+                LLMPayload(ROLE.ASSISTANT, first_calls),
+            ]
+
+        def add_payload(self, payload) -> None:
+            self.payloads.append(payload)
+
+        async def send(self, *, stream: bool = False):
+            assert stream is False
+            receipts_for_model.append({
+                part.call_id: part.value
+                for payload in self.payloads
+                for part in payload.content
+                if isinstance(part, ToolResult)
+            })
+            if fresh_unread and len(receipts_for_model) == 2:
+                incoming_text = [
+                    part.text
+                    for payload in self.payloads
+                    if payload.role == ROLE.USER
+                    for part in payload.content
+                    if isinstance(part, Text)
+                ]
+                assert any(new_message.content in text for text in incoming_text)
+                assert rt.must_reply
+            self.call_list = next(next_batches)
+            assistant_output = self.call_list or [Text("The requested work is complete.")]
+            self.message = "" if self.call_list else assistant_output[0].text
+            self.add_payload(LLMPayload(ROLE.ASSISTANT, assistant_output))
+            return self
+
+        def __await__(self):
+            async def done():
+                return self
+
+            return done().__await__()
+
+    response = FakeResponse()
+    rt = _WorkflowRuntime(
+        response=response,
+        phase=_Phase.TOOL_EXEC,
+        history_merged=True,
+        unreads=[],
+        cross_round_seen_signatures=set(),
+        unread_msgs_to_flush=[],
+        active_stream_id="stream-a",
+        must_reply=True,
+    )
+    LifeChatter._GLOBAL_RUNTIME = rt
+    LifeChatter._GLOBAL_USABLE_MAP = {}
+    chatter = LifeChatter.__new__(LifeChatter)
+    chatter.plugin = SimpleNamespace(config=None)
+    chatter.stream_id = "stream-a"
+    executed = []
+    first_read_receipt = "portrait first page" if first_read_succeeded else "temporary read error"
+    tool_results = {
+        "send-progress": ("sent", True),
+        "read-first": (first_read_receipt, first_read_succeeded),
+        "make-image": ({"path": "generated.png", "delivery": {"status": "not_requested"}}, True),
+        "read-last": ("portrait lines 76–90", True),
+        "send-final": ("sent", True),
+        "failed-send": ("platform refused this send", False),
+    }
+
+    async def fetch_unreads():
+        return "", [new_message] if fresh_unread and len(receipts_for_model) == 1 else []
+
+    async def run_tool_calls(calls, *_args):
+        results = []
+        for call in calls if isinstance(calls, list) else [calls]:
+            executed.append(call.id)
+            value, success = tool_results[call.id]
+            response.add_payload(LLMPayload(ROLE.TOOL_RESULT, ToolResult(
+                value=value, call_id=call.id, name=call.name,
+            )))
+            results.append(ToolCallExecutionResult(True, success))
+        return results
+
+    async def immediate_model_turn(awaitable):
+        return await awaitable
+
+    monkeypatch.setattr(chatter, "fetch_unreads", fetch_unreads)
+    monkeypatch.setattr(chatter, "run_tool_call", run_tool_calls)
+    monkeypatch.setattr(chatter, "_await_model_turn", immediate_model_turn)
+    monkeypatch.setattr(chatter, "_save_rolling_context_snapshot", _skip_snapshot_save)
+    monkeypatch.setattr(
+        "src.kernel.concurrency.get_watchdog",
+        lambda: SimpleNamespace(feed_dog=lambda _stream_id: None),
+    )
+    _bind_synthetic_subject_prefix(monkeypatch, chatter, response)
+    stream = SimpleNamespace(stream_id="stream-a")
+
+    try:
+        first = await chatter._drive_global_runtime_until_yield(stream, service=None)
+        assert isinstance(first, Success)
+        assert rt.phase == _Phase.FOLLOW_UP
+        assert rt.sent_visible_reply and not rt.must_reply
+
+        second = await chatter._drive_global_runtime_until_yield(stream, service=None)
+        assert isinstance(second, Success)
+        assert rt.phase == _Phase.FOLLOW_UP
+
+        last = await chatter._drive_global_runtime_until_yield(stream, service=None)
+        if fresh_unread:
+            assert isinstance(last, Success)
+            assert rt.phase == _Phase.FOLLOW_UP
+            assert rt.must_reply
+            last = await chatter._drive_global_runtime_until_yield(stream, service=None)
+        assert isinstance(last, Wait)
+        assert rt.phase == _Phase.WAIT_USER
+        assert len(receipts_for_model) == (3 if fresh_unread else 2)
+        assert "只有当前静默回望轮次" in receipts_for_model[0]["invalid-pass"]
+        assert receipts_for_model[0]["send-progress"] == "sent"
+        assert receipts_for_model[0]["read-first"] == first_read_receipt
+        expected = ["send-progress", "read-first"]
+        if generate_image:
+            assert receipts_for_model[0]["make-image"]["path"] == "generated.png"
+            expected.append("make-image")
+        assert receipts_for_model[1]["read-last"] == "portrait lines 76–90"
+        expected.append("read-last")
+        if end_turn_with == "failed_send":
+            assert receipts_for_model[2]["failed-send"] == "platform refused this send"
+            expected.append("failed-send")
+        if end_turn_with == "send_text" or fresh_unread:
+            expected.append("send-final")
+        assert executed == expected
+    finally:
+        LifeChatter.reset_global_runtime()
+
+
+@pytest.mark.parametrize(
     ("call_name", "tool_success", "technical_outcome", "expected_outcome"),
     [
         ("action-life_send_text", True, "delivered", "spoke"),

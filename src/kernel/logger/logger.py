@@ -562,14 +562,14 @@ class Logger:
 
     def print_panel(
         self,
-        message: str,
+        message: str | Text,
         title: str | None = None,
         border_style: str | None = None,
     ) -> None:
         """输出面板格式的日志
 
         Args:
-            message: 日志消息
+            message: 日志消息，传入 Text 时按字面渲染。
             title: 面板标题
             border_style: 边框样式
         """
