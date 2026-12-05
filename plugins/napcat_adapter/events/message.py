@@ -50,6 +50,7 @@ class MessageEventHandler:
         ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".flv", ".wmv", ".mpeg", ".mpg", ".3gp", ".ts", ".m2ts",
     })
     _FILE_DOWNLOAD_TIMEOUT_SECONDS = 45.0
+    _FORWARD_IMAGE_LIMIT = 4
 
     def __init__(self, client: "NapCatClient", get_config: Any) -> None:
         self._client = client
@@ -147,10 +148,12 @@ class MessageEventHandler:
                 )
 
         # 解析消息段
-        segments = raw.get("message", [])
+        segments = raw.get("message") or []
         seg_list: list[SegPayload] = []
 
         for segment in segments:
+            if not isinstance(segment, dict):
+                continue
             seg = await self._handle_segment(segment, raw)
             if seg:
                 seg_list.append(seg)
@@ -190,6 +193,8 @@ class MessageEventHandler:
     ) -> SegPayload | None:
         """处理单个消息段。"""
         seg_type = segment.get("type")
+        if seg_type != RealMessageType.image and not isinstance(segment.get("data", {}), dict):
+            return {"type": "text", "data": "[无法解析的消息段]"}
 
         match seg_type:
             case RealMessageType.text:
@@ -236,7 +241,7 @@ class MessageEventHandler:
         logger.debug(f"未知表情 ID: {face_id}")
         return None
 
-    async def _handle_image(self, segment: dict) -> SegPayload | None:
+    async def _handle_image(self, segment: dict) -> SegPayload:
         data = segment.get("data", {})
         if not isinstance(data, dict):
             return {"type": "text", "data": "[无法解析的图片]"}
@@ -244,7 +249,7 @@ class MessageEventHandler:
         image_url = data.get("url", "")
         if not isinstance(image_url, str) or not image_url:
             logger.warning("图片消息缺少 URL")
-            return None
+            return {"type": "text", "data": "[图片地址缺失]"}
 
         # 解析 sub_type
         raw_sub_type = data.get("sub_type")
@@ -269,11 +274,11 @@ class MessageEventHandler:
             async with asyncio.timeout(25):
                 image_base64 = await download_image_base64(image_url)
         except TimeoutError:
-            logger.error(f"图片下载超时: {image_url}")
+            logger.error("图片下载超时")
             return {"type": "text", "data": "[图片处理超时]"}
-        except Exception as e:
-            logger.error(f"图片处理失败: {e}")
-            return None
+        except Exception as exc:
+            logger.error(f"图片处理失败: error_type={type(exc).__name__}")
+            return {"type": "text", "data": "[图片下载失败]"}
 
         if image_sub_type == 0:
             return {"type": "image", "data": image_base64}
@@ -444,7 +449,7 @@ class MessageEventHandler:
     async def _handle_forward(self, segment: dict) -> SegPayload | None:
         """处理合并转发消息。"""
         data = segment.get("data", {})
-        forward_id = data.get("id")
+        forward_id = data.get("id") if isinstance(data, dict) else None
         if not forward_id:
             return None
 
@@ -458,107 +463,87 @@ class MessageEventHandler:
         if not messages:
             return None
 
-        handled, image_count = await self._parse_forward_messages(messages, 0)
-        if not handled:
+        parts = self._parse_forward_messages(messages, 0)
+        if not parts:
             return None
-
-        # 图片数量少则解析为 base64，否则用占位符
-        if 0 < image_count < 5:
-            processed = await self._resolve_forward_images(handled, to_image=True)
-        elif image_count > 0:
-            processed = await self._resolve_forward_images(handled, to_image=False)
-        else:
-            processed = handled
-
+        await self._resolve_forward_images(parts)
         return {
             "type": "seglist",
-            "data": [{"type": "text", "data": "这是一条转发消息：\n"}, processed],
+            "data": [{"type": "text", "data": "这是一条转发消息：\n"}, *parts],
         }
 
-    async def _parse_forward_messages(self, message_list: list, layer: int) -> tuple[SegPayload | None, int]:
-        """递归解析转发消息列表。"""
+    def _parse_forward_messages(self, message_list: list, layer: int) -> list[SegPayload]:
+        """递归解析每个转发消息段，扁平保留作者、文本和图片的顺序。"""
         seg_list: list[SegPayload] = []
-        image_count = 0
-
-        if not message_list:
-            return None, 0
-
         for sub_msg in message_list:
-            sender_info = sub_msg.get("sender", {})
-            nickname = sender_info.get("nickname", "QQ用户")
-            nickname_prefix = ("--" * layer) + f"【{nickname}】:" if layer > 0 else f"【{nickname}】:"
-
-            msg_content = sub_msg.get("message")
-            if not msg_content:
+            if not isinstance(sub_msg, dict):
                 continue
+            sender_info = sub_msg.get("sender")
+            nickname = sender_info.get("nickname") if isinstance(sender_info, dict) else None
+            nickname_prefix = ("--" * layer) + f"【{nickname or 'QQ用户'}】:"
 
-            first_seg = msg_content[0]
-            seg_type = first_seg.get("type")
-
-            if seg_type == RealMessageType.forward:
-                if layer >= 3:
-                    seg_list.append({"type": "text", "data": f"{nickname_prefix}【转发消息】\n"})
-                else:
-                    sub_data = first_seg.get("data", {})
-                    contents = sub_data.get("content")
-                    if contents:
-                        nested, count = await self._parse_forward_messages(contents, layer + 1)
-                        image_count += count
+            parts: list[SegPayload] = []
+            for segment in sub_msg.get("message") or []:
+                if not isinstance(segment, dict):
+                    continue
+                data = segment.get("data")
+                if not isinstance(data, dict):
+                    continue
+                match segment.get("type"):
+                    case RealMessageType.text:
+                        text = data.get("text")
+                        if isinstance(text, str) and text:
+                            parts.append({"type": "text", "data": text})
+                    case RealMessageType.image:
+                        img_type = "image" if str(data.get("sub_type", 0)) == "0" else "emoji"
+                        parts.append({"type": img_type, "data": data.get("url") or ""})
+                    case RealMessageType.forward:
+                        contents = data.get("content")
+                        nested: list[SegPayload] = []
+                        if layer < 3 and isinstance(contents, list):
+                            nested = self._parse_forward_messages(contents, layer + 1)
                         if nested:
-                            seg_list.append({
-                                "type": "seglist",
-                                "data": [
-                                    {"type": "text", "data": f"{nickname_prefix} 合并转发消息内容：\n"},
-                                    nested,
-                                ],
-                            })
-            elif seg_type == RealMessageType.text:
-                text = first_seg.get("data", {}).get("text", "")
-                seg_list.append({
-                    "type": "seglist",
-                    "data": [
-                        {"type": "text", "data": nickname_prefix},
-                        {"type": "text", "data": text},
-                        {"type": "text", "data": "\n"},
-                    ],
-                })
-            elif seg_type == RealMessageType.image:
-                image_count += 1
-                img_data = first_seg.get("data", {})
-                img_url = img_data.get("url", "")
-                sub_type = img_data.get("sub_type", 0)
-                img_type = "image" if sub_type == 0 else "emoji"
-                seg_list.append({
-                    "type": "seglist",
-                    "data": [
-                        {"type": "text", "data": nickname_prefix},
-                        {"type": img_type, "data": img_url},
-                        {"type": "text", "data": "\n"},
-                    ],
-                })
+                            parts.append({"type": "text", "data": "\n"})
+                            parts.extend(nested)
+                        else:
+                            parts.append({"type": "text", "data": "【转发消息】"})
 
-        return {"type": "seglist", "data": seg_list}, image_count
+            if parts:
+                seg_list.append({"type": "text", "data": nickname_prefix})
+                seg_list.extend(parts)
+                seg_list.append({"type": "text", "data": "\n"})
 
-    async def _resolve_forward_images(self, seg: SegPayload, to_image: bool) -> SegPayload:
-        """递归处理转发消息中的图片段。"""
-        if seg.get("type") == "seglist":
-            new_list = [await self._resolve_forward_images(s, to_image) for s in seg.get("data", [])]
-            return {"type": "seglist", "data": new_list}
+        return seg_list
 
-        if seg.get("type") in ("image", "emoji"):
-            if to_image:
-                url = seg.get("data", "")
-                if isinstance(url, str) and url.startswith("http"):
-                    try:
-                        b64 = await download_image_base64(url)
-                        return {"type": seg["type"], "data": b64}
-                    except Exception:
-                        pass
-                return {"type": "text", "data": "[图片]" if seg["type"] == "image" else "[表情包]"}
+    async def _resolve_forward_images(self, parts: list[SegPayload]) -> None:
+        """Download a bounded set of images concurrently and retain their positions."""
+        candidates: list[tuple[int, str, str]] = []
+        for index, segment in enumerate(parts):
+            seg_type, url = segment["type"], segment["data"]
+            if seg_type not in ("image", "emoji"):
+                continue
+            label = "图片" if seg_type == "image" else "表情包"
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                parts[index] = {"type": "text", "data": f"[{label}不可用]"}
+            elif len(candidates) >= self._FORWARD_IMAGE_LIMIT:
+                parts[index] = {"type": "text", "data": f"[{label}超出读取数量]"}
             else:
-                return {"type": "text", "data": "[图片]" if seg["type"] == "image" else "[动画表情]"}
+                candidates.append((index, url, label))
 
-        return seg
+        async def fetch(url: str) -> str | None:
+            try:
+                async with asyncio.timeout(25):
+                    return await download_image_base64(url)
+            except Exception as exc:
+                logger.warning(f"转发图片未下载: error_type={type(exc).__name__}")
+                return None
+
+        images = await asyncio.gather(*(fetch(url) for _, url, _ in candidates))
+        for (index, _, label), b64 in zip(candidates, images, strict=True):
+            if b64:
+                parts[index] = {"type": parts[index]["type"], "data": b64}
+            else:
+                parts[index] = {"type": "text", "data": f"[{label}不可用]"}
 
     def _handle_json(self, segment: dict) -> SegPayload | None:
         """处理 JSON 卡片消息。"""

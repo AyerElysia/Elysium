@@ -23,6 +23,7 @@ from plugins.life_engine.core.chatter import (
 )
 from plugins.life_engine.core.config import LifeEngineConfig
 from src.core.models.message import Message, MessageType
+from src.core.transport.message_receive.converter import MessageConverter
 from src.kernel.llm import Audio, Image, LLMPayload, ROLE, Text, Video
 from src.kernel.llm.exceptions import UnsupportedModalityError
 from src.kernel.llm.model_client.openai_client import _payloads_to_openai_messages
@@ -86,6 +87,47 @@ def _new_runtime() -> _WorkflowRuntime:
 
 
 # ─── compose_unread_user_content ────────────────────────────────
+
+
+@pytest.mark.parametrize("platform", ["feishu", "qq", "kook", "ayla"])
+@pytest.mark.parametrize("valid_image", [True, False], ids=["valid-image", "bad-image"])
+async def test_mixed_wire_envelope_preserves_caption_in_model_request(
+    platform: str, valid_image: bool,
+) -> None:
+    """All adapter envelopes share the same text and image projection."""
+    caption = "请看这张图里标出的段落。"
+    png = _png_b64()
+    envelope = {
+        "message_info": {
+            "message_id": "mixed-message",
+            "time": 1710000000,
+            "platform": platform,
+            "message_type": "private",
+            "user_info": {"user_id": "mixed-sender", "user_nickname": "sender"},
+        },
+        "message_segment": [
+            {"type": "image", "data": png if valid_image else "not-valid-base64!"},
+            {"type": "text", "data": caption},
+        ],
+    }
+    message = await MessageConverter().envelope_to_message(envelope)
+    chatter = _make_chatter(multimodal_enabled=True)
+    parts = chatter._compose_unread_user_content(
+        _new_runtime(), [message], chatter.format_message_line(message),
+    )
+    messages, _ = _payloads_to_openai_messages([LLMPayload(ROLE.USER, parts)])
+
+    assert caption in (message.processed_plain_text or "")
+    assert len(message.attachments) == int(valid_image)
+    content = messages[0]["content"]
+    if isinstance(content, str):
+        assert not valid_image
+        assert caption in content
+    else:
+        assert any(part["type"] == "text" and caption in part["text"] for part in content)
+        assert [part["image_url"]["url"] for part in content if part["type"] == "image_url"] == (
+            [f"data:image/png;base64,{png}"] if valid_image else []
+        )
 
 
 def test_compose_disabled_returns_text_only() -> None:

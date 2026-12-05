@@ -551,6 +551,168 @@ async def test_feishu_image_event_downloads_to_image_segment(monkeypatch: pytest
     }
 
 
+@pytest.mark.parametrize(
+    ("shape", "failed_keys", "include_caption", "slow_key"),
+    [
+        ("received", (), True, ""),
+        ("localized", (), True, ""),
+        ("wrapped", (), True, ""),
+        ("v2", (), True, ""),
+        ("received", ("img_first",), True, ""),
+        ("received", ("img_first", "img_second"), True, ""),
+        ("received", ("img_first", "img_second"), False, ""),
+        ("received", ("img_first",), True, "img_first"),
+    ],
+)
+async def test_feishu_sdk_post_preserves_text_and_downloaded_images(
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    failed_keys: tuple[str, ...],
+    include_caption: bool,
+    slow_key: str,
+) -> None:
+    from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiveV1
+    from PIL import Image as PILImage
+
+    adapter = make_adapter()
+    caption = "修改说明：" if include_caption else ""
+    continuation = "这两个位置需要核对。" if include_caption else ""
+    post = {
+        "title": "",
+        "content": [
+            [{"tag": "img", "image_key": "img_first"}],
+            [{"tag": "text", "text": caption}, {"tag": "text", "text": continuation}],
+            [{"tag": "img", "image_key": "img_second"}],
+        ],
+    }
+    content = {
+        "received": post,
+        "localized": {"zh_cn": post},
+        "wrapped": {"post": {"zh_cn": post}},
+        "v2": {"content_v2": post["content"]},
+    }[shape]
+    event = P2ImMessageReceiveV1(
+        {
+            "schema": "2.0",
+            "header": {"event_id": "evt_mixed", "event_type": "im.message.receive_v1"},
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_test"}},
+                "message": {
+                    "message_id": "om_mixed",
+                    "chat_id": "oc_private",
+                    "chat_type": "p2p",
+                    "message_type": "post",
+                    "content": json.dumps(content, ensure_ascii=False),
+                },
+            },
+        }
+    )
+
+    fixtures = {}
+    for resource_key, colour in (("img_first", "red"), ("img_second", "green")):
+        with BytesIO() as buffer:
+            PILImage.new("RGB", (2, 2), colour).save(buffer, format="PNG")
+            fixtures[resource_key] = buffer.getvalue()
+
+    downloads = []
+
+    async def download(method: str, url: str, **kwargs) -> httpx.Response:
+        assert method == "GET"
+        assert "/im/v1/messages/om_mixed/resources/" in url
+        assert kwargs["params"] == {"type": "image"}
+        resource_key = url.rsplit("/", 1)[-1]
+        downloads.append(resource_key)
+        if resource_key == slow_key:
+            await asyncio.Event().wait()
+        if resource_key in failed_keys:
+            return httpx.Response(403, content=b"unavailable")
+        return httpx.Response(
+            200, content=fixtures[resource_key], headers={"Content-Type": "image/png"}
+        )
+
+    monkeypatch.setattr(adapter, "_persisted_identity", AsyncMock(return_value=("读者", "")))
+    monkeypatch.setattr(adapter, "_get_tenant_access_token", AsyncMock(return_value="fixture"))
+    monkeypatch.setattr(adapter, "_request_with_retry", download)
+    if slow_key:
+        monkeypatch.setattr(feishu_adapter_module, "_POST_IMAGE_DOWNLOAD_TIMEOUT_SECONDS", 0.1)
+    payload = adapter._lark_event_to_payload(event)
+    response = await adapter.handle_event(payload)
+
+    assert response == {"success": True, "message_id": "om_mixed"}
+    assert downloads == ["img_first", "img_second"]
+    assert len(adapter.core_sink.messages) == 1
+    envelope = adapter.core_sink.messages[0]
+    assert envelope["message_info"]["extra"]["feishu_media_refs"] == [
+        {"type": "image", "key": "img_first"},
+        {"type": "image", "key": "img_second"},
+    ]
+    assert sum(
+        segment == {"type": "text", "data": "[飞书图片下载失败]"}
+        for segment in envelope["message_segment"]
+    ) == len(failed_keys)
+    message = await MessageConverter().envelope_to_message(envelope)
+    assert message.platform == "feishu"
+    assert message.message_id == "om_mixed"
+    expected_text_lines = [
+        "[飞书图片下载失败]" if "img_first" in failed_keys else "[图片]",
+        *([caption + continuation] if include_caption else []),
+        "[飞书图片下载失败]" if "img_second" in failed_keys else "[图片]",
+    ]
+    assert message.processed_plain_text == "\n".join(expected_text_lines)
+    expected_hashes = [
+        hashlib.sha256(binary).hexdigest()
+        for key, binary in fixtures.items()
+        if key not in failed_keys
+    ]
+    assert [
+        attachment.media_ref.sha256 for attachment in message.attachments
+    ] == expected_hashes
+    if not expected_hashes:
+        assert message.message_type == MessageType.TEXT
+        assert "[飞书图片下载失败]" in message.content
+
+    assert await adapter.handle_event(payload) == {"success": True, "ignored": True}
+    assert len(adapter.core_sink.messages) == 1
+    assert downloads == ["img_first", "img_second"]
+
+
+async def test_feishu_post_keeps_caption_and_refs_for_images_over_download_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = make_adapter()
+    downloader = AsyncMock(return_value="ZmFrZV9pbWFnZQ==")
+    monkeypatch.setattr(adapter, "_download_message_resource_as_base64", downloader)
+    monkeypatch.setattr(adapter, "_persisted_identity", AsyncMock(return_value=("读者", "")))
+    image_keys = [f"img_{index}" for index in range(5)]
+    envelope = await adapter.from_platform_message(
+        {
+            "message_id": "om_many",
+            "open_id": "ou_test",
+            "message_type": "post",
+            "content": {
+                "title": "图文消息",
+                "content": [
+                    *[[{"tag": "img", "image_key": key}] for key in image_keys],
+                    [{"tag": "text", "text": "这是最后一张图的说明。"}],
+                ],
+            },
+        }
+    )
+
+    assert envelope is not None
+    assert [call.kwargs["resource_key"] for call in downloader.await_args_list] == image_keys[:4]
+    assert [ref["key"] for ref in envelope["message_info"]["extra"]["feishu_media_refs"]] == image_keys
+    body = [
+        (segment["type"], segment["data"])
+        for segment in envelope["message_segment"]
+        if segment["data"] != "\n"
+    ]
+    assert body[-2:] == [
+        ("text", "[飞书图片超出本条下载上限]"),
+        ("text", "这是最后一张图的说明。"),
+    ]
+
+
 async def test_feishu_audio_event_downloads_to_voice_segment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

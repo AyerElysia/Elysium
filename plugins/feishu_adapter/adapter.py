@@ -53,6 +53,10 @@ _LARK_REPEAT_LOG_INTERVAL_SECONDS = 300.0
 # 发送前只压缩传输副本，不能改写主体已保存的原始媒体。
 _FEISHU_IMAGE_UPLOAD_MAX_BYTES = 9 * 1024 * 1024
 _FEISHU_FILE_UPLOAD_MAX_BYTES = 30 * 1024 * 1024
+_POST_IMAGE_DOWNLOAD_LIMIT = 4
+_POST_IMAGE_DOWNLOAD_TIMEOUT_SECONDS = 12.0
+_POST_IMAGE_UNAVAILABLE = "[飞书图片下载失败]"
+_POST_IMAGE_OVER_LIMIT = "[飞书图片超出本条下载上限]"
 
 
 def _redact_lark_sdk_log_message(message: str) -> str:
@@ -817,15 +821,28 @@ class FeishuAdapter(BaseAdapter):
                     {"type": "reply", "data": normalized["root_message_id"]}
                 )
             segments.extend(self._mention_segments(normalized.get("mentions") or []))
-            media_segments = await self._download_incoming_media_segments(
-                message_id, media_refs
-            )
-            if media_segments:
-                if content and content not in {"[图片]", "[语音]", "[文件]"}:
+            message_type = normalized["message_type"]
+            post_parts = normalized.get("post_parts") or []
+            if post_parts:
+                images = iter(await self._download_post_images(message_id, media_refs))
+                for kind, value in post_parts:
+                    if kind == "image":
+                        segments.append(
+                            next(images, {"type": "text", "data": _POST_IMAGE_UNAVAILABLE})
+                        )
+                    else:
+                        segments.append({"type": "text", "data": value})
+            else:
+                media_segments = await self._download_incoming_media_segments(
+                    message_id, media_refs
+                )
+                has_media_placeholder = (
+                    message_type in {"image", "audio", "file"}
+                    and content in {"[图片]", "[语音]", "[文件]"}
+                )
+                if content and (not media_segments or not has_media_placeholder):
                     segments.append({"type": "text", "data": content})
                 segments.extend(media_segments)
-            elif content:
-                segments.append({"type": "text", "data": content})
 
             envelope: MessageEnvelope = {  # type: ignore[typeddict-item]
                 "direction": "incoming",
@@ -943,13 +960,8 @@ class FeishuAdapter(BaseAdapter):
             sender = event.get("sender") or {}
             sender_id = sender.get("sender_id") or {}
             message_type = str(message.get("message_type") or "")
-            content_text = self._parse_content_text(
-                message_type=message_type,
-                content=message.get("content"),
-            )
-            media_refs = self._extract_incoming_media_refs(
-                message_type=message_type,
-                content=message.get("content"),
+            content_text, media_refs, post_parts = self._normalize_content(
+                message_type, message.get("content")
             )
             if not content_text and not media_refs:
                 return None
@@ -978,14 +990,18 @@ class FeishuAdapter(BaseAdapter):
                 or message.get("parent_id")
                 or "",
                 "media_refs": media_refs,
+                "post_parts": post_parts,
             }
 
         # Normalized/local test payload.
         message_type = str(raw.get("message_type") or "text")
-        media_refs = self._extract_incoming_media_refs(
-            message_type=message_type,
-            content=raw.get("content"),
+        content_text, media_refs, post_parts = self._normalize_content(
+            message_type, raw.get("content")
         )
+        explicit_media_refs = raw.get("media_refs")
+        if explicit_media_refs and explicit_media_refs != media_refs:
+            media_refs = explicit_media_refs
+            post_parts = []
         return {
             "event_id": str(raw.get("event_id") or ""),
             "message_id": str(
@@ -1000,11 +1016,16 @@ class FeishuAdapter(BaseAdapter):
             "union_id": str(raw.get("union_id") or ""),
             "sender_name": self._sender_name(raw, raw),
             "sender_type": str(raw.get("sender_type") or "user"),
-            "content": str(raw.get("content") or ""),
+            "content": (
+                content_text
+                if message_type == "post"
+                else str(raw.get("content") or "")
+            ),
             "timestamp": float(raw.get("timestamp") or time.time()),
             "mentions": raw.get("mentions") or [],
             "root_message_id": raw.get("root_message_id") or raw.get("reply_to") or "",
-            "media_refs": raw.get("media_refs") or media_refs,
+            "media_refs": media_refs,
+            "post_parts": post_parts,
         }
 
     def _is_event_duplicate(self, raw: dict[str, Any]) -> bool:
@@ -1070,15 +1091,32 @@ class FeishuAdapter(BaseAdapter):
                 parsed = {"text": content}
         return parsed
 
+    @classmethod
+    def _normalize_content(
+        cls, message_type: str, content: Any
+    ) -> tuple[str, list[dict[str, Any]], list[tuple[str, str]]]:
+        parsed = cls._parse_content_payload(content)
+        if message_type == "post" and isinstance(parsed, dict):
+            post_parts = cls._parse_post_parts(parsed)
+            text = "".join(value for kind, value in post_parts if kind == "text").strip()
+            refs = [
+                {"type": "image", "key": value}
+                for kind, value in post_parts
+                if kind == "image"
+            ]
+            return text, refs, post_parts
+        return (
+            cls._parse_content_text(message_type, parsed),
+            cls._extract_incoming_media_refs(message_type, parsed),
+            [],
+        )
+
     @staticmethod
-    def _parse_content_text(message_type: str, content: Any) -> str:
-        parsed = FeishuAdapter._parse_content_payload(content)
+    def _parse_content_text(message_type: str, parsed: Any) -> str:
         if not isinstance(parsed, dict):
             return str(parsed or "")
         if message_type == "text":
             return str(parsed.get("text") or "")
-        if message_type == "post":
-            return FeishuAdapter._flatten_post_content(parsed)
         if message_type:
             if message_type == "image" and parsed.get("image_key"):
                 return "[图片]"
@@ -1089,9 +1127,8 @@ class FeishuAdapter(BaseAdapter):
 
     @staticmethod
     def _extract_incoming_media_refs(
-        message_type: str, content: Any
+        message_type: str, parsed: Any
     ) -> list[dict[str, Any]]:
-        parsed = FeishuAdapter._parse_content_payload(content)
         refs: list[dict[str, Any]] = []
         if not isinstance(parsed, dict):
             return refs
@@ -1121,32 +1158,93 @@ class FeishuAdapter(BaseAdapter):
                 refs.append(reference)
             return refs
 
-        if message_type == "post":
-            refs.extend(FeishuAdapter._extract_post_image_refs(parsed))
         return refs
 
     @staticmethod
-    def _extract_post_image_refs(content: dict[str, Any]) -> list[dict[str, str]]:
-        refs: list[dict[str, str]] = []
-        post = content.get("post")
-        if not isinstance(post, dict):
-            return refs
+    def _post_documents(content: dict[str, Any]) -> list[dict[str, Any]]:
+        """Find received post content, accepting localized or legacy wrappers."""
 
-        for locale_content in post.values():
-            if not isinstance(locale_content, dict):
-                continue
-            for line in locale_content.get("content") or []:
-                if not isinstance(line, list):
-                    continue
+        wrapped = content.get("post")
+        post = wrapped if isinstance(wrapped, dict) else content
+        if any(key in post for key in ("title", "content", "content_v2")):
+            return [post]
+        return [
+            value
+            for value in post.values()
+            if isinstance(value, dict)
+            and any(key in value for key in ("title", "content", "content_v2"))
+        ]
+
+    @staticmethod
+    def _post_rows(document: dict[str, Any]) -> list[list[dict[str, Any]]]:
+        # The compatibility representation already expands rich text into nodes
+        # such as img. Use v2 when the platform only provides that representation.
+        lines = document.get("content")
+        if not isinstance(lines, list) or not lines:
+            lines = document.get("content_v2")
+        if not isinstance(lines, list):
+            return []
+        return [
+            [item for item in line if isinstance(item, dict)]
+            for line in lines
+            if isinstance(line, list)
+        ]
+
+    @classmethod
+    def _parse_post_parts(cls, content: dict[str, Any]) -> list[tuple[str, str]]:
+        parts: list[tuple[str, str]] = []
+        for document in cls._post_documents(content):
+            title = document.get("title")
+            rows = cls._post_rows(document)
+            if title:
+                rows.insert(0, [{"text": title}])
+            for line in rows:
+                paragraph: list[tuple[str, str]] = []
                 for item in line:
-                    if not isinstance(item, dict):
-                        continue
-                    if str(item.get("tag") or "") not in {"img", "image"}:
-                        continue
-                    image_key = str(item.get("image_key") or "").strip()
-                    if image_key:
-                        refs.append({"type": "image", "key": image_key})
-        return refs
+                    if item.get("tag") in ("img", "image"):
+                        image_key = str(item.get("image_key") or "").strip()
+                        if image_key:
+                            paragraph.append(("image", image_key))
+                    elif item.get("text"):
+                        paragraph.append(("text", str(item["text"])))
+                if paragraph:
+                    if parts:
+                        parts.append(("text", "\n"))
+                    parts.extend(paragraph)
+        return parts
+
+    async def _download_post_images(
+        self, message_id: str, media_refs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Return ordered post image slots within a shared download deadline."""
+
+        results: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "data": (
+                    _POST_IMAGE_UNAVAILABLE
+                    if index < _POST_IMAGE_DOWNLOAD_LIMIT
+                    else _POST_IMAGE_OVER_LIMIT
+                ),
+            }
+            for index in range(len(media_refs))
+        ]
+
+        async def download(index: int, reference: dict[str, Any]) -> None:
+            segments = await self._download_incoming_media_segments(message_id, [reference])
+            if segments:
+                results[index] = segments[0]
+
+        try:
+            async with asyncio.timeout(_POST_IMAGE_DOWNLOAD_TIMEOUT_SECONDS):
+                async with asyncio.TaskGroup() as group:
+                    for index, reference in enumerate(media_refs[:_POST_IMAGE_DOWNLOAD_LIMIT]):
+                        group.create_task(download(index, reference))
+        except TimeoutError:
+            logger.warning(
+                f"飞书富文本图片下载超时，保留已完成图片和文字: message_id={message_id}"
+            )
+        return results
 
     async def _download_incoming_media_segments(
         self,
@@ -1191,7 +1289,7 @@ class FeishuAdapter(BaseAdapter):
                 logger.warning(
                     "飞书媒体下载失败，保留文本占位: "
                     f"message_id={message_id}, media_type={media_type}, "
-                    f"media_key={media_key}, error_type={type(exc).__name__}"
+                    f"error_type={type(exc).__name__}"
                 )
                 continue
             if media_type == "file":
@@ -1281,25 +1379,6 @@ class FeishuAdapter(BaseAdapter):
         if len(resp.content) > MAX_RECEIVED_FILE_BYTES:
             raise RuntimeError("Feishu resource exceeds the received-file byte limit")
         return bytes(resp.content)
-
-    @staticmethod
-    def _flatten_post_content(content: dict[str, Any]) -> str:
-        parts: list[str] = []
-        post = content.get("post")
-        if isinstance(post, dict):
-            for locale_content in post.values():
-                if not isinstance(locale_content, dict):
-                    continue
-                title = locale_content.get("title")
-                if title:
-                    parts.append(str(title))
-                for line in locale_content.get("content") or []:
-                    if not isinstance(line, list):
-                        continue
-                    for item in line:
-                        if isinstance(item, dict) and item.get("text"):
-                            parts.append(str(item["text"]))
-        return "\n".join(part for part in parts if part).strip()
 
     def _sender_name(self, sender: dict[str, Any], sender_id: dict[str, Any]) -> str:
         alias = self._sender_name_alias(sender, sender_id)

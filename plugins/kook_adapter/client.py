@@ -164,6 +164,18 @@ class KookAPIClient:
             resp.raise_for_status()
             return resp.content
 
+    async def download_card_image(self, url: str, *, max_bytes: int) -> bytes:
+        """Stream one validated card image within the caller's byte budget."""
+        image = bytearray()
+        async with httpx.AsyncClient(follow_redirects=False) as client:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    if len(image) + len(chunk) > max_bytes:
+                        raise ValueError("KOOK card image exceeds the media byte budget")
+                    image.extend(chunk)
+        return bytes(image)
+
     @staticmethod
     def _decode_base64_payload(b64_data: str) -> bytes:
         """解码 base64（兼容 base64| 前缀与 data: URL）。"""

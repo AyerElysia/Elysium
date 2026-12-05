@@ -8,11 +8,15 @@
 """
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 import re
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from src.app.plugin_system.api.log_api import get_logger
+from src.core.media_planner import DEFAULT_MAX_ITEM_BYTES, DEFAULT_MAX_TOTAL_BYTES
 from src.core.transport.received_files import persist_received_file
 from src.core.transport.wire import (
     MessageBuilder,
@@ -25,6 +29,10 @@ from .client import KookAPIClient
 from .config import KookAdapterConfig
 
 logger = get_logger("kook_adapter")
+
+_CARD_IMAGE_CDN_HOSTS = frozenset({"img.kookapp.cn", "img.kaiheila.cn"})
+_CARD_IMAGE_DEADLINE_SECONDS = 6.0
+_CARD_MAX_IMAGES = 4
 
 
 def _kook_event_unix_seconds(event: dict[str, Any]) -> float | None:
@@ -284,7 +292,7 @@ class KookEventHandler:
     ) -> list[SegPayload]:
         """根据消息类型构建消息段列表。"""
         if msg_type == 2:  # 图片
-            seg = await self._download_media_seg(content, "image", "image.png")
+            seg = await self._download_media_seg(content, "image")
             return [seg] if seg else [SegPayload(type="text", data="[图片]")]
 
         if msg_type == 3:  # 视频（体积大，占位处理）
@@ -294,14 +302,14 @@ class KookEventHandler:
             return await self._build_file_segments(content, extra)
 
         if msg_type == 8:  # 语音（听语音：下载音频进多模态链路）
-            seg = await self._download_media_seg(content, "voice", "voice.mp3")
+            seg = await self._download_media_seg(content, "voice")
             return [seg] if seg else [SegPayload(type="text", data="[语音]")]
 
         if msg_type == 9:  # KMarkdown
             return await self._parse_kmarkdown(content)
 
         if msg_type == 10:  # 卡片消息
-            return [SegPayload(type="text", data=self._card_to_text(content))]
+            return await self._build_card_segments(content)
 
         # type=1 纯文本及未知类型
         if content:
@@ -309,7 +317,7 @@ class KookEventHandler:
         return []
 
     async def _download_media_seg(
-        self, url: str, seg_type: str, fallback_name: str
+        self, url: str, seg_type: str
     ) -> SegPayload | None:
         """下载媒体并构建 base64 数据段（框架禁止消费远程 URL，必须内联字节）。"""
         if not url or not self._client:
@@ -317,10 +325,10 @@ class KookEventHandler:
         try:
             media_bytes = await self._client.download_media_bytes(url)
         except Exception as exc:
-            logger.error(f"KOOK 媒体下载失败: {exc}")
+            logger.error(f"KOOK 媒体下载失败: error_type={type(exc).__name__}")
             return None
-        import base64
-
+        if not media_bytes:
+            return None
         b64 = base64.b64encode(media_bytes).decode("ascii")
         return SegPayload(type=seg_type, data=b64)
 
@@ -415,10 +423,10 @@ class KookEventHandler:
     async def _kmd_media_to_seg(self, kind: str, url: str) -> SegPayload | None:
         """KMarkdown 内嵌媒体 → 消息段。"""
         if kind == "img":
-            seg = await self._download_media_seg(url, "image", "image.png")
+            seg = await self._download_media_seg(url, "image")
             return seg or SegPayload(type="text", data="[图片]")
         if kind == "audio":
-            seg = await self._download_media_seg(url, "voice", "voice.mp3")
+            seg = await self._download_media_seg(url, "voice")
             return seg or SegPayload(type="text", data="[语音]")
         if kind == "video":
             return SegPayload(type="text", data="[视频消息]")
@@ -426,29 +434,116 @@ class KookEventHandler:
             return SegPayload(type="file", data={"url": url})
         return None
 
-    @staticmethod
-    def _card_to_text(content: str) -> str:
-        """卡片消息提取纯文本内容。"""
+    async def _build_card_segments(self, content: str) -> list[SegPayload]:
+        """Materialize KOOK card text and image elements in display order."""
         try:
             cards = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
-            return "[卡片消息]"
+        except (ValueError, TypeError, RecursionError):
+            return [SegPayload(type="text", data="[卡片消息]")]
 
-        parts: list[str] = []
+        segments: list[SegPayload] = []
+        pending_images: list[tuple[int, dict[str, Any]]] = []
 
-        def _walk(node: Any) -> None:
-            if isinstance(node, dict):
-                value = node.get("content")
-                if isinstance(value, str) and value.strip():
-                    parts.append(value.strip())
-                for v in node.values():
-                    _walk(v)
-            elif isinstance(node, list):
+        def append_text(text: str) -> None:
+            text = text.strip()
+            if not text:
+                return
+            segments.append(SegPayload(type="text", data=text))
+
+        def walk(node: Any) -> None:
+            if isinstance(node, list):
                 for item in node:
-                    _walk(item)
+                    walk(item)
+            if not isinstance(node, dict):
+                return
+            kind = node.get("type")
+            value = node.get("content")
+            if isinstance(value, str):
+                append_text(value)
+            if kind == "image":
+                if len(pending_images) >= _CARD_MAX_IMAGES:
+                    append_text("[卡片图片超出读取数量]")
+                    return
+                alt = node.get("alt")
+                placeholder = "[卡片图片不可用]"
+                if isinstance(alt, str) and alt:
+                    placeholder += f" {alt}"
+                pending_images.append((len(segments), node))
+                segments.append(SegPayload(type="text", data=placeholder))
+                return
+            if kind == "section":
+                accessory, text = node.get("accessory"), node.get("text")
+                if node.get("mode") == "left":
+                    walk(accessory)
+                    walk_text(text)
+                else:
+                    walk_text(text)
+                    walk(accessory)
+            for key, child in node.items():
+                if kind == "section" and key in ("text", "accessory"):
+                    continue
+                if key == "text":
+                    walk_text(child)
+                else:
+                    walk(child)
 
-        _walk(cards)
-        return "\n".join(parts) if parts else "[卡片消息]"
+        def walk_text(node: Any) -> None:
+            if isinstance(node, str):
+                append_text(node)
+            else:
+                walk(node)
+
+        try:
+            walk(cards)
+        except RecursionError:
+            append_text("[卡片嵌套内容过深]")
+        if pending_images and self._client:
+            images = await asyncio.gather(*(
+                self._read_card_image(node) for _, node in pending_images
+            ))
+            used_bytes = 0
+            for (index, _), image in zip(pending_images, images, strict=True):
+                if image is None:
+                    continue
+                if used_bytes + len(image) > DEFAULT_MAX_TOTAL_BYTES:
+                    segments[index] = SegPayload(type="text", data="[卡片图片超出读取大小]")
+                    continue
+                used_bytes += len(image)
+                segments[index] = SegPayload(
+                    type="image", data=base64.b64encode(image).decode("ascii"),
+                )
+        result: list[SegPayload] = []
+        for segment in segments:
+            if result and result[-1]["type"] == segment["type"] == "text":
+                result[-1]["data"] += "\n" + segment["data"]
+            else:
+                result.append(segment)
+        return result or [SegPayload(type="text", data="[卡片消息]")]
+
+    async def _read_card_image(self, node: dict[str, Any]) -> bytes | None:
+        """Read one card image from the platform CDN within a total deadline."""
+        if self._client is None:
+            return None
+        try:
+            async with asyncio.timeout(_CARD_IMAGE_DEADLINE_SECONDS):
+                for source in (node.get("src"), node.get("fallbackUrl")):
+                    if not isinstance(source, str) or not source:
+                        continue
+                    try:
+                        url = urlsplit(source)
+                        if url.scheme != "https" or url.netloc not in _CARD_IMAGE_CDN_HOSTS:
+                            continue
+                        image = await self._client.download_card_image(
+                            source, max_bytes=DEFAULT_MAX_ITEM_BYTES,
+                        )
+                    except Exception as exc:
+                        logger.warning(f"KOOK 卡片图片读取失败: error_type={type(exc).__name__}")
+                        continue
+                    if image:
+                        return image
+        except TimeoutError:
+            logger.warning("KOOK 卡片图片读取超时")
+        return None
 
     def _handle_system_event(self, event: dict[str, Any]) -> None:
         """记录系统事件（仅日志，不转发）。"""
