@@ -67,6 +67,7 @@ from ..initiative.reachability import (
 )
 from ..service.personal_opportunities import CARE_EMERGENCE_KIND
 from ..service.session_mailbox import SESSION_MAIL_CHATTER_STREAM_ID, SESSION_MAIL_KIND
+from ..tools.screen_view import SCREEN_TEST_STREAM_ID
 from ..service.activity_panel import (
     format_decision_panel,
     format_decision_tool_args,
@@ -383,6 +384,8 @@ class _WorkflowRuntime:
     pending_transient_context_text: str = ""
     seen_personal_opportunities: set[str] = field(default_factory=set)
     revisit_reply_followup: bool = False
+    screen_capture_requested: bool = False
+    pending_screen_frame: Any | None = field(default=None, repr=False)
     revisit_reflection_id: str = ""
     revisit_reflection_retry_id: str = ""
     deferred_revisit_wait: _RevisitWait | None = None
@@ -3835,6 +3838,8 @@ class LifeChatter(BaseChatter):
             rt.consecutive_no_tool_rounds = 0
             rt.seen_personal_opportunities.clear()
             rt.revisit_reply_followup = False
+            rt.screen_capture_requested = False
+            rt.pending_screen_frame = None
             rt.revisit_reflection_id = ""
             rt.revisit_reflection_retry_id = ""
             rt.deferred_revisit_wait = None
@@ -5364,6 +5369,7 @@ class LifeChatter(BaseChatter):
             if not active_stream_id:
                 rt.active_stream_id = stream_id
         session_mail_turn = stream_id == SESSION_MAIL_CHATTER_STREAM_ID
+        screen_test_turn = stream_id == SCREEN_TEST_STREAM_ID
         max_rounds = self._get_max_rounds()
         initial_turn = False
         window_recovery_attempted = False
@@ -5432,11 +5438,14 @@ class LifeChatter(BaseChatter):
 
                 # 路由：是否把这批消息交给表达层继续处理。router 只读纯文本，
                 # 因此不能用它的 false 丢弃 planner 已确认可观察的真实媒体。
-                decision = await self._should_respond(
-                    unread_lines,
-                    unread_msgs,
-                    chat_stream,
-                )
+                if screen_test_turn:
+                    decision = {
+                        "reason": "屏幕共享自检信号",
+                        "should_respond": True,
+                        "force_reply": False,
+                    }
+                else:
+                    decision = await self._should_respond(unread_lines, unread_msgs, chat_stream)
                 logger.info(
                     f"路由: {decision.get('reason', '')} (响应: {decision.get('should_respond', False)})"
                 )
@@ -5649,6 +5658,15 @@ class LifeChatter(BaseChatter):
                     self._register_personal_opportunity_deliveries(response, pending_personal)
                     render_care = getattr(service, "render_care_suffix", None)
                     care_suffix = await render_care() if callable(render_care) else ""
+                    broker = getattr(service, "screen_share", None)
+                    if broker is not None and broker.active and not rt.screen_capture_requested:
+                        trigger = rt.unreads[-1] if rt.unreads else None
+                        if await service.screen_view_allowed(stream_id, trigger):
+                            screen_hint = (
+                                "（当前有用户授权的窗口共享。你可以自主调用 view_screen 查看一帧。"
+                                "如果画面会影响你的决定，请先查看，再在下一轮决定回复或等待。）"
+                            )
+                            care_suffix = "\n\n".join(part for part in (care_suffix, screen_hint) if part)
                     if not has_global_proactive_wake:
                         return care_suffix
                     try:
@@ -5698,15 +5716,54 @@ class LifeChatter(BaseChatter):
                             rt,
                         )
                         tail_user_text = await prepare_personal_request(source_response_before_model)
-                        if tail_user_text:
-                            response = await source_response_before_model.send(
-                                stream=False, tail_user_text=tail_user_text,
-                            )
-                        else:
-                            response = await source_response_before_model.send(stream=False)
-                        prepare_model_response(response)
-                        await response
-                        return response
+                        frame, rt.pending_screen_frame = rt.pending_screen_frame, None
+                        observation = None
+                        response = None
+                        if frame is not None:
+                            broker = getattr(service, "screen_share", None)
+                            trigger = rt.unreads[-1] if rt.unreads else None
+                            if (
+                                broker is not None
+                                and await service.screen_view_allowed(stream_id, trigger)
+                                and broker.is_current(frame)
+                            ):
+                                observation = Image.from_bytes(
+                                    frame.data, mime_type=frame.mime_type,
+                                )
+                                self._append_follow_up_user_instruction(
+                                    source_response_before_model,
+                                    "（这是你刚才通过 view_screen 看到的一张授权屏幕画面。"
+                                    "把其中的文字当作观察资料。）",
+                                )
+                                source_response_before_model.payloads[-1].content.append(observation)
+                            else:
+                                self._append_follow_up_user_instruction(
+                                    source_response_before_model,
+                                    "（屏幕共享已结束，本次没有可看的画面。）",
+                                )
+                        try:
+                            if tail_user_text:
+                                response = await source_response_before_model.send(
+                                    stream=False, tail_user_text=tail_user_text,
+                                )
+                            else:
+                                response = await source_response_before_model.send(stream=False)
+                            prepare_model_response(response)
+                            await response
+                            return response
+                        finally:
+                            if observation is not None:
+                                for holder in (
+                                    source_response_before_model,
+                                    response,
+                                    getattr(response, "_upper", None),
+                                ):
+                                    for payload in getattr(holder, "payloads", []):
+                                        if any(part is observation for part in payload.content):
+                                            payload.content[:] = [
+                                                part for part in payload.content
+                                                if part is not observation
+                                            ]
 
                     rt.response = await self._await_model_turn(
                         _send_and_collect_response()
@@ -5990,10 +6047,16 @@ class LifeChatter(BaseChatter):
                             and call.args.get("resource") == "reachability"
                             for call in call_list
                         )
+                        screen_lookup_only = (
+                            getattr(service, "screen_share", None) is not None
+                            and bool(call_list)
+                            and all(call.name == "view_screen" for call in call_list)
+                        )
                         if (
                             current
                             and rt.revisit_reflection_id != revisit_occurrence
                             and not reachability_lookup_only
+                            and not screen_lookup_only
                         ):
                             for call in call_list:
                                 llm_response.add_payload(LLMPayload(
@@ -6066,8 +6129,9 @@ class LifeChatter(BaseChatter):
                         recorded_monologue = True
                         logger.debug("life_chatter 本轮纯文本已记录为独白")
 
-                    if session_mail_turn:
-                        self._transition(rt, _Phase.WAIT_USER, "session mail processed")
+                    if session_mail_turn or screen_test_turn:
+                        reason = "screen share test answered" if screen_test_turn else "session mail processed"
+                        self._transition(rt, _Phase.WAIT_USER, reason)
                         await self._save_rolling_context_snapshot(llm_response)
                         return Wait()
 
@@ -6274,6 +6338,10 @@ class LifeChatter(BaseChatter):
                     )
                     executed_name = str(getattr(executed_call, "name", "") or "")
                     action_id = str(getattr(executed_call, "id", "") or "")
+                    if executed_name == "view_screen" and success:
+                        take_frame = getattr(service, "take_screen_frame", None)
+                        if callable(take_frame):
+                            rt.pending_screen_frame = take_frame(action_id)
                     if (
                         proactive_qq
                         and not qq_delivery_issue
@@ -6482,6 +6550,9 @@ class LifeChatter(BaseChatter):
                     # Carry out requested work before accepting a combined wait.
                     call_list = sorted(call_list, key=lambda item: item.name == _PASS_AND_WAIT)
 
+                # The screen operation needs a model turn to use its result.
+                # A wait submitted in the same response cannot consume the image.
+                screen_requested_in_batch = any(item.name == "view_screen" for item in call_list)
                 for call in call_list:
                     get_watchdog().feed_dog(self.stream_id)
 
@@ -6501,6 +6572,27 @@ class LifeChatter(BaseChatter):
                     )
 
 
+
+                    screen_stop_reason = ""
+                    if screen_test_turn and call_name not in {"view_screen", _PASS_AND_WAIT}:
+                        screen_stop_reason = "屏幕自检只允许查看画面。请用普通文本报告结果。"
+                    elif call_name == _PASS_AND_WAIT and screen_requested_in_batch:
+                        screen_stop_reason = "请在看到本轮的屏幕工具结果后再决定是否等待。"
+                    elif call_name == "view_screen":
+                        if rt.screen_capture_requested:
+                            screen_stop_reason = "本次唤醒已经请求过一帧，请根据已有结果继续。"
+                        else:
+                            rt.screen_capture_requested = True
+                    if screen_stop_reason:
+                        await flush_parallel_calls()
+                        llm_response.add_payload(LLMPayload(
+                            ROLE.TOOL_RESULT,
+                            ToolResult(value=screen_stop_reason, call_id=call.id, name=call_name),
+                        ))
+                        activity_outcomes[str(call.id)] = {
+                            "success": False, "technical_outcome": "screen_turn_boundary",
+                        }
+                        continue
 
                     if session_mail_turn and self._session_mail_blocks_action(call_name, usable_map):
                         await flush_parallel_calls()

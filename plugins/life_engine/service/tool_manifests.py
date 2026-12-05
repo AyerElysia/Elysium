@@ -35,6 +35,7 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         "action-life_send_file",
         "action-life_send_image",
         "generate_image",
+        "view_screen",
         "action-life_send_voice",
         "action-life_pass_and_wait",
         "tool-conversation_evidence",

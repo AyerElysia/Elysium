@@ -4828,3 +4828,122 @@ async def test_life_chatter_revisit_orders_speech_before_wait(
         assert rt.phase == _Phase.WAIT_USER
     finally:
         LifeChatter.reset_global_runtime()
+
+
+@pytest.mark.parametrize("lease_current", [True, False])
+async def test_screen_frame_is_only_visible_to_the_next_model_turn(
+    monkeypatch, lease_current: bool,
+) -> None:
+    """A local frame never becomes a tool value or rolling context content."""
+    from base64 import b64decode
+
+    from plugins.life_engine.service.screen_share import ScreenFrame
+    from plugins.life_engine.tools.screen_view import SCREEN_TEST_STREAM_ID
+
+    LifeChatter.reset_global_runtime()
+    frame = ScreenFrame(b64decode(_TEST_PNG_B64), "image/png", 1, 1, "lease", "now")
+    screen_call = ToolCall("capture", "view_screen", {})
+    wait_call = ToolCall("wait", "action-life_pass_and_wait", {})
+    external_call = ToolCall("external", "action-life_send_to", {"content": "test"})
+
+    class Response:
+        def __init__(self):
+            self.call_list = [screen_call, wait_call, external_call]
+            self.message = ""
+            self.payloads = [
+                LLMPayload(ROLE.USER, Text("Look at the synthetic window.")),
+                LLMPayload(ROLE.ASSISTANT, self.call_list),
+            ]
+            self.images_seen = []
+
+        def add_payload(self, payload):
+            self.payloads.append(payload)
+
+        async def send(self, *, stream=False):
+            assert not stream
+            for payload in self.payloads:
+                for part in payload.content:
+                    if isinstance(part, Image):
+                        assert payload.role == ROLE.USER
+                        self.images_seen.append(part.media_ref.data)
+                    elif isinstance(part, ToolResult):
+                        assert _TEST_PNG_B64 not in part.to_text()
+            self.call_list = []
+            self.message = "Synthetic screen observation complete."
+            self.add_payload(LLMPayload(ROLE.ASSISTANT, Text(self.message)))
+            return self
+
+        def __await__(self):
+            async def done():
+                return self
+
+            return done().__await__()
+
+    response = Response()
+    stream = SimpleNamespace(stream_id=SCREEN_TEST_STREAM_ID)
+    runtime = _WorkflowRuntime(
+        response=response,
+        phase=_Phase.TOOL_EXEC,
+        history_merged=True,
+        unreads=[],
+        cross_round_seen_signatures=set(),
+        unread_msgs_to_flush=[],
+        active_stream_id=stream.stream_id,
+    )
+    LifeChatter._GLOBAL_RUNTIME = runtime
+    LifeChatter._GLOBAL_USABLE_MAP = {}
+    service = SimpleNamespace(
+        screen_share=SimpleNamespace(
+            active=True, is_current=lambda actual: actual is frame and lease_current,
+        ),
+        take_screen_frame=lambda call_id: frame if call_id == screen_call.id else None,
+    )
+    chatter = LifeChatter.__new__(LifeChatter)
+    chatter.plugin = SimpleNamespace(config=None, _service=service)
+    chatter.stream_id = stream.stream_id
+    executed = []
+
+    async def allow_screen(*_args):
+        return True
+
+    async def fetch_unreads():
+        return "", []
+
+    async def execute_tool(call, *_args):
+        executed.append(call.name)
+        response.add_payload(LLMPayload(ROLE.TOOL_RESULT, ToolResult(
+            value={"status": "frame_captured"}, call_id=call.id, name=call.name,
+        )))
+        return ToolCallExecutionResult(True, True)
+
+    async def assert_snapshot_no_pixels(saved_response):
+        assert all(
+            not isinstance(part, Image)
+            for payload in saved_response.payloads
+            for part in payload.content
+        )
+
+    async def immediate_model_turn(awaitable):
+        return await awaitable
+
+    service.screen_view_allowed = allow_screen
+    monkeypatch.setattr(chatter, "fetch_unreads", fetch_unreads)
+    monkeypatch.setattr(chatter, "run_tool_call", execute_tool)
+    monkeypatch.setattr(chatter, "_await_model_turn", immediate_model_turn)
+    monkeypatch.setattr(chatter, "_save_rolling_context_snapshot", assert_snapshot_no_pixels)
+    monkeypatch.setattr(
+        "src.kernel.concurrency.get_watchdog",
+        lambda: SimpleNamespace(feed_dog=lambda _stream_id: None),
+    )
+    _bind_synthetic_subject_prefix(monkeypatch, chatter, response)
+    try:
+        first = await chatter._drive_global_runtime_until_yield(stream, service)
+        assert isinstance(first, Success)
+        assert runtime.phase == _Phase.FOLLOW_UP
+        assert executed == ["view_screen"]
+        second = await chatter._drive_global_runtime_until_yield(stream, service)
+        assert isinstance(second, Wait)
+        assert response.images_seen == ([frame.data] if lease_current else [])
+        assert runtime.pending_screen_frame is None
+    finally:
+        LifeChatter.reset_global_runtime()

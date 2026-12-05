@@ -269,6 +269,7 @@ from .subconscious_context import (
 from .care_prompt import render_care_emergence_prompt
 from .personal_opportunities import PersonalOpportunityInputChanged
 from .plan_pool import PlanPool, is_plan_event
+from .screen_share import ScreenFrame, ScreenShareService
 from .session_mailbox import (
     SESSION_MAIL_CHATTER_STREAM_ID,
     SESSION_MAIL_KIND,
@@ -825,6 +826,8 @@ class LifeEngineService(BaseService):
             tuple[str, int], SubjectContextProjection
         ] = {}
         self._stop_event: asyncio.Event | None = None
+        self.screen_share: ScreenShareService | None = None
+        self._pending_screen_frame: tuple[str, ScreenFrame] | None = None
         self._pending_events: list[LifeEngineEvent] = []
         self._event_history: list[LifeEngineEvent] = []
         self._lock: asyncio.Lock | None = None
@@ -2682,6 +2685,79 @@ class LifeEngineService(BaseService):
     def session_mailbox(self) -> SessionMailbox | None:
         personal = getattr(self, "_personal_opportunities", None)
         return personal.mailbox if personal is not None else None
+
+    async def screen_view_allowed(self, stream_id: str, trigger: Message | None) -> bool:
+        """Authorize a screen observation for the verified owner or synthetic test."""
+
+        from ..tools.screen_view import (
+            SCREEN_TEST_PLATFORM,
+            SCREEN_TEST_SENDER,
+            SCREEN_TEST_STREAM_ID,
+        )
+
+        broker = self.screen_share
+        if broker is None or not broker.active or trigger is None:
+            return False
+        extra = trigger.extra
+        if stream_id == SCREEN_TEST_STREAM_ID:
+            return (
+                broker.test_mode
+                and trigger.platform == SCREEN_TEST_PLATFORM
+                and trigger.chat_type == "internal"
+                and trigger.sender_id == SCREEN_TEST_SENDER
+                and extra.get("screen_share_test_lease") == broker.lease_id
+            )
+        cfg = self._cfg().screen_view
+        if (
+            broker.test_mode
+            or not cfg.enabled
+            or stream_id != cfg.owner_stream_id
+            or trigger.chat_type != "private"
+        ):
+            return False
+
+        from ..initiative.reachability import load_reachable_surfaces
+
+        surfaces = await load_reachable_surfaces()
+        if not any(
+            surface.stream_id == stream_id
+            and surface.chat_type == "private"
+            and surface.audience_ref == cfg.owner_audience_ref
+            for surface in surfaces
+        ):
+            return False
+        if extra.get("is_personal_opportunity_trigger"):
+            occurrence = extra.get("personal_opportunity_occurrence_id")
+            return (
+                trigger.sender_id == "life_engine_personal_opportunity"
+                and extra.get("personal_opportunity_kind") == "revisit"
+                and isinstance(occurrence, str)
+                and bool(occurrence)
+                and await self.personal_opportunity_current(
+                    occurrence, stream_id=stream_id, already_delivered=True,
+                )
+            )
+        return (
+            extra.get("identity_resolution_status") == "resolved"
+            and f"person:{extra.get('canonical_person_key')}" == cfg.owner_audience_ref
+            and trigger.sender_role not in {"bot", "system"}
+        )
+
+    def remember_screen_frame(self, call_id: str, frame: ScreenFrame) -> None:
+        """Hand a frame directly to Chatter, without placing bytes in the tool receipt."""
+
+        self._pending_screen_frame = (call_id, frame)
+
+    def take_screen_frame(self, call_id: str) -> ScreenFrame | None:
+        """Consume an exact live handoff once."""
+
+        pending = self._pending_screen_frame
+        if pending is None or pending[0] != call_id:
+            return None
+        self._pending_screen_frame = None
+        broker = self.screen_share
+        frame = pending[1]
+        return frame if broker is not None and broker.is_current(frame) else None
 
     def _care_pool(self) -> Any:
         personal = getattr(self, "_personal_opportunities", None)
@@ -6455,6 +6531,74 @@ class LifeEngineService(BaseService):
         await get_stream_loop_manager().stop_stream_loop(SESSION_MAIL_CHATTER_STREAM_ID)
         get_chatter_manager().unregister_active_chatter(SESSION_MAIL_CHATTER_STREAM_ID)
         manager.clear_cache(SESSION_MAIL_CHATTER_STREAM_ID)
+
+    async def _enqueue_screen_share_test(self, lease_id: str) -> None:
+        """Notify the main session of a loopback-only synthetic screen-share test."""
+
+        from src.core.managers import get_chatter_manager, get_stream_manager
+        from src.core.models.stream import ChatStream
+
+        from ..core.chatter import LifeChatter
+        from ..tools.screen_view import (
+            SCREEN_TEST_PLATFORM,
+            SCREEN_TEST_SENDER,
+            SCREEN_TEST_STREAM_ID,
+        )
+
+        broker = self.screen_share
+        if broker is None or not broker.test_mode or broker.lease_id != lease_id:
+            return
+        manager = get_stream_manager()
+        stream = manager._streams.get(SCREEN_TEST_STREAM_ID)
+        if stream is None:
+            stream = ChatStream(
+                SCREEN_TEST_STREAM_ID, platform=SCREEN_TEST_PLATFORM,
+                chat_type="internal", stream_name="主意识屏幕共享验收",
+            )
+            manager._streams[SCREEN_TEST_STREAM_ID] = stream
+        if stream.platform != SCREEN_TEST_PLATFORM or stream.chat_type != "internal":
+            raise RuntimeError("ScreenShareTestStreamIdentityConflict")
+
+        chatters = get_chatter_manager()
+        chatter = chatters.get_chatter_by_stream(SCREEN_TEST_STREAM_ID)
+        if chatter is None:
+            chatters.register_active_chatter(
+                SCREEN_TEST_STREAM_ID, LifeChatter(SCREEN_TEST_STREAM_ID, self.plugin),
+            )
+        elif not isinstance(chatter, LifeChatter) or chatter.plugin is not self.plugin:
+            raise RuntimeError("ScreenShareTestChatterIdentityConflict")
+
+        content = (
+            "请调用 view_screen 查看屏幕共享的合成测试窗口。看到后只在普通文本结果里"
+            "写你是否能看见，并原样抄下窗口里显示的校验码。"
+            "如果读不到，请如实说明。"
+        )
+        await self._enqueue_expression_wake(
+            stream.context,
+            Message(
+                message_id=f"screen_share_test_{lease_id}", content=content,
+                processed_plain_text=content, sender_id=SCREEN_TEST_SENDER,
+                sender_name="系统屏幕共享验收", sender_role="system",
+                platform=SCREEN_TEST_PLATFORM, chat_type="internal",
+                stream_id=SCREEN_TEST_STREAM_ID, bypass_message_buffer=True,
+                screen_share_test_lease=lease_id,
+            ),
+        )
+
+    @staticmethod
+    async def _close_screen_share_test_stream() -> None:
+        from src.core.managers import get_chatter_manager, get_stream_manager
+        from src.core.transport.distribution.stream_loop_manager import get_stream_loop_manager
+
+        from ..tools.screen_view import SCREEN_TEST_PLATFORM, SCREEN_TEST_STREAM_ID
+
+        manager = get_stream_manager()
+        stream = manager._streams.get(SCREEN_TEST_STREAM_ID)
+        if stream is None or stream.platform != SCREEN_TEST_PLATFORM:
+            return
+        await get_stream_loop_manager().stop_stream_loop(SCREEN_TEST_STREAM_ID)
+        get_chatter_manager().unregister_active_chatter(SCREEN_TEST_STREAM_ID)
+        manager.clear_cache(SCREEN_TEST_STREAM_ID)
 
     async def _enqueue_expression_wake(self, context: StreamContext, trigger: Message) -> None:
         """Resume a waiting expression stream only for a newly accepted trigger."""
@@ -10323,6 +10467,17 @@ class LifeEngineService(BaseService):
 
         register_life_engine_service(self)
 
+        if cfg.screen_view.enabled:
+            owner = cfg.screen_view.owner_audience_ref
+            if (
+                not owner.startswith("person:") or not owner.removeprefix("person:").strip()
+                or not cfg.screen_view.owner_stream_id.strip()
+                or not cfg.chatter.enabled
+            ):
+                raise RuntimeError("ScreenShareOwnerPrivateStreamRequired")
+            self.screen_share = ScreenShareService(on_test_share=self._enqueue_screen_share_test)
+            await self.screen_share.start()
+
         # Legacy AutonomyIntent snapshots remain readable evidence, but their
         # stream-bound scheduler is intentionally not restored. Subject
         # initiative now requires an explicit InitiativeSeed decision followed
@@ -10512,6 +10667,18 @@ class LifeEngineService(BaseService):
         pending_before_stop = len(self._pending_events)
         shutdown_errors: list[Exception] = []
         self._state.running = False
+
+        screen_share, self.screen_share = self.screen_share, None
+        self._pending_screen_frame = None
+        if screen_share is not None:
+            try:
+                await screen_share.close()
+            except Exception as exc:  # noqa: BLE001 - release other consumers too
+                shutdown_errors.append(exc)
+            try:
+                await self._close_screen_share_test_stream()
+            except Exception as exc:  # noqa: BLE001 - release other consumers too
+                shutdown_errors.append(exc)
 
         if self._stop_event is not None:
             self._stop_event.set()

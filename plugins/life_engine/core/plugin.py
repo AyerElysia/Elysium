@@ -135,6 +135,11 @@ class LifeEnginePlugin(BasePlugin):
 
                 components.append(GenerateImageTool)
 
+            if self.config.screen_view.enabled:
+                from ..tools.screen_view import ViewScreenTool
+
+                components.append(ViewScreenTool)
+
         return components
 
     async def on_plugin_loaded(self) -> None:

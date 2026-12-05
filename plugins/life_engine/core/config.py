@@ -1132,6 +1132,18 @@ class LifeEngineConfig(BaseConfig):
             default_factory=list, description="图像网关返回 URL 时，允许下载的 HTTPS 主机精确名称。",
         )
 
+    @config_section("screen_view")
+    class ScreenViewSection(SectionBase):
+        """Bind local screen shares to one verified conversation owner."""
+
+        enabled: bool = Field(default=False, description="启用 Windows 屏幕取帧。")
+        owner_audience_ref: str = Field(
+            default="", description="获准私聊账户的已登记 person: 引用。",
+        )
+        owner_stream_id: str = Field(
+            default="", description="获准的私聊流 ID，回望沿用这条私聊流。",
+        )
+
     @config_section("worker")
     class WorkerSection(SectionBase):
         """Limits and runtime options for native DSH child Sessions."""
@@ -1785,6 +1797,7 @@ class LifeEngineConfig(BaseConfig):
     )
     worker: WorkerSection = Field(default_factory=WorkerSection)
     image_generation: ImageGenerationSection = Field(default_factory=ImageGenerationSection)
+    screen_view: ScreenViewSection = Field(default_factory=ScreenViewSection)
     bash: BashSection = Field(default_factory=BashSection)
     web: WebSection = Field(default_factory=WebSection)
     thresholds: ThresholdsSection = Field(default_factory=ThresholdsSection)
