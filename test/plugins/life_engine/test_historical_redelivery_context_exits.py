@@ -283,7 +283,7 @@ def test_cross_stream_historical_tools_keep_private_payload_out_of_both_chatter_
         assert len(text.encode("utf-8")) <= 512
         metadata = _metadata(text)
         assert metadata["occurrence_id"] == event.content_ref
-        assert metadata["read_with"] == "nucleus_read_event"
+        assert "read_with" not in metadata
         assert (
             metadata["raw_sha256"]
             == hashlib.sha256(event.raw_content.encode("utf-8")).hexdigest()

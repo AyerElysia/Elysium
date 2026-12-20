@@ -1,0 +1,63 @@
+{
+  "type": "function",
+  "function": {
+    "name": "history",
+    "description": "翻看你经历过的对话和行动。不填参数就能往前翻，也可以按原话或时间找。用 around 看一条记录的前后，用 view=\"activity\" 核对当时做了什么和结果，用 open 展开原文或一轮记录。用 cursor 单独翻页。历史材料只供回看，发送请求不代表送达。",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "view": {
+          "type": "string",
+          "enum": [
+            "chat",
+            "activity"
+          ],
+          "description": "chat 看对话。activity 看本 Session 的来信、唤醒、工具执行和交付状态。省略时跟随引用或当前场景。"
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "description": "省略时用当前外部会话，没有外部会话则看自己的活动。self 表示本 Session 的活动。也可指定已有权限的完整 surface_ref。"
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "description": "按原话片段查找，可与时间范围组合。无需填关键词也能翻页。"
+        },
+        "start": {
+          "type": "string",
+          "format": "date-time",
+          "description": "起始时间，包含这一刻。使用带时区的 RFC 3339 时间。"
+        },
+        "end": {
+          "type": "string",
+          "format": "date-time",
+          "description": "结束时间，不含这一刻。使用带时区的 RFC 3339 时间。"
+        },
+        "around": {
+          "type": "string",
+          "minLength": 1,
+          "description": "以已有引用为中心看前后。可搭配 view 和 limit。"
+        },
+        "open": {
+          "type": "string",
+          "minLength": 1,
+          "description": "单独使用。展开消息、活动、工具结果或授权归档的原文。长内容用返回的游标继续。"
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "description": "仅传上页给出的 earlier、later 或 next_chunk 中的一个值，不重复其他参数。"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 12,
+          "description": "本页最多显示的记录数，around 含中心。受实际字节预算限制。"
+        }
+      }
+    }
+  }
+}

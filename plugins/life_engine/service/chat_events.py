@@ -88,16 +88,10 @@ _NOTICE_FACTS: dict[str, str] = {
 }
 
 
-def build_chat_message_event(
-    message: Message,
-    *,
-    direction: str,
-    envelope: Mapping[str, Any] | None = None,
-    adapter_signature: str = "",
-    delivery_status: str | None = None,
-) -> LifeEvent:
-    """Build one durable fact without treating pre-send notification as delivery."""
-
+def _chat_identity(
+    message: Message, direction: str, delivery_status: str | None,
+) -> tuple[str, str, str]:
+    """Share the ledger's occurrence identity without reconstructing attachments."""
     if direction not in {"received", "requested", "delivered"}:
         raise ValueError(
             "chat event direction must be received, requested, or delivered"
@@ -127,6 +121,27 @@ def build_chat_message_event(
     digest = hashlib.sha256(
         json.dumps(stable_identity, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+    return event_type, provider, digest
+
+
+def received_chat_occurrence_id(message: Message) -> str:
+    """Identity of a received message, irrespective of its display projection."""
+    _, _, digest = _chat_identity(message, "received", None)
+    return f"chat:{digest}"
+
+
+def build_chat_message_event(
+    message: Message,
+    *,
+    direction: str,
+    envelope: Mapping[str, Any] | None = None,
+    adapter_signature: str = "",
+    delivery_status: str | None = None,
+) -> LifeEvent:
+    """Build one durable fact without treating pre-send notification as delivery."""
+
+    event_type, provider, digest = _chat_identity(message, direction, delivery_status)
+    extra = message.extra if isinstance(message.extra, dict) else {}
     actor_id = str(
         extra.get("api_actor_id")
         or message.sender_id

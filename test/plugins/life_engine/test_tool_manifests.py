@@ -83,9 +83,10 @@ def test_manifest_kind_declared(kind: str) -> None:
     assert isinstance(manifest, list)
     assert ("skill" in manifest) == (kind == "chat")
     assert ("generate_image" in manifest) == (kind == "chat")
+    assert ("view_screen" in manifest) == (kind == "chat")
     assert all(
         name in DSH_FILE_TOOL_NAMES
-        or name in {"bash", "generate_image", "skill", "web_search", "web_fetch"}
+        or name in {"bash", "generate_image", "history", "view_screen", "skill", "web_search", "web_fetch"}
         or name.startswith(("tool-", "action-"))
         for name in manifest
     )
@@ -114,6 +115,7 @@ def test_retired_tool_entries_are_absent_at_every_registration_boundary() -> Non
     from plugins.life_engine.core.plugin import LifeEnginePlugin
 
     retired = {
+        "recall_context", "conversation_evidence", "nucleus_read_event",
         "nucleus_download", "life_run_agent", "nucleus_schedule",
         "nucleus_learn", "nucleus_write_narrative",
         "nucleus_mkdir", "nucleus_run_agent", "inspect_media", "nucleus_view_screen",
@@ -210,7 +212,6 @@ class TestConsciousnessManifestContracts:
     ) -> None:
         manifest = set(get_tool_manifest("chat"))
         assert {
-            "tool-recall_context",
             "tool-nucleus_search_memory",
             "action-life_send_file",
             "action-life_send_image",
@@ -236,13 +237,6 @@ class TestConsciousnessManifestContracts:
 
         assert "action-life_send_text" in manifest
         assert "action-think" not in manifest
-        assert "tool-conversation_evidence" in manifest
-        assert "tool-fetch_chat_history" not in manifest
-
-    @pytest.mark.parametrize("kind", ["chat", "livestream", "voice_live"])
-    def test_conversation_evidence_replaces_unbounded_history_tool(self, kind: str) -> None:
-        manifest = set(get_tool_manifest(kind))
-        assert "tool-conversation_evidence" in manifest
         assert "tool-fetch_chat_history" not in manifest
 
     @pytest.mark.parametrize("kind", ["chat", "independent_test_scene", "livestream"])

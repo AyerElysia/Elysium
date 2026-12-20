@@ -46,7 +46,6 @@ EXPECTED_PACKAGES = {
         "provider_kind": "epistemic_explore",
         "operations": (
             "nucleus_search_memory",
-            "recall_context",
             "nucleus_web_search",
             "nucleus_browser_fetch",
         ),

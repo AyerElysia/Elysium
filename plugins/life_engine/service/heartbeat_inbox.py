@@ -150,8 +150,7 @@ def _record(
                     if isinstance(sender.get(key), str) and sender[key]
                 }
             if chat.get("attachments"):
-                header["attachments_read_view"] = "attachments"
-                header["read_with"] = "nucleus_read_event"
+                header["has_attachments"] = True
         elif isinstance(event.metadata.get("sender"), str):
             header["sender"] = event.metadata["sender"][:256]
     if event.event_type in _CHATTER_TOOLS:
@@ -165,7 +164,6 @@ def _record(
         })
     if reference:
         header["content_ref"] = f"life-event-occurrence:{event.occurrence_id}"
-        header["read_with"] = "nucleus_read_event"
     metadata = json.dumps(header, separators=(",", ":"), sort_keys=True).encode()
     return (
         HEARTBEAT_RAW_RECORD_MARKER

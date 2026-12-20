@@ -15,7 +15,7 @@ from src.kernel.storage import canonical_json_sha256
 
 from ..core.context_stewardship import (
     CHECKPOINT_OPEN,
-    HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT,
+    is_legacy_checkpoint_feedback,
     build_conversation_groups,
     checkpoint_data,
     strip_compression_required_payloads,
@@ -512,7 +512,7 @@ def _heartbeat_conversation_groups(
         if payload.role == ROLE.USER:
             parts = [
                 part for part in parts
-                if not isinstance(part, Text) or part.text != HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT
+                if not isinstance(part, Text) or not is_legacy_checkpoint_feedback(part.text)
             ]
         if parts:
             cleaned.append(LLMPayload(payload.role, parts))

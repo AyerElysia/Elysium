@@ -6,8 +6,6 @@ import hashlib
 import json
 from copy import deepcopy
 from dataclasses import replace
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -62,11 +60,11 @@ def _assert_historical_metadata(text: str) -> None:
     assert TIMESTAMP in text
     assert "123456" in text
     assert REFERENCE in text
-    assert "nucleus_read_event" in text
+    assert "read_with" not in text
     assert "occurrence_id" in text
     metadata = json.loads(text.split("] ", 1)[1])
     assert metadata["occurrence_id"] == REFERENCE
-    assert metadata["read_with"] == "nucleus_read_event"
+    assert "read_with" not in metadata
     assert metadata["delivery"] in {"visible_projection", "excerpt_ref"}
 
 
@@ -221,7 +219,7 @@ def test_continuation_reference_is_canonical_and_uses_complete_occurrence(
     event = _event(content_ref=content_ref)
     text = format_historical_redelivery(event, "short view")
     assert REFERENCE in text
-    assert "nucleus_read_event" in text
+    assert "read_with" not in text
     if content_ref and content_ref != REFERENCE:
         assert content_ref not in text
 
@@ -266,23 +264,6 @@ def test_redacted_historical_tools_never_recover_private_payload_in_wrapper(
     _assert_historical_metadata(text)
     _assert_raw_fingerprint(text, event.raw_content)
     assert event == before
-
-
-@pytest.mark.asyncio
-async def test_canonical_projection_reference_is_accepted_by_exact_occurrence_reader() -> (
-    None
-):
-    from plugins.life_engine.tools.event_grep_tools import _read_authoritative_event
-
-    event = _event()
-    text = format_historical_redelivery(event, "short view")
-    assert REFERENCE in text
-    store = SimpleNamespace(get_by_occurrence_id=AsyncMock(return_value=event))
-    service = SimpleNamespace(_get_life_event_store=Mock(return_value=store))
-    found, frontier = await _read_authoritative_event(service, REFERENCE)
-    assert found is event
-    assert frontier["occurrence_id"] == OCCURRENCE
-    store.get_by_occurrence_id.assert_awaited_once_with(OCCURRENCE)
 
 
 def test_source_fields_do_not_change_when_only_delivery_sequence_changes() -> None:

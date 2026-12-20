@@ -292,7 +292,7 @@ async def test_curiosity_lands_in_invitation_column() -> None:
     assert page is not None
     assert "epistemic:eop_test" in page.text
     assert page.text.index("#### 可见机会") < page.text.index("epistemic:eop_test")
-    assert "nucleus_search_memory, recall_context" in page.text
+    assert "nucleus_search_memory" in page.text
     assert "雨声里的停顿" in page.text or "那一刻为什么沉默" in page.text
 
 

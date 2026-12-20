@@ -23,7 +23,7 @@ def resolve_registry_tool(registry: Any, name: str) -> Any | None:
     BaseTool schemas register as ``tool-{tool_name}``. Models often call the bare
     name, so both spellings must resolve. Two further spellings matter: most
     heartbeat tools carry a ``nucleus_`` namespace segment (``tool-nucleus_foo``)
-    while others register without it (``tool-recall_context``). The lookup
+    while others register without it (``tool-platform_action``). The lookup
     considers both bare and namespaced forms for each transport prefix.
     """
 

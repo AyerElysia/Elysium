@@ -198,7 +198,7 @@ async def test_oversize_reference_and_paging_are_bounded() -> None:
     assert ref["raw_bytes"] == len(too_large.encode())
     assert ref["raw_sha256"] == hashlib.sha256(too_large.encode()).hexdigest()
     assert ref["content_ref"] == "life-event-occurrence:occ:3"
-    assert ref["read_with"] == "nucleus_read_event"
+    assert "read_with" not in ref
 
 
 async def test_initial_recent_scope_and_empty_pages_do_not_call_for_history() -> None:

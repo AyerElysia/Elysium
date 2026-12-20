@@ -130,9 +130,9 @@ class LifeEngineConfig(BaseConfig):
             "max_batch_mib",
             "local_state_path",
         },
+        "session_history": {"enabled", "page_size", "max_items", "max_bytes", "scan_rows"},
         "history_retrieval": {
             "enabled",
-            "default_cross_stream",
             "adapter_signature",
         },
         "web": {
@@ -1020,18 +1020,29 @@ class LifeEngineConfig(BaseConfig):
             description="兼容字段：认知机会 Prompt 投影的 UTF-8 硬字节预算。",
         )
 
+    @config_section("session_history")
+    class SessionHistorySection(SectionBase):
+        """Read-only Session history on the existing event ledger."""
+
+        enabled: bool = Field(default=True, description="为主意识和心跳提供 history。")
+        page_size: int = Field(default=12, ge=1, le=50, description="默认页长。")
+        max_items: int = Field(default=50, ge=1, le=100, description="每页最多几条记录。")
+        max_bytes: int = Field(default=8192, ge=2048, le=32768, description="单次返回的 UTF-8 字节上限。")
+        scan_rows: int = Field(default=384, ge=64, le=1024, description="单页最多检查的账本记录数。")
+
+        @model_validator(mode="after")
+        def check_page_limits(self):
+            if self.page_size > self.max_items or self.max_items > self.scan_rows:
+                raise ValueError("session_history requires page_size <= max_items <= scan_rows")
+            return self
+
     @config_section("history_retrieval")
     class HistoryRetrievalSection(SectionBase):
         """聊天历史检索与回补配置。"""
 
         enabled: bool = Field(
             default=True,
-            description="是否启用聊天历史检索工具。",
-        )
-
-        default_cross_stream: bool = Field(
-            default=False,
-            description="未显式指定 stream_id 时，是否默认跨 stream 检索。建议保持 false，让聊天态默认只查当前流。",
+            description="是否启用消息时间线面板的本地历史查询。",
         )
 
         adapter_signature: str = Field(
@@ -1059,60 +1070,25 @@ class LifeEngineConfig(BaseConfig):
             description="适配器回补超时时间（秒）。",
         )
 
-        max_candidate_streams: int = Field(
-            default=12,
-            ge=1,
-            le=100,
-            description="跨 stream 检索时最多扫描多少个候选流。",
-        )
-
         max_scan_rows_per_stream: int = Field(
             default=240,
             ge=20,
             le=2000,
-            description="兼容字段名；conversation_evidence 的 search 每页全局最多扫描多少条历史消息。",
-        )
-
-        tool_default_limit: int = Field(
-            default=20,
-            ge=1,
-            le=100,
-            description="历史检索工具默认返回条数。",
+            description="监控面板关键词查询每页全局扫描上限。",
         )
 
         tool_max_limit: int = Field(
             default=100,
             ge=10,
             le=500,
-            description="历史检索工具允许返回的最大条数。",
+            description="监控面板历史查询每页最多返回的命中条数。",
         )
 
         core_max_result_bytes: int = Field(
             default=8192,
             ge=2048,
             le=65536,
-            description="core/heartbeat 单次对话证据投影的 UTF-8 硬字节上限。",
-        )
-
-        chat_max_result_bytes: int = Field(
-            default=16384,
-            ge=2048,
-            le=65536,
-            description="chat 单次对话证据投影的 UTF-8 硬字节上限。",
-        )
-
-        voice_max_result_bytes: int = Field(
-            default=8192,
-            ge=2048,
-            le=65536,
-            description="voice_live 单次对话证据投影的 UTF-8 硬字节上限。",
-        )
-
-        livestream_max_result_bytes: int = Field(
-            default=8192,
-            ge=2048,
-            le=65536,
-            description="livestream 单次对话证据投影的 UTF-8 硬字节上限。",
+            description="监控面板单次历史查询的 UTF-8 字节上限。",
         )
 
 
@@ -1792,6 +1768,7 @@ class LifeEngineConfig(BaseConfig):
         default_factory=MemoryArchiveSyncSection
     )
     curiosity: CuriositySection = Field(default_factory=CuriositySection)
+    session_history: SessionHistorySection = Field(default_factory=SessionHistorySection)
     history_retrieval: HistoryRetrievalSection = Field(
         default_factory=HistoryRetrievalSection
     )

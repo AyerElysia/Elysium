@@ -135,7 +135,7 @@ async def collect_epistemic_invitation(
                 "possible_next_look": clip_utf8(opportunity.possible_next_look, 200),
                 "generator_note": clip_utf8(opportunity.generator_note, 200),
             },
-            disclosure_ref=("nucleus_search_memory", "recall_context"),
+            disclosure_ref=("nucleus_search_memory",),
         )
     )
 

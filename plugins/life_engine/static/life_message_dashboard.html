@@ -560,12 +560,13 @@
     <section class="panel history-panel">
       <div class="panel-head">
         <div>
-          <h2>历史检索（DB + NapCat 回补）</h2>
+          <h2>本地聊天记录</h2>
           <div class="panel-sub">输入关键词后调用 `/message_timeline/api/history_search`，可找回被上下文窗口刷走的消息。</div>
         </div>
       </div>
       <div id="history-meta" class="panel-sub">尚未执行历史检索</div>
       <div class="history-list" id="history-results"></div>
+      <button class="button" id="history-earlier" hidden>继续查更早消息</button>
     </section>
   </main>
 
@@ -732,44 +733,48 @@
 
     function renderHistoryResult(data) {
       state.history = data;
-      const matches = data?.matches || [];
+      el("history-earlier").hidden = !data.continuation;
+      const matches = data?.items || [];
       const stats = data?.stats || {};
       el("history-meta").textContent =
-        `返回 ${fmt(stats.returned_matches, 0)} 条 · 本地命中 ${fmt(stats.local_matches, 0)} · ` +
-        `回补命中 ${fmt(stats.backfill_matches, 0)} · 候选流 ${fmt(stats.candidate_streams, 0)}`;
+        "返回 " + matches.length + " 条（含相邻消息），已检查 " +
+        fmt(stats.scanned_count, 0) + " 条" + (data.has_more ? "，还有更早记录" : "");
 
       const wrap = el("history-results");
       if (!matches.length) {
-        wrap.innerHTML = `<div class="empty">没有匹配结果</div>`;
+        wrap.innerHTML = `<div class="empty">本页没有匹配结果</div>`;
         return;
       }
 
       wrap.innerHTML = matches.map((item) => `
-        <div class="feed-item ${item.source === "adapter_backfill" ? "chat" : "life"}">
+        <div class="feed-item chat">
           <div class="feed-top">
-            <div class="feed-name">${esc(item.stream_id || "unknown")} · ${esc(item.source || "unknown")}</div>
-            <div class="feed-time">${esc(item.time || "—")}</div>
+            <div class="feed-name">${esc(item.stream_id || "unknown")} · ${esc(item.platform || "unknown")}</div>
+            <div class="feed-time">${esc(item.occurred_at || "—")}</div>
           </div>
-          <div class="panel-sub">${esc(item.sender_name || item.sender_id || "unknown")} · ${esc(item.platform || "—")} · ${esc(item.chat_type || "—")}</div>
-          <div class="feed-content">${esc(item.content_full || item.content || "")}</div>
+          <div class="panel-sub">${esc(item.actor_ref || "unknown")} · ${esc(item.platform || "—")} · ${esc(item.message_type || "—")}</div>
+          <div class="feed-content">${esc((item.text || "") + (item.exact ? "" : "…"))}</div>
         </div>
       `).join("");
     }
 
-    async function runHistorySearch() {
+    async function runHistorySearch(cursor = "") {
       const query = el("history-query").value || "";
+      if (!query.trim()) {
+        el("history-meta").textContent = "请输入关键词";
+        return;
+      }
+      el("history-earlier").hidden = true;
       const params = new URLSearchParams({
-        query,
+        query, cursor,
         cross_stream: "true",
         limit: "20",
-        source_mode: "auto",
-        include_tool_calls: "true",
       });
       try {
         const res = await fetch(`./api/history_search?${params.toString()}`, { cache: "no-store" });
         const data = await res.json();
         if (!res.ok) {
-          throw new Error(data?.error || `HTTP ${res.status}`);
+          throw new Error(data?.error?.message || `HTTP ${res.status}`);
         }
         renderHistoryResult(data);
       } catch (error) {
@@ -810,7 +815,9 @@
 
     el("refresh-btn").addEventListener("click", loadSnapshot);
     el("auto-btn").addEventListener("click", toggleAuto);
-    el("history-search-btn").addEventListener("click", runHistorySearch);
+    el("history-search-btn").addEventListener("click", () => runHistorySearch());
+    el("history-earlier").addEventListener("click", () => runHistorySearch(state.history.continuation));
+    el("history-query").addEventListener("input", () => { el("history-earlier").hidden = true; });
     el("history-query").addEventListener("keydown", (event) => {
       if (event.key === "Enter") runHistorySearch();
     });

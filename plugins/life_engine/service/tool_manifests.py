@@ -30,6 +30,7 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         "tool-nucleus_care_pool",
         "tool-nucleus_plan_pool",
         "tool-nucleus_session_message",
+        "history",
         "action-life_send_text",
         "action-life_send_to",
         "action-life_send_file",
@@ -38,9 +39,6 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         "view_screen",
         "action-life_send_voice",
         "action-life_pass_and_wait",
-        "tool-conversation_evidence",
-        "tool-recall_context",
-        "tool-nucleus_read_event",
         "tool-nucleus_search_memory",
         "action-send_emoji_meme",
         "tool-platform_action",
@@ -66,14 +64,12 @@ CONSCIOUSNESS_TOOL_MANIFESTS: dict[str, list[str]] = {
         "action-life_send_text",
         "action-report_state",
         "tool-inner_query",
-        "tool-conversation_evidence",
     ],
     # 语音通话意识：实时语音交互，跨场景感知
     "voice_live": [
         "tool-nucleus_proactive_query",
         "action-report_state",  # 报告通话状态到 WorldState
         "tool-inner_query",  # 向潜意识查询
-        "tool-conversation_evidence",  # 有界查阅对话证据
     ],
 }
 
@@ -115,6 +111,7 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "nucleus_plan_pool",
     "nucleus_goal",
     "nucleus_session_message",
+    "history",
     "subagent",
     "send_message",
     "list_agents",
@@ -127,8 +124,6 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
     "glob",
     "nucleus_list_files",
     "grep",
-    "recall_context",
-    "nucleus_read_event",
     "nucleus_search_memory",
     "nucleus_proactive_query",
     "nucleus_skill",
@@ -139,7 +134,7 @@ HEARTBEAT_TOOL_NAMES: tuple[str, ...] = (
 
 # Unlike legacy component tools these names are advertised and resolved verbatim.
 HEARTBEAT_EXACT_TOOL_NAMES = frozenset({
-    "bash", "skill", "web_search", "web_fetch", "subagent", "send_message", "list_agents",
+    "bash", "skill", "history", "web_search", "web_fetch", "subagent", "send_message", "list_agents",
 })
 
 LIFE_ENGINE_INTERNAL_MANIFEST: tuple[str, ...] = tuple(
@@ -155,10 +150,6 @@ def heartbeat_tool_classes() -> list[type[Any]]:
     from ..tools.care_pool_tools import LifeEngineCarePoolTool
     from ..memory.tools import LifeEngineSearchMemoryTool
     from ..proactive.tools import LifeEngineProactiveQueryTool
-    from ..tools.event_grep_tools import (
-        LifeEngineRecallContextTool,
-        LifeEngineReadEventTool,
-    )
     from ..tools.file_tools import (
         LifeEngineApplyPatchTool,
         LifeEngineEditFileTool,
@@ -170,6 +161,7 @@ def heartbeat_tool_classes() -> list[type[Any]]:
     from ..tools.dsh_worker_tools import WORKER_TOOLS
     from ..tools.exec_tools import LifeEngineBashTool
     from ..tools.file_skill import FileSkillTool
+    from ..tools.history import SessionHistoryTool
     from ..tools.grep_tools import LifeEngineGrepFileTool
     from ..tools.plan_pool_tools import LifeGoalTool, LifePlanPoolTool
     from ..tools.rest_tools import LifeEngineRestHeartbeatTool
@@ -193,12 +185,11 @@ def heartbeat_tool_classes() -> list[type[Any]]:
         LifeEngineGlobFileTool,
         LifeEngineListFilesTool,
         LifeEngineGrepFileTool,
-        LifeEngineRecallContextTool,
-        LifeEngineReadEventTool,
         LifeEngineSearchMemoryTool,
         LifeEngineProactiveQueryTool,
         LifeEngineSkillTool,
         FileSkillTool,
+        SessionHistoryTool,
         LifeEngineWebSearchTool,
         LifeEngineWebFetchTool,
     )

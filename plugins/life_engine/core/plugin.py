@@ -18,7 +18,6 @@ from ..service.audit import (
 from ..service.command_handler import LifeEngineCommandHandler
 from ..service.event_handler import LifeEngineMessageCollectorHandler
 from ..tools import ALL_TOOLS
-from ..tools.event_grep_tools import EVENT_GREP_TOOLS
 from ..tools.grep_tools import GREP_TOOLS
 from ..tools.skill_tools import SKILL_TOOLS
 from ..tools.web_tools import WEB_TOOLS
@@ -79,6 +78,7 @@ class LifeEnginePlugin(BasePlugin):
         from ..tools.care_pool_tools import LifeEngineCarePoolTool
         from ..tools.dsh_worker_tools import WORKER_TOOLS
         from ..tools.file_skill import FileSkillTool
+        from ..tools.history import SessionHistoryTool
         from ..tools.plan_pool_tools import LifeGoalTool, LifePlanPoolTool
         from ..tools.session_mailbox_tools import LifeEngineSessionMessageTool
 
@@ -95,7 +95,6 @@ class LifeEnginePlugin(BasePlugin):
             *WEB_TOOLS,
             *SKILL_TOOLS,
             FileSkillTool,
-            *EVENT_GREP_TOOLS,
             *LEARNING_TOOLS,
             *PROACTIVE_TOOLS,
             LifeEngineAppointmentTool,
@@ -105,6 +104,9 @@ class LifeEnginePlugin(BasePlugin):
             LifeGoalTool,
             LifeEngineSessionMessageTool,
         ]
+
+        if isinstance(self.config, LifeEngineConfig) and self.config.session_history.enabled:
+            components.append(SessionHistoryTool)
 
         # 启用 LifeChatter 时注册对话器及其专用 Action / Tool
         if isinstance(self.config, LifeEngineConfig) and getattr(

@@ -7,10 +7,9 @@ from typing import Any
 
 _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "conversation_evidence",
+        "history",
         "fetch_life_memory",
         "web_fetch",
-        "recall_context",
         "grep",
         "tool-grep",
         "nucleus_list_files",

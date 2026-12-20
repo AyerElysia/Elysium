@@ -54,18 +54,6 @@ ARCHIVE_NAMESPACE = "life_chatter.context_archive"
 HEARTBEAT_ARCHIVE_NAMESPACE = "life_heartbeat.context_archive"
 CHATTER_RUNTIME_KEY = "life_chatter"
 HEARTBEAT_RUNTIME_KEY = "life_heartbeat"
-# Exact legacy marker used to recognize feedback in saved snapshots.
-HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT = (
-    '<context_checkpoint_feedback technical_only="true">\n'
-    "本轮没有工具调用，当前压缩维护尚未完成。"
-    "普通独白不能完成上下文容量维护；已耐久保存的滚动链仍保留，"
-    "本拍待处理经历尚未消费。请根据压缩清单选择释放边界，"
-    "调用 action-author_self_continuity_checkpoint 并亲自书写 "
-    "continuity_text；需要原文时可先 tool-read_context_group。"
-    "系统不会代写、挑选或删除记忆。若本拍预算内仍未完成，"
-    "维护会保留为未完成，普通安静结束不视为压缩成功。\n"
-    "</context_checkpoint_feedback>"
-)
 CHATTER_ARCHIVE_SUBDIR = "context_archive"
 HEARTBEAT_ARCHIVE_SUBDIR = "heartbeat_context_archive"
 ARCHIVE_MAX_BYTES = 12 * 1024 * 1024
@@ -146,6 +134,13 @@ def _json_safe(value: Any) -> Any:
             separators=(",", ":"),
             default=str,
         )
+    )
+
+
+def is_legacy_checkpoint_feedback(text: str) -> bool:
+    """Match only the exact retired control in old snapshots, never user prose."""
+    return text.startswith("<context_checkpoint_feedback ") and _sha256_text(text) == (
+        "e95420ad65255391ca69c6cc8eca7ace53c0e1ead4eff330ac7ef0e28b3ee082"
     )
 
 
@@ -666,7 +661,7 @@ def strip_compression_maintenance_transport(
                 for part in content
                 if not (
                     isinstance(part, Text)
-                    and part.text == HEARTBEAT_CHECKPOINT_FEEDBACK_TEXT
+                    and is_legacy_checkpoint_feedback(part.text)
                 )
             ]
             if retained:
@@ -784,6 +779,42 @@ class _ManagedCompactionPlan:
     manifest: ContextGroupManifest
     authoring_groups: tuple[ContextGroupRecord, ...]
     following_user_turn: bool
+    history_guidance: str = ""
+
+
+def _load_history_guidance(workspace_path: str) -> str:
+    """Load the optional, operator-editable reminder, never overwrite a workspace."""
+    filename = "SESSION_CONTINUITY.md"
+    root = Path(workspace_path).expanduser().resolve()
+    path = root / filename
+    if path.is_symlink():
+        raise ContextStewardshipError("continuity guidance must be a workspace file")
+    try:
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            template = Path(__file__).resolve().parents[1] / "templates" / filename
+            return template.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError) as exc:
+        raise ContextStewardshipError("continuity guidance unavailable") from exc
+
+
+def _continuity_refs(text: str) -> list[str]:
+    """Parse only explicit citation markers, leaving the author's prose intact."""
+    refs = re.findall(r"\[\[(ctxg_[0-9a-f]{64})\]\]", text)
+    if len(refs) != text.count("[[ctxg_"):
+        raise ContextStewardshipError("malformed continuity reference")
+    return list(dict.fromkeys(refs))
+
+
+def _checkpoint_refs(checkpoint: dict[str, Any]) -> list[str]:
+    """Older checkpoints have no citations, even if their text quotes a marker."""
+    if "continuity_group_refs" not in checkpoint:
+        return []
+    refs = _continuity_refs(checkpoint["continuity_text"])
+    if refs != checkpoint["continuity_group_refs"]:
+        raise ContextStewardshipError("continuity reference mismatch")
+    return refs
 
 
 def _managed_manifest(
@@ -920,15 +951,18 @@ def _render_managed_authoring_input(
         ]
         for entry in plan.authoring_groups[:group_count]
     ]
-    return canonical_json(
-        {
-            "previous_continuity_text": (plan.previous_checkpoint or {}).get(
-                "continuity_text",
-                "",
-            ),
-            "released_context": groups,
-        }
-    )
+    previous = plan.previous_checkpoint or {}
+    source: dict[str, Any] = {
+        "previous_continuity_text": previous.get("continuity_text", ""),
+        "released_context": groups,
+    }
+    if plan.history_guidance:
+        source["previous_group_refs"] = _checkpoint_refs(previous)
+        source["released_context"] = [
+            {"group_ref": entry.group_ref, "payloads": group}
+            for entry, group in zip(plan.authoring_groups[:group_count], groups, strict=True)
+        ]
+    return canonical_json(source)
 
 
 def _bounded_managed_authoring_request(
@@ -1005,7 +1039,9 @@ async def _author_managed_checkpoint(
         model = {**model, "timeout": authoring_attempt_timeout_seconds}
         selection = replace(selection, model=model)
     system = "\n\n".join(
-        part for part in (subject_system_prompt, _AUTHOR_INSTRUCTIONS) if part
+        part
+        for part in (subject_system_prompt, plan.history_guidance, _AUTHOR_INSTRUCTIONS)
+        if part
     )
     plan, authoring_payloads = _bounded_managed_authoring_request(
         plan,
@@ -1089,6 +1125,13 @@ def _managed_checkpoint_payload(
         "source_request_id": request_id,
         "source_attempt_id": attempt_id,
     }
+    if plan.history_guidance:
+        cited = _continuity_refs(continuity_text)
+        allowed = {record.group_ref for record in plan.authoring_groups}
+        allowed.update(_checkpoint_refs(plan.previous_checkpoint or {}))
+        if not allowed.issuperset(cited):
+            raise ContextStewardshipError("continuity reference outside source")
+        data["continuity_group_refs"] = cited
     command_sha256 = canonical_json_sha256(data)
     checkpoint_id = "selfctx_" + command_sha256
     data.update(
@@ -1222,6 +1265,25 @@ async def prepare_managed_context_compaction(
             for part in payload.content
             if isinstance(part, Text)
         )
+    config = getattr(getattr(service, "plugin", None), "config", None)
+    history = getattr(config, "session_history", None)
+    if getattr(history, "enabled", False) and actor == "chat_global":
+        guidance = await asyncio.to_thread(_load_history_guidance, workspace_path)
+        plan = replace(plan, history_guidance=guidance)
+        previous = plan.previous_checkpoint
+        if guidance and previous and _checkpoint_refs(previous):
+            namespace, subdir = archive_target_for_runtime(runtime_key)
+            if (
+                previous.get("actor_consciousness_instance_id") != actor
+                or previous.get("exact_archive", {}).get("namespace") != namespace
+                or previous.get("continuity_text_sha256") != _sha256_text(previous["continuity_text"])
+            ):
+                raise ContextStewardshipError("continuity citation source mismatch")
+            for ref in _checkpoint_refs(previous):
+                await read_context_group_archive(
+                    ref, service=service, workspace_path=workspace_path,
+                    namespace=namespace, local_subdir=subdir,
+                )
     plan, summary, request_id, attempt_id = await _author_managed_checkpoint(
         plan,
         actor=actor,
@@ -1488,7 +1550,7 @@ async def verify_subject_checkpoint_archives(
             or checkpoint.get("continuity_text_sha256") != _sha256_text(text)
         ):
             raise ContextStewardshipError("checkpoint identity is invalid")
-        for ref in refs:
+        for ref in [*refs, *_checkpoint_refs(checkpoint)]:
             if not isinstance(ref, str):
                 raise ContextStewardshipError("checkpoint archive ref is invalid")
             if ref in checked:

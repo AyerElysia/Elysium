@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 from ..trace.tools import LIFE_TRACE_TOOLS
-from .conversation_evidence import (
-    CONVERSATION_EVIDENCE_TOOLS,
-    LifeEngineConversationEvidenceTool,
-)
 from .exec_tools import EXEC_TOOLS
 from .file_tools import (
     ALL_TOOLS as FILE_TOOLS,
@@ -33,7 +29,6 @@ from .web_tools import WEB_TOOLS
 ALL_TOOLS = [
     *FILE_TOOLS,
     *LIFE_TRACE_TOOLS,
-    *CONVERSATION_EVIDENCE_TOOLS,
     *PLATFORM_HISTORY_SYNC_TOOLS,
     *REST_TOOLS,
     *EXEC_TOOLS,
@@ -49,7 +44,6 @@ __all__ = [
     "WEB_TOOLS",
     "FetchLifeMemoryTool",
     "LifeEngineApplyPatchTool",
-    "LifeEngineConversationEvidenceTool",
     "LifeEngineEditFileTool",
     "LifeEngineGlobFileTool",
     "LifeEngineListFilesTool",

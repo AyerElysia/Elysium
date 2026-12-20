@@ -1918,13 +1918,7 @@ async def test_multi_writer_gate_keeps_learning_projector_singleton(
 
 
 async def test_async_registry_get_for_stream_falls_back_to_chat_global() -> None:
-    """未绑定实例的流必须回退到 chat_global，与同步 registry 契约一致。
-
-    心跳工具以 stream_id="chat_global" 为身份调用 conversation_evidence；
-    若 get_for_stream 对未绑定流返回 None，会触发 instance_unverified /
-    cross_instance_denied，即使流和消息都存在。回退到 chat_global 使
-    未绑定流归属默认全局聊天窗口，读取证据不再误判。
-    """
+    """未绑定实例的流必须回退到 chat_global，与同步 registry 契约一致。"""
     stores = build_fake_stores()
     registry = await AsyncConsciousnessRegistry.load(stores.presence)
     await registry._ensure_chat_global()

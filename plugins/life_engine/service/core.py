@@ -7087,6 +7087,8 @@ class LifeEngineService(BaseService):
         assistant_message: str,
         calls: list[Mapping[str, Any]],
         surface: str = "life_chatter",
+        input_occurrence_ids: tuple[str, ...] | None = None,
+        final_attempt_id: str = "",
     ) -> dict[str, str]:
         """Persist one complete generation and its chosen tools atomically."""
 
@@ -7108,6 +7110,8 @@ class LifeEngineService(BaseService):
                 assistant_message=assistant_message,
                 tool_call_ids=[str(call.get("call_id") or "") for call in calls],
                 surface=surface,
+                input_occurrence_ids=input_occurrence_ids,
+                final_attempt_id=final_attempt_id,
             )
         ]
         activity_ids: dict[str, str] = {}
@@ -8464,8 +8468,7 @@ class LifeEngineService(BaseService):
             event_text = self._build_wake_context_text(selected_events)
             if omitted_event_count:
                 event_text = (
-                    f"（潜意识已压缩 {omitted_event_count} 条低显著 life 事件；"
-                    "需要时用 recall_context 检索历史事件。）\n"
+                    f"（本次展示省略了 {omitted_event_count} 条 life 事件，原始记录仍保留。）\n"
                     f"{event_text}"
                 )
             sections.append(f"### 新增 life 事件流\n{event_text}")
@@ -8634,18 +8637,28 @@ class LifeEngineService(BaseService):
             ) from exc
         if not instructions:
             raise RuntimeError(f"HeartbeatPromptEmpty: {instructions_path}")
+        if getattr(getattr(self._cfg(), "session_history", None), "enabled", False):
+            guide = (workspace / "SESSION_HISTORY_HEARTBEAT.md").resolve()
+            if guide.parent != workspace:
+                raise RuntimeError("HeartbeatPromptEscapedWorkspace: SESSION_HISTORY_HEARTBEAT.md")
+            if await asyncio.to_thread(guide.is_file):
+                extra = await asyncio.to_thread(guide.read_text, encoding="utf-8")
+                instructions = f"{instructions}\n\n{extra.strip()}"
         return f"{soul}\n\n{instructions}"
 
     def _get_nucleus_tools(self) -> list[type]:
         """Heartbeat resident schemas from HEARTBEAT_TOOL_NAMES."""
         from ..tools.dsh_worker_tools import WORKER_TOOL_NAMES
+        from ..tools.history import settings as history_settings
         from .tool_manifests import heartbeat_tool_classes
 
+        history_enabled = history_settings(self).enabled
         return [
             tool for tool in heartbeat_tool_classes()
             if (
                 (tool.tool_name not in {"nucleus_plan_pool", "nucleus_goal"} or self._plan_pool is not None)
                 and (tool.tool_name != "nucleus_session_message" or self.session_mailbox is not None)
+                and (tool.tool_name != "history" or history_enabled)
                 and (
                     tool.tool_name not in WORKER_TOOL_NAMES
                     or (self.dsh_workers is not None and self.dsh_workers.cfg.enabled)

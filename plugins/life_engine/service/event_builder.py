@@ -603,6 +603,8 @@ class EventBuilder:
         tool_call_ids: list[str],
         surface: str = "life_chatter",
         heartbeat_run_id: str | None = None,
+        input_occurrence_ids: tuple[str, ...] | None = None,
+        final_attempt_id: str = "",
     ) -> LifeEngineEvent:
         """Build one complete successful model generation as conscious activity."""
 
@@ -621,6 +623,13 @@ class EventBuilder:
                 "stream_id": stream_id,
                 "turn_occurrence_id": turn_occurrence_id,
                 "transport_request_id": transport_request_id,
+                **(
+                    {
+                        "input_occurrence_ids": list(input_occurrence_ids),
+                        "final_attempt_id": final_attempt_id,
+                    }
+                    if input_occurrence_ids is not None else {}
+                ),
                 "provider_reasoning_content": str(
                     provider_reasoning_content or ""
                 ),

@@ -20,7 +20,7 @@
 
 观察以下链路，不强制她采用测试者替她写的摘要：
 
-1. 确认一条实际消息进入 Life Event。再次读同 occurrence 时正文一致；检索节选能通过现有 read_event 继续读取。
+1. 确认一条实际消息进入 Life Event。再次读同 occurrence 时正文一致；按账本原文核验节选的来源、字节数与哈希。
 2. 她自主决定是否通过现有文件工具留下理解或线索。若写了 MEMORY.md，随后工具读和下一轮固定 prompt 应看到同一权威版本。
 3. 经历第一次由她亲自提交的有效检查点；核对 actor、manifest、revision 与归档引用，不评价摘要是否符合开发者偏好的措辞。
 4. 继续交流和活动，经历第二次自主压缩。检查新的检查点保留对原始经历的可达路径。
@@ -83,7 +83,7 @@
 
 取得明确停机窗口后，先保全最新完整数据库，再运行只读演练，人工核对最新 revision/hash。仅以这对值调用 `--apply --expected-revision <最新值> --expected-sha256 <最新摘要>`。程序全程持有现有启动锁，复核固定 local backend/generation、114 行完整来源 hash 及112条 workset manifest；在受限备份目录保存三个完整 runtime 行、原始消费者位置和源行并 fsync。事务只追加缺失的历史 pending、机械更新 pending_event_count/event_sequence 及一条固定恢复日志，不改旧 history/pending、消费游标、两个私有 rolling 窗口或原始账本。提交前后都核验；正常读回 `already_applied` 不追加第二次，即使此前重投已被正常消费回收。
 
-追加前先按实际renderer只读测算各完整组能否放入原预算，不以旧runtime较短的content推断从raw重建后仍可容纳。历史可见预览受512 UTF-8字节上限约束，含完整ref/hash及明确节选身份；heartbeat/近期/wake/salient及最终聊天总预算都不能剪碎元数据。跨实例工具参数/结果仍脱敏。原始全文与完整归因沿 `nucleus_read_event` 精确续读，不增加预算、不以历史工具记录触发执行、不以预览送达声称全文已读。
+追加前先按实际renderer只读测算各完整组能否放入原预算，不以旧runtime较短的content推断从raw重建后仍可容纳。历史可见预览受512 UTF-8字节上限约束，含完整ref/hash及明确节选身份；heartbeat/近期/wake/salient及最终聊天总预算都不能剪碎元数据。跨实例工具参数/结果仍脱敏。原始全文与完整归因在账本按 occurrence 核验，不增加预算、不以历史工具记录触发执行、不以预览送达声称全文已读。
 
 若程序报告 `ReplayCommitUnknown`，先只读核对固定日志 `life_engine.recovery / subconscious-history-6062-redelivery-v1` 与精确 global 摘要，再决定下一步，禁止盲目重试或删日志。回退只限停止 writer 后、完整保全现状并证明仍处于该次提交的精确后态时，审查原样逆操作；新活动已进入时不可拿旧备份整库覆盖。恢复日志/备份含私人来源，保持本地受限权限，不进入 Git。恢复完成后仍须逐项核对加载与实际消费，不能把脚本成功当成 S1 通过。
 

@@ -40,6 +40,12 @@
     },
     {
       "component_type": "tool",
+      "component_name": "history",
+      "dependencies": [],
+      "enabled": true
+    },
+    {
+      "component_type": "tool",
       "component_name": "nucleus_session_message",
       "dependencies": [],
       "enabled": true

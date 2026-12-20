@@ -49,7 +49,6 @@ from .test_minimal_subject_file_continuity import (
     _memory_plugin,
 )
 from .test_model_checkpoint_boundary import _envelope
-from .test_raw_event_minimal_recall import _read_complete, _recall_tools
 from .test_service import _make_service
 
 
@@ -364,17 +363,9 @@ async def test_same_chain_raw_memory_two_checkpoints_and_fresh_recall(
         assert exact_a == canonical_json(group_a.record)
         assert json.loads(exact_a)["payloads"][0]["content"][0]["text"] == first_raw
 
-        grep, reader = _recall_tools(fresh_service)
-        ok, result = await grep.execute(
-            query="MINIMAL-RAW-A",
-            cross_stream=True,
-            include_pending=False,
-            max_bytes=8192,
-        )
-        assert ok, result
-        assert result["stats"]["matched_events"] == 1
-        assert result["matches"][0]["event"]["occurrence_id"] == raw_a.occurrence_id
-        assert await _read_complete(reader, raw_a.occurrence_id) == first_raw
+        recovered = await reopened_events.get_by_occurrence_id(raw_a.occurrence_id)
+        assert recovered is not None
+        assert recovered.content == first_raw
         ok, latest = await LifeEngineReadFileTool(plugin=fresh_plugin).execute(
             "MEMORY.md", limit=0
         )

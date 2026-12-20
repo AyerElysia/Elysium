@@ -10,7 +10,6 @@ class SceneExtension:
     tools: tuple[str, ...]
     chat_tools: tuple[str, ...] = ()
     result_before_reply_tools: tuple[str, ...] = ()
-    evidence_budget_bytes: int = 8192
 
 
 _extensions: dict[str, tuple[object, SceneExtension]] = {}
@@ -23,8 +22,6 @@ def register_scene_extension(owner: object, extension: SceneExtension) -> None:
 
     if not extension.kind or extension.kind in CONSCIOUSNESS_TOOL_MANIFESTS:
         raise ValueError("SceneExtensionKindConflict")
-    if extension.evidence_budget_bytes < 1024:
-        raise ValueError("SceneExtensionBudgetInvalid")
     previous = _extensions.get(extension.kind)
     if previous is not None:
         if previous[0] is owner and previous[1] == extension:

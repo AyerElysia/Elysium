@@ -21,7 +21,6 @@ from plugins.life_engine.tools.bounded_projection import (
     project_bounded_text,
     sha256_json,
 )
-from plugins.life_engine.tools.event_grep_tools import LifeEngineRecallContextTool
 from plugins.life_engine.tools.file_tools import (
     DEFAULT_READ_LINE_LIMIT,
     LifeEngineListFilesTool,
@@ -268,76 +267,6 @@ def test_bounded_items_compact_mode_delivers_full_listing() -> None:
     assert full_payload["items"][0]["_projection"]["ref"].startswith(
         "workspace-entry:"
     )
-
-
-@pytest.mark.asyncio
-async def test_event_grep_projection_tolerates_source_frontier_change(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source_revision = {"value": 1}
-
-    async def fake_grep_life_events(**_kwargs: Any) -> dict[str, Any]:
-        matches = [
-            {
-                "event": {
-                    "event_id": f"event-{index}",
-                    "content": "事件正文" * 1200,
-                },
-                "context_before": [],
-                "context_after": [],
-            }
-            for index in range(6)
-        ]
-        return {
-            "query": "事件",
-            "matches": matches,
-            "stats": {"matched_events": len(matches)},
-            "source_frontier": {"revision": source_revision["value"]},
-        }
-
-    monkeypatch.setattr(
-        "plugins.life_engine.tools.event_grep_tools.grep_life_events",
-        fake_grep_life_events,
-    )
-    tool = LifeEngineRecallContextTool(plugin=SimpleNamespace())
-    tool._runtime_task_name = "core"
-
-    ok, first = await tool.execute(query="事件")
-    assert ok is True
-    assert isinstance(first, dict)
-    _assert_exact_budget(first, CORE_TOOL_RESULT_MAX_BYTES)
-    assert first["continuation"]
-
-    ok, second = await tool.execute(
-        query="事件",
-        continuation=first["continuation"],
-    )
-    assert ok is True
-    assert isinstance(second, dict)
-    assert (
-        first["matches"][0]["_projection"]["ref"]
-        != second["matches"][0]["_projection"]["ref"]
-    )
-    assert "source_changed" not in second
-
-    # The source frontier advancing (another writer appended) is freshness,
-    # not tampering: the page must continue with a source_changed marker.
-    source_revision["value"] = 2
-    ok, third = await tool.execute(
-        query="事件",
-        continuation=first["continuation"],
-    )
-    assert ok is True
-    assert isinstance(third, dict)
-    assert third.get("source_changed") is True
-
-    # Changing query parameters is still rejected with actionable guidance.
-    ok, error = await tool.execute(
-        query="别的事件",
-        continuation=first["continuation"],
-    )
-    assert ok is False
-    assert "continuation" in str(error)
 
 
 @pytest.mark.asyncio

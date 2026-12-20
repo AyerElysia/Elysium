@@ -378,6 +378,9 @@ class _WorkflowRuntime:
     unreads: list[Message]
     cross_round_seen_signatures: set[str]
     unread_msgs_to_flush: list[Message]
+    # References to the pending USER parts live only until the final attempt.
+    pending_input_parts: tuple[tuple[str, tuple[str, ...]], ...] = field(default=(), repr=False)
+    accepted_input_ids: tuple[str, ...] = ()
     tool_failure_counts: dict[str, int] = field(default_factory=dict)
     follow_up_rounds: int = 0
     consecutive_no_tool_rounds: int = 0
@@ -3031,6 +3034,13 @@ class LifeChatter(BaseChatter):
         memory_text = texts.get("MEMORY.md", "")
         existence_text = self._load_workspace_markdown(service, "EXISTENCE.md")
         tools_text = self._load_workspace_markdown(service, "TOOLS.md")
+        history_cfg = getattr(getattr(getattr(service, "plugin", None), "config", None), "session_history", None)
+        if getattr(history_cfg, "enabled", False) and self.instance_kind == "chat":
+            history_guide = await asyncio.to_thread(
+                self._load_workspace_markdown, service, "SESSION_HISTORY_CHAT.md"
+            )
+            if history_guide:
+                tools_text = f"{tools_text}\n\n{history_guide}"
         feature_guides = [
             await asyncio.to_thread(self._load_workspace_markdown, service, filename)
             for feature, filename in (
@@ -3837,6 +3847,8 @@ class LifeChatter(BaseChatter):
             rt.active_unread_turn_key = ""
             rt.consecutive_no_tool_rounds = 0
             rt.seen_personal_opportunities.clear()
+            rt.pending_input_parts = ()
+            rt.accepted_input_ids = ()
             rt.revisit_reply_followup = False
             rt.screen_capture_requested = False
             rt.pending_screen_frame = None
@@ -4234,6 +4246,21 @@ class LifeChatter(BaseChatter):
         - include_history_media=true 时，会从最近 history 中提取图片，便于模型看到自己刚发送/生成的图
         - 已被注入过（按 source_message_id+media_type 去重）的媒体不再重复
         """
+        if chat_stream is not None and chat_stream.stream_id not in {
+            SESSION_MAIL_CHATTER_STREAM_ID, SCREEN_TEST_STREAM_ID,
+        }:
+            from ..service.chat_events import received_chat_occurrence_id
+
+            ids = tuple(
+                received_chat_occurrence_id(msg)
+                for msg in unread_msgs
+                if isinstance(msg, Message) and str(msg.message_id or "").strip()
+                and not self._is_proactive_trigger_message(msg)
+                and not self._message_flag(msg, "is_proactive_followup_trigger")
+            )
+            if ids and user_prompt_text:
+                rt.pending_input_parts += ((user_prompt_text, ids),)
+
         cfg = self._get_multimodal_cfg()
         if cfg is None or not getattr(cfg, "enabled", False):
             return [Text(user_prompt_text)]
@@ -4690,6 +4717,30 @@ class LifeChatter(BaseChatter):
                     part for part in payload.content
                     if cls._personal_opportunity_part_id(part) not in stale
                 ]
+
+    @staticmethod
+    def _register_chat_input_deliveries(response: Any, rt: _WorkflowRuntime) -> None:
+        """Track each exact formatted input block, never matching message substrings."""
+        register = getattr(response, "register_context_delivery", None)
+        if not callable(register):
+            return
+        for text, ids in rt.pending_input_parts:
+            register(f"chatter-input:{ids[0]}", text, marker=text)
+
+    @staticmethod
+    def _accept_chat_input_deliveries(rt: _WorkflowRuntime, personal: set[str]) -> None:
+        """Associate only verified inputs with this generation; media access is separate."""
+        lookup = getattr(rt.response, "effective_context_receipt", None)
+        accepted = []
+        if callable(lookup):
+            for _, ids in rt.pending_input_parts:
+                receipt = lookup(f"chatter-input:{ids[0]}")
+                if receipt is not None and receipt.exact_present:
+                    accepted.extend(ids)
+        # The caller has already verified each envelope's receipt.
+        accepted.extend(sorted(personal))
+        rt.accepted_input_ids = tuple(dict.fromkeys(accepted))
+        rt.pending_input_parts = ()
 
     @classmethod
     def _register_personal_opportunity_deliveries(
@@ -5177,6 +5228,7 @@ class LifeChatter(BaseChatter):
         turn_occurrence_id: str,
         source_instance_id: str,
         fallback_model_turn_id: str,
+        input_occurrence_ids: tuple[str, ...] = (),
     ) -> dict[str, str]:
         """Persist the complete model generation before any side effect."""
 
@@ -5222,6 +5274,8 @@ class LifeChatter(BaseChatter):
             ),
             assistant_message=str(getattr(response, "message", "") or ""),
             calls=payloads,
+            input_occurrence_ids=input_occurrence_ids,
+            final_attempt_id=str(getattr(response, "final_attempt_id", "") or ""),
         )
 
     async def _record_conscious_tool_results(
@@ -5547,6 +5601,8 @@ class LifeChatter(BaseChatter):
                 # DB 查询、上一轮 LLM 推理、工具执行等任何耗时操作期间，用户都
                 # 可能继续发消息。如果不在请求前合并，模型回复时会不知道这些
                 # 新消息存在，造成"她不知道我又说话了"的错位。
+                if not initial_turn:
+                    rt.pending_input_parts = ()
                 await self._inject_delta_unreads_if_any(rt, chat_stream)
                 old_personal = {
                     self._personal_opportunity_id(msg) for msg in rt.unreads
@@ -5655,6 +5711,7 @@ class LifeChatter(BaseChatter):
                 )
 
                 async def prepare_personal_request(response: Any) -> str:
+                    self._register_chat_input_deliveries(response, rt)
                     self._register_personal_opportunity_deliveries(response, pending_personal)
                     render_care = getattr(service, "render_care_suffix", None)
                     care_suffix = await render_care() if callable(render_care) else ""
@@ -5703,6 +5760,7 @@ class LifeChatter(BaseChatter):
                         rt.seen_personal_opportunities.add(occurrence_id)
                         self._drop_personal_opportunity_unreads(chat_stream, {occurrence_id})
 
+                    self._accept_chat_input_deliveries(rt, pending_personal)
                     await self._commit_memory_recall_deliveries(
                         rt.response,
                         pending_memory_recall_delivery_ids,
@@ -6008,6 +6066,7 @@ class LifeChatter(BaseChatter):
                     stream_id=stream_id,
                     turn_occurrence_id=rt.active_unread_turn_key,
                     source_instance_id=source_instance_id,
+                    input_occurrence_ids=rt.accepted_input_ids,
                     fallback_model_turn_id=(
                         f"{rt.active_unread_turn_key}:model-turn:"
                         f"{rt.follow_up_rounds}"

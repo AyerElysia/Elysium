@@ -1,4 +1,4 @@
-"""Bounded, continuable views of explicitly redelivered historical events.
+"""Bounded views of explicitly redelivered historical events.
 
 Only the transport projection is shortened. Source identity, source bytes and
 runtime provenance remain unchanged, and ordinary events retain their renderer.
@@ -21,11 +21,10 @@ def format_historical_redelivery(event: LifeEngineEvent, body: str) -> str:
     """Wrap an already-rendered body without revealing any redacted payload.
 
     The SHA-256 and byte count describe the original raw body, not the excerpt or
-    the entire Life Event envelope. ``occurrence_id`` is the exact argument accepted
-    by ``nucleus_read_event``; long metadata fails closed instead of losing that
-    continuation path. Empty renderer output cannot become deliverable via a label.
+    the entire Life Event envelope. Preserve the exact ledger occurrence even
+    when the excerpt is short. Empty renderer output must stay empty.
     The complete wrapper is one physical line so later whole-line budgets cannot
-    separate its historical label from the continuation metadata.
+    separate its historical label from the source metadata.
     """
 
     if event.redelivery_operation_id is None or not body.strip():
@@ -52,7 +51,6 @@ def format_historical_redelivery(event: LifeEngineEvent, body: str) -> str:
         "occurrence_id": f"life-event-occurrence:{occurrence}",
         "raw_sha256": hashlib.sha256(original).hexdigest(),
         "raw_bytes": len(original),
-        "read_with": "nucleus_read_event",
         "excerpt": body,
     }
 

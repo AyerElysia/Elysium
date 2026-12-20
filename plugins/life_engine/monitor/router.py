@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import logging
 from typing import TYPE_CHECKING, Any
 
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -10,9 +10,11 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from src.app.plugin_system.base import BaseRouter
 
 from ..service.static_page import render_dashboard
+from .history import DashboardHistory, HistoryError
 
 if TYPE_CHECKING:
     from ..core.plugin import LifeEnginePlugin
+
 
 class MessageTimelineRouter(BaseRouter):
     """联合消息时间线面板。"""
@@ -48,7 +50,9 @@ class MessageTimelineRouter(BaseRouter):
         async def get_stream_snapshot(stream_id: str) -> Any:
             plugin: "LifeEnginePlugin" = self.plugin  # type: ignore
             service = plugin.service
-            snapshot = await service.get_message_observability_snapshot(stream_limit=50, message_limit=20)
+            snapshot = await service.get_message_observability_snapshot(
+                stream_limit=50, message_limit=20
+            )
             for stream in snapshot.get("streams", []):
                 if str(stream.get("stream_id", "")) == stream_id:
                     return stream
@@ -60,20 +64,33 @@ class MessageTimelineRouter(BaseRouter):
             stream_id: str = "",
             cross_stream: bool = True,
             limit: int = 20,
-            source_mode: str = "auto",
-            include_tool_calls: bool = True,
+            cursor: str = "",
         ) -> Any:
-            from ..tools.conversation_evidence import LifeEngineConversationEvidenceTool
-
             plugin: "LifeEnginePlugin" = self.plugin  # type: ignore
-            tool = LifeEngineConversationEvidenceTool(plugin=plugin)
-            tool._bind_runtime_context(stream_id=stream_id.strip())
-            ok, data = await tool.execute(
-                operation="search" if query else "page",
-                query=query,
-                stream_ids=[stream_id] if stream_id.strip() else None,
-                limit=limit,
-            )
-            if ok:
-                return json.loads(data)
-            return JSONResponse(content=json.loads(data), status_code=400)
+            history = DashboardHistory(plugin.config.history_retrieval)
+            try:
+                return await history.search(
+                    query=query,
+                    stream_id=stream_id,
+                    limit=limit,
+                    cursor=cursor,
+                    cross_stream=cross_stream,
+                )
+            except HistoryError as exc:
+                return JSONResponse(
+                    content={"error": {"code": exc.code, "message": str(exc)}},
+                    status_code=400,
+                )
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Dashboard history unavailable: %s", type(exc).__name__
+                )
+                return JSONResponse(
+                    content={
+                        "error": {
+                            "code": "evidence_store_unavailable",
+                            "message": "message store is unavailable",
+                        }
+                    },
+                    status_code=503,
+                )
